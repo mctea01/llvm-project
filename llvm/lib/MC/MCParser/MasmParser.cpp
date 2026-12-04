@@ -7314,6 +7314,64 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
     return emitHLLCondJump(Cond.drop_front().drop_back(), JumpIfTrue, Target,
                            Loc, OS);
 
+  // Split an operand into identifier tokens (offset, length), so that
+  // brackets and other punctuation never hide or split a name.
+  auto Identifiers = [](StringRef Operand) {
+    SmallVector<std::pair<size_t, size_t>, 8> Ids;
+    auto IsIdChar = [](char C) {
+      return isAlnum(C) || C == '_' || C == '@' || C == '?' || C == '$';
+    };
+    for (size_t I = 0, E = Operand.size(); I < E;) {
+      if (!IsIdChar(Operand[I])) {
+        ++I;
+        continue;
+      }
+      size_t B = I;
+      while (I < E && IsIdChar(Operand[I]))
+        ++I;
+      if (!isDigit(Operand[B]))
+        Ids.push_back({B, I - B});
+    }
+    return Ids;
+  };
+  auto IsSignedType = [](StringRef Name) {
+    std::string L = Name.lower();
+    return L == "sbyte" || L == "sword" || L == "sdword" || L == "sqword";
+  };
+  // An explicit "type PTR" decides the signedness; otherwise the declared
+  // type of a referenced variable does.
+  auto IsSigned = [&](StringRef Operand) {
+    auto Ids = Identifiers(Operand);
+    for (size_t I = 0; I + 1 < Ids.size(); ++I)
+      if (Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
+              .equals_insensitive("ptr"))
+        return IsSignedType(Operand.substr(Ids[I].first, Ids[I].second));
+    for (auto [B, N] : Ids) {
+      StringRef Id = Operand.substr(B, N);
+      if (IsSignedType(Id))
+        return true;
+      auto It = KnownType.find(Id.lower());
+      if (It != KnownType.end() && IsSignedType(It->second.Name))
+        return true;
+    }
+    return false;
+  };
+  // The instruction parser only knows the unsigned PTR sizes: rewrite a
+  // signed type name only where it is a size qualifier ("sdword ptr").
+  auto Unsign = [&](StringRef Operand) {
+    std::string Text = Operand.str();
+    auto Ids = Identifiers(Operand);
+    SmallVector<size_t, 2> Erase;
+    for (size_t I = 0; I + 1 < Ids.size(); ++I)
+      if (IsSignedType(Operand.substr(Ids[I].first, Ids[I].second)) &&
+          Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
+              .equals_insensitive("ptr"))
+        Erase.push_back(Ids[I].first);
+    for (size_t Pos : llvm::reverse(Erase))
+      Text.erase(Pos, 1);
+    return Text;
+  };
+
   // Primary condition.
   StringRef CC;
   size_t OpPos = StringRef::npos;
@@ -7332,58 +7390,8 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
     if (LHS.empty() || RHS.empty())
       return Error(Loc, "invalid condition '" + Cond + "'");
 
-    // Split an operand into identifier tokens (offset, length), so that
-    // brackets and other punctuation never hide or split a name.
-    auto Identifiers = [](StringRef Operand) {
-      SmallVector<std::pair<size_t, size_t>, 8> Ids;
-      auto IsIdChar = [](char C) {
-        return isAlnum(C) || C == '_' || C == '@' || C == '?' || C == '$';
-      };
-      for (size_t I = 0, E = Operand.size(); I < E;) {
-        if (!IsIdChar(Operand[I])) {
-          ++I;
-          continue;
-        }
-        size_t B = I;
-        while (I < E && IsIdChar(Operand[I]))
-          ++I;
-        if (!isDigit(Operand[B]))
-          Ids.push_back({B, I - B});
-      }
-      return Ids;
-    };
-    auto IsSignedType = [](StringRef Name) {
-      std::string L = Name.lower();
-      return L == "sbyte" || L == "sword" || L == "sdword" || L == "sqword";
-    };
-    auto IsSigned = [&](StringRef Operand) {
-      for (auto [B, N] : Identifiers(Operand)) {
-        StringRef Id = Operand.substr(B, N);
-        if (IsSignedType(Id))
-          return true;
-        auto It = KnownType.find(Id.lower());
-        if (It != KnownType.end() && IsSignedType(It->second.Name))
-          return true;
-      }
-      return false;
-    };
     bool Signed = IsSigned(LHS) || IsSigned(RHS);
-
-    // The instruction parser only knows the unsigned PTR sizes: rewrite a
-    // signed type name only where it is a size qualifier ("sdword ptr").
-    std::string LHSText = LHS.str(), RHSText = RHS.str();
-    for (std::string *Text : {&LHSText, &RHSText}) {
-      StringRef Str(*Text);
-      auto Ids = Identifiers(Str);
-      SmallVector<size_t, 2> Erase;
-      for (size_t I = 0; I + 1 < Ids.size(); ++I)
-        if (IsSignedType(Str.substr(Ids[I].first, Ids[I].second)) &&
-            Str.substr(Ids[I + 1].first, Ids[I + 1].second).equals_insensitive(
-                "ptr"))
-          Erase.push_back(Ids[I].first);
-      for (size_t Pos : llvm::reverse(Erase))
-        Text->erase(Pos, 1);
-    }
+    std::string LHSText = Unsign(LHS), RHSText = Unsign(RHS);
     LHS = LHSText;
     RHS = RHSText;
 
@@ -7479,7 +7487,7 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
           OS << "jmp " << Target << "\n";
         return false;
       }
-      OS << "cmp " << Cond << ", 0\n";
+      OS << "cmp " << Unsign(Cond) << ", 0\n";
       CC = "ne";
     }
   }
