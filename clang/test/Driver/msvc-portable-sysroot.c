@@ -42,8 +42,6 @@
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/um/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/lib"
-// LINK-SAME: "-defaultlib:kernel32" "-defaultlib:user32"
-// LINK-SAME: "-defaultlib:uuid"
 // LINK-SAME: "-lldignoreenv"
 // LINK-NOT: /bogus/lib
 
@@ -52,8 +50,9 @@
 // RUN:   -L%t/user -### %s 2>&1 | FileCheck --check-prefix=LORDER -DROOT=%t %s
 // LORDER: "-libpath:[[ROOT]]/user" "-libpath:[[ROOT]]/lib"
 
+// Like cl, no Windows import libraries beyond the CRT are added implicitly.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
-// RUN:   -nodefaultlibs -### %s 2>&1 | FileCheck --check-prefix=NODEFLIBS %s
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=NODEFLIBS %s
 // NODEFLIBS-NOT: "-defaultlib:user32"
 
 // LTO needs no -fuse-ld=lld: the portable default linker is lld-link.

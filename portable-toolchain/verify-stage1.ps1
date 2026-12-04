@@ -41,10 +41,10 @@ Set-Content -Encoding UTF8 hello.cpp @'
 int main() { std::vector<std::string> v{"hello", "c++"}; for (auto &s : v) std::cout << s << '\n'; }
 '@
 
-Step "clang C"          { clang hello.c -o c.exe; if ($?) { .\c.exe } }
-Step "clang C ThinLTO"  { clang -flto=thin -O2 hello.c -o c_lto.exe; if ($?) { .\c_lto.exe } }
+Step "clang C"          { clang hello.c -luser32 -o c.exe; if ($?) { .\c.exe } }
+Step "clang C ThinLTO"  { clang -flto=thin -O2 hello.c -luser32 -o c_lto.exe; if ($?) { .\c_lto.exe } }
 Step "clang++ C++ LTO"  { clang++ -flto -O2 hello.cpp -o cpp_lto.exe; if ($?) { .\cpp_lto.exe } }
-Step "clang-cl C"       { clang-cl /nologo hello.c /Fe:cl.exe; if ($?) { .\cl.exe } }
+Step "clang-cl C"       { clang-cl /nologo hello.c user32.lib /Fe:cl.exe; if ($?) { .\cl.exe } }
 Step "clang-cl ThinLTO" { clang-cl /nologo -flto=thin /O2 /EHsc hello.cpp /Fe:cl_lto.exe; if ($?) { .\cl_lto.exe } }
 Step "GNU link flags"   { clang hello.c "-Wl,--gc-sections" -luser32 -o gnu.exe; if ($?) { .\gnu.exe } }
 Step "DLL + implib"     {
