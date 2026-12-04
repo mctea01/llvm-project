@@ -72,6 +72,19 @@ class COFFAsmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSecNum>(".secnum");
     addDirectiveHandler<&COFFAsmParser::parseDirectiveSecOffset>(".secoffset");
 
+    // GNU/ELF directives commonly found in assembly written for Linux. They
+    // have no COFF meaning and are accepted and ignored.
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveIgnoredELF>(".size");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveIgnoredELF>(".ident");
+    addDirectiveHandler<&COFFAsmParser::parseDirectiveIgnoredELF>(".version");
+    if (isGNUCompat()) {
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveIgnoredELF>(".hidden");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveIgnoredELF>(
+          ".protected");
+      addDirectiveHandler<&COFFAsmParser::parseDirectiveIgnoredELF>(
+          ".internal");
+    }
+
     // Win64 EH directives.
     addDirectiveHandler<&COFFAsmParser::parseSEHDirectiveStartProc>(
         ".seh_proc");
@@ -115,6 +128,18 @@ class COFFAsmParser : public MCAsmParserExtension {
     return parseSectionSwitch(".bss", COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA |
                                           COFF::IMAGE_SCN_MEM_READ |
                                           COFF::IMAGE_SCN_MEM_WRITE);
+  }
+
+  /// GNU assembly compatibility (MSVC environment only): ELF section names
+  /// are mapped to COFF ones and ELF section flag syntax is accepted. MinGW
+  /// keeps the GNU as for PE behavior.
+  bool isGNUCompat() {
+    return getContext().getTargetTriple().isWindowsMSVCEnvironment();
+  }
+  bool parseGNUSectionName(StringRef &SectionName);
+  bool parseDirectiveIgnoredELF(StringRef, SMLoc) {
+    getParser().eatToEndOfStatement();
+    return false;
   }
 
   bool parseDirectiveSection(StringRef, SMLoc);
@@ -343,6 +368,89 @@ bool COFFAsmParser::parseSectionName(StringRef &SectionName) {
   return false;
 }
 
+// A GNU section name may contain '-' and other characters that end an
+// identifier, e.g. ".note.GNU-stack"; join adjacent tokens.
+bool COFFAsmParser::parseGNUSectionName(StringRef &SectionName) {
+  if (getLexer().is(AsmToken::String)) {
+    SectionName = getTok().getIdentifier();
+    Lex();
+    return false;
+  }
+  SMLoc FirstLoc = getLexer().getLoc();
+  unsigned Size = 0;
+  while (!getParser().hasPendingError()) {
+    if (getLexer().is(AsmToken::Comma) ||
+        getLexer().is(AsmToken::EndOfStatement))
+      break;
+    SMLoc PrevLoc = getLexer().getLoc();
+    unsigned CurSize = getTok().getString().size();
+    Lex();
+    Size += CurSize;
+    SectionName = StringRef(FirstLoc.getPointer(), Size);
+    if (PrevLoc.getPointer() + CurSize != getTok().getLoc().getPointer())
+      break;
+  }
+  return Size == 0;
+}
+
+// Map an ELF section name to its COFF counterpart. Returns false if the name
+// is not an ELF-only name.
+static bool mapELFSectionName(StringRef Name, std::string &Out,
+                              unsigned &Flags) {
+  const unsigned RO =
+      COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+  const unsigned RW = RO | COFF::IMAGE_SCN_MEM_WRITE;
+  const unsigned BSS = COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA |
+                       COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
+  const unsigned Code = COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
+                        COFF::IMAGE_SCN_MEM_READ;
+  // ".base.suffix" -> ".coff$suffix" so that the linker merges and sorts
+  // them into the COFF section.
+  auto Map = [&](StringRef Base, StringRef COFFBase, unsigned F) {
+    if (Name == Base) {
+      Out = COFFBase.str();
+    } else if (Name.starts_with(Base) && Name[Base.size()] == '.') {
+      Out = (COFFBase + "$" + Name.drop_front(Base.size() + 1)).str();
+    } else {
+      return false;
+    }
+    Flags = F;
+    return true;
+  };
+  if (Map(".rodata", ".rdata", RO))
+    return true;
+  // .text, .data and .bss are valid COFF names; only map the suffixed forms.
+  if (Name != ".text" && Map(".text", ".text", Code))
+    return true;
+  if (Name != ".data" && !Name.starts_with(".data.rel.ro") &&
+      Map(".data", ".data", RW))
+    return true;
+  // RELRO data is read-only once relocated; the PE loader applies base
+  // relocations to read-only sections, so it belongs in .rdata.
+  if (Name == ".data.rel.ro" || Name.starts_with(".data.rel.ro.")) {
+    Out =
+        (Twine(".rdata$") + Name.drop_front(StringRef(".data.").size())).str();
+    Flags = RO;
+    return true;
+  }
+  if (Name != ".bss" && Map(".bss", ".bss", BSS))
+    return true;
+  return false;
+}
+
+// ELF section flags: a (alloc), w (write), x (exec) plus ELF-only letters.
+static unsigned convertELFSectionFlags(StringRef FlagsStr, bool NoBits) {
+  if (FlagsStr.contains('x'))
+    return COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
+           COFF::IMAGE_SCN_MEM_READ;
+  unsigned F = COFF::IMAGE_SCN_MEM_READ;
+  F |= NoBits ? COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA
+              : COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+  if (FlagsStr.contains('w') || NoBits)
+    F |= COFF::IMAGE_SCN_MEM_WRITE;
+  return F;
+}
+
 bool COFFAsmParser::parseDirectiveSection(StringRef directive, SMLoc loc) {
   return parseSectionArguments(directive, loc);
 }
@@ -365,13 +473,31 @@ bool COFFAsmParser::parseDirectiveSection(StringRef directive, SMLoc loc) {
 // Subsections are not supported.
 bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
   StringRef SectionName;
+  bool GNUCompat = isGNUCompat();
 
-  if (parseSectionName(SectionName))
+  if (GNUCompat ? parseGNUSectionName(SectionName)
+                : parseSectionName(SectionName))
     return TokError("expected identifier in directive");
 
   unsigned Flags = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA |
                    COFF::IMAGE_SCN_MEM_READ |
                    COFF::IMAGE_SCN_MEM_WRITE;
+
+  std::string MappedName;
+  bool IsRelRO = false;
+  if (GNUCompat) {
+    IsRelRO = SectionName.starts_with(".data.rel.ro");
+    // Executable stack marker: meaningless for PE/COFF.
+    if (SectionName == ".note.GNU-stack") {
+      getParser().eatToEndOfStatement();
+      return false;
+    }
+    if (mapELFSectionName(SectionName, MappedName, Flags))
+      SectionName = MappedName;
+    else if (SectionName.starts_with(".note."))
+      Flags = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+              COFF::IMAGE_SCN_LNK_REMOVE;
+  }
 
   if (getLexer().is(AsmToken::Comma)) {
     Lex();
@@ -381,6 +507,31 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
 
     StringRef FlagsStr = getTok().getStringContents();
     Lex();
+
+    // ELF form: .section name, "flags", @type [, entsize] [, group, comdat]
+    bool ELFForm =
+        GNUCompat && (FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
+                      (getLexer().is(AsmToken::Comma) &&
+                       (getLexer().peekTok().is(AsmToken::At) ||
+                        getLexer().peekTok().is(AsmToken::Percent))));
+    if (ELFForm) {
+      bool NoBits = false;
+      if (getLexer().is(AsmToken::Comma)) {
+        Lex();
+        if (getLexer().is(AsmToken::At) || getLexer().is(AsmToken::Percent))
+          Lex();
+        if (getLexer().is(AsmToken::Identifier))
+          NoBits = getTok().getIdentifier() == "nobits";
+      }
+      if (!SectionName.starts_with(".note.") && !IsRelRO)
+        Flags = convertELFSectionFlags(FlagsStr, NoBits);
+      // Entry size and group/comdat have no COFF equivalent here.
+      while (getLexer().isNot(AsmToken::EndOfStatement) &&
+             getLexer().isNot(AsmToken::Eof))
+        Lex();
+      parseSectionSwitch(SectionName, Flags);
+      return false;
+    }
 
     if (parseSectionFlags(SectionName, FlagsStr, &Flags))
       return true;
@@ -469,6 +620,13 @@ bool COFFAsmParser::parseDirectiveScl(StringRef, SMLoc) {
 }
 
 bool COFFAsmParser::parseDirectiveType(StringRef, SMLoc) {
+  // ELF form ".type sym, @function": no COFF meaning outside .def/.endef.
+  if (getLexer().is(AsmToken::Identifier) &&
+      getLexer().peekTok().is(AsmToken::Comma)) {
+    getParser().eatToEndOfStatement();
+    return false;
+  }
+
   int64_t Type;
   if (getParser().parseAbsoluteExpression(Type))
     return true;
