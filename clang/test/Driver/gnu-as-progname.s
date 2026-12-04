@@ -14,7 +14,13 @@
 // CMD-SAME: "-filetype" "obj"
 // CMD-SAME: "-o" "{{.*}}out.obj"
 // CMD-NOT: Qy
-// CMD-NOT: noexecstack
+
+// --noexecstack is forwarded for ELF targets.
+// RUN: ln -s %clang %t/x86_64-linux-gnu-as
+// RUN: %t/x86_64-linux-gnu-as --noexecstack -o %t/out.o %s -### 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOEXEC %s
+// NOEXEC: "-cc1as"
+// NOEXEC-SAME: "-mnoexecstack"
 
 // Default output is a.out and the default input is stdin.
 // RUN: %t/x86_64-pc-windows-msvc-as -### 2>&1 < %s | FileCheck --check-prefix=DEF %s

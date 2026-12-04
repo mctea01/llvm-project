@@ -42,6 +42,7 @@
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/um/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/lib"
+// LINK-SAME: "-lldignoreenv"
 // LINK-NOT: /bogus/lib
 
 // Explicit choices win over the portable sysroot.
@@ -71,6 +72,7 @@
 // GNU-SAME: "-Xlink=-defaultlib:libcmt"
 // GNU-SAME: "-L[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/lib/x64"
 // GNU-SAME: "-L[[ROOT]]/lib"
+// GNU-SAME: "-Xlink=-lldignoreenv"
 // GNU-SAME: "--gc-sections"
 // GNU-SAME: "-lfoo"
 // GNU-NOT: lld-link
@@ -125,6 +127,7 @@
 // RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=PLAIN-MSVC %s
 // PLAIN-MSVC: lld-link{{(.exe)?}}"
+// PLAIN-MSVC-NOT: -lldignoreenv
 // RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wl,--gc-sections \
 // RUN:   -### %s 2>&1 | FileCheck --check-prefix=PLAIN-GNU %s
 // PLAIN-GNU: ld.lld{{(.exe)?}}" "-m" "i386pep" "--msvc-coff"
