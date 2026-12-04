@@ -34,6 +34,9 @@ zero:   .zero   8
         .section .data.rel.ro,"aw",@progbits
 relro:  .quad   func
 
+        .section .patch,"awx",@progbits
+patch:  ret
+
         .p2align 4
         .ident  "GCC: (GNU) 14"
         .version "01.01"
@@ -54,6 +57,11 @@ relro:  .quad   func
 // CHECK:      Name: .bss$zero
 // CHECK:        IMAGE_SCN_CNT_UNINITIALIZED_DATA
 // CHECK:      Name: .rdata$rel.ro
+// CHECK:      Name: .patch
+// CHECK:        IMAGE_SCN_CNT_CODE
+// CHECK:        IMAGE_SCN_MEM_EXECUTE
+// CHECK:        IMAGE_SCN_MEM_READ
+// CHECK:        IMAGE_SCN_MEM_WRITE
 // CHECK-NOT:  Name: .note
 // CHECK:      Name: func
 
