@@ -129,6 +129,24 @@ framed proc x:qword
   ret
 framed endp
 
+; A 32-bit self-move zero-extends a dword into a qword parameter, and an
+; array name passed as a scalar loads only its first element.
+zq proto :qword
+zd proto :dword
+.data
+elems byte 1, 2
+.code
+; CHECK-LABEL: zext_args:
+; CHECK: mov ecx, ecx
+; CHECK-NEXT: call zq
+; CHECK: movzx ecx, byte ptr [rip + elems]
+; CHECK-NEXT: call zd
+zext_args proc
+  invoke zq, ecx
+  invoke zd, elems
+  ret
+zext_args endp
+
 ; UNWIND-LABEL: StartAddress: callee
 ; UNWIND: FrameRegister: RBP
 ; UNWIND: ALLOC_SMALL size=40

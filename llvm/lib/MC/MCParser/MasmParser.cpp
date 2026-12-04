@@ -209,6 +209,9 @@ struct FieldInfo {
   // Size of a single entry in this field, in bytes ("type" in MASM standards).
   unsigned Type = 0;
 
+  // Declared type name of an integral field (e.g. "sdword"), if any.
+  std::string TypeName;
+
   FieldInitializer Contents;
 
   FieldInfo(FieldType FT) : Contents(FT) {}
@@ -1076,7 +1079,7 @@ private:
       unsigned Size, SmallVectorImpl<const MCExpr *> &Values,
       const AsmToken::TokenKind EndToken = AsmToken::EndOfStatement);
   bool emitIntegralValues(unsigned Size, unsigned *Count = nullptr);
-  bool addIntegralField(StringRef Name, unsigned Size);
+  bool addIntegralField(StringRef Name, unsigned Size, StringRef TypeName = "");
   bool parseDirectiveValue(StringRef IDVal, unsigned Size);
   bool parseDirectiveNamedValue(StringRef TypeName, unsigned Size,
                                 StringRef Name, SMLoc NameLoc);
@@ -3987,10 +3990,12 @@ bool MasmParser::emitIntegralValues(unsigned Size, unsigned *Count) {
 }
 
 // Add a field to the current structure.
-bool MasmParser::addIntegralField(StringRef Name, unsigned Size) {
+bool MasmParser::addIntegralField(StringRef Name, unsigned Size,
+                                  StringRef TypeName) {
   StructInfo &Struct = StructInProgress.back();
   FieldInfo &Field = Struct.addField(Name, FT_INTEGRAL, Size);
   IntFieldInfo &IntInfo = Field.Contents.IntInfo;
+  Field.TypeName = TypeName.lower();
 
   Field.Type = Size;
 
@@ -4014,7 +4019,7 @@ bool MasmParser::parseDirectiveValue(StringRef IDVal, unsigned Size) {
     // Initialize data value.
     if (emitIntegralValues(Size))
       return addErrorSuffix(" in '" + Twine(IDVal) + "' directive");
-  } else if (addIntegralField("", Size)) {
+  } else if (addIntegralField("", Size, IDVal)) {
     return addErrorSuffix(" in '" + Twine(IDVal) + "' directive");
   }
 
@@ -4039,7 +4044,7 @@ bool MasmParser::parseDirectiveNamedValue(StringRef TypeName, unsigned Size,
     Type.ElementSize = Size;
     Type.Length = Count;
     KnownType[Name.lower()] = Type;
-  } else if (addIntegralField(Name, Size)) {
+  } else if (addIntegralField(Name, Size, TypeName)) {
     return addErrorSuffix(" in '" + Twine(TypeName) + "' directive");
   }
 
@@ -7260,6 +7265,47 @@ StringRef invertCondCode(StringRef CC) {
       .Case("np", "p")
       .Default("");
 }
+// Split an operand into identifier tokens (offset, length), so that
+// brackets and other punctuation never hide or split a name.
+SmallVector<std::pair<size_t, size_t>, 8> hllIdentifiers(StringRef Operand) {
+  SmallVector<std::pair<size_t, size_t>, 8> Ids;
+  auto IsIdChar = [](char C) {
+    return isAlnum(C) || C == '_' || C == '@' || C == '?' || C == '$';
+  };
+  for (size_t I = 0, E = Operand.size(); I < E;) {
+    if (!IsIdChar(Operand[I])) {
+      ++I;
+      continue;
+    }
+    size_t B = I;
+    while (I < E && IsIdChar(Operand[I]))
+      ++I;
+    if (!isDigit(Operand[B]))
+      Ids.push_back({B, I - B});
+  }
+  return Ids;
+}
+
+bool isSignedTypeName(StringRef Name) {
+  std::string L = Name.lower();
+  return L == "sbyte" || L == "sword" || L == "sdword" || L == "sqword";
+}
+
+// The instruction parser only knows the unsigned PTR sizes: rewrite a
+// signed type name only where it is a size qualifier ("sdword ptr").
+std::string hllUnsign(StringRef Operand) {
+  std::string Text = Operand.str();
+  auto Ids = hllIdentifiers(Operand);
+  SmallVector<size_t, 2> Erase;
+  for (size_t I = 0; I + 1 < Ids.size(); ++I)
+    if (isSignedTypeName(Operand.substr(Ids[I].first, Ids[I].second)) &&
+        Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
+            .equals_insensitive("ptr"))
+      Erase.push_back(Ids[I].first);
+  for (size_t Pos : llvm::reverse(Erase))
+    Text.erase(Pos, 1);
+  return Text;
+}
 } // namespace
 
 /// Emit code that jumps to Target when Cond is true (JumpIfTrue) or false.
@@ -7314,63 +7360,74 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
     return emitHLLCondJump(Cond.drop_front().drop_back(), JumpIfTrue, Target,
                            Loc, OS);
 
-  // Split an operand into identifier tokens (offset, length), so that
-  // brackets and other punctuation never hide or split a name.
-  auto Identifiers = [](StringRef Operand) {
-    SmallVector<std::pair<size_t, size_t>, 8> Ids;
-    auto IsIdChar = [](char C) {
-      return isAlnum(C) || C == '_' || C == '@' || C == '?' || C == '$';
+  auto Identifiers = hllIdentifiers;
+  auto IsSignedType = [&](StringRef Name) {
+    MasmType T;
+    return isSignedTypeName(Name) || (resolveType(Name, T) && T.Signed);
+  };
+  // The declared type of a structure field reference such as "var.f.g",
+  // "STRUCT.f" or "[reg].STRUCT.f", or "" when it is not one.
+  auto FieldTypeName = [&](ArrayRef<StringRef> Path) -> std::string {
+    auto FindStruct = [&](StringRef N) -> const StructInfo * {
+      auto It = Structs.find(N.lower());
+      return It == Structs.end() ? nullptr : &It->second;
     };
-    for (size_t I = 0, E = Operand.size(); I < E;) {
-      if (!IsIdChar(Operand[I])) {
-        ++I;
+    const StructInfo *S = FindStruct(Path[0]);
+    if (!S) {
+      auto It = KnownType.find(Path[0].lower());
+      if (It != KnownType.end())
+        S = FindStruct(It->second.Name);
+    }
+    for (size_t I = 1; S && I < Path.size(); ++I) {
+      auto FIt = S->FieldsByName.find(Path[I].lower());
+      if (FIt == S->FieldsByName.end()) {
+        S = FindStruct(Path[I]);
         continue;
       }
-      size_t B = I;
-      while (I < E && IsIdChar(Operand[I]))
-        ++I;
-      if (!isDigit(Operand[B]))
-        Ids.push_back({B, I - B});
+      const FieldInfo &F = S->Fields[FIt->second];
+      if (F.Contents.FT == FT_STRUCT) {
+        S = &F.Contents.StructInfo.Structure;
+        continue;
+      }
+      return I + 1 == Path.size() ? F.TypeName : std::string();
     }
-    return Ids;
-  };
-  auto IsSignedType = [](StringRef Name) {
-    std::string L = Name.lower();
-    return L == "sbyte" || L == "sword" || L == "sdword" || L == "sqword";
+    return std::string();
   };
   // An explicit "type PTR" decides the signedness; otherwise the declared
-  // type of a referenced variable does.
+  // type of a referenced variable or structure field does.
   auto IsSigned = [&](StringRef Operand) {
     auto Ids = Identifiers(Operand);
     for (size_t I = 0; I + 1 < Ids.size(); ++I)
       if (Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
               .equals_insensitive("ptr"))
         return IsSignedType(Operand.substr(Ids[I].first, Ids[I].second));
-    for (auto [B, N] : Ids) {
-      StringRef Id = Operand.substr(B, N);
-      if (IsSignedType(Id))
+    for (size_t I = 0; I < Ids.size();) {
+      // Group names joined by '.' into one reference.
+      SmallVector<StringRef, 4> Path;
+      size_t J = I;
+      Path.push_back(Operand.substr(Ids[J].first, Ids[J].second));
+      while (J + 1 < Ids.size() &&
+             Ids[J + 1].first == Ids[J].first + Ids[J].second + 1 &&
+             Operand[Ids[J].first + Ids[J].second] == '.') {
+        ++J;
+        Path.push_back(Operand.substr(Ids[J].first, Ids[J].second));
+      }
+      I = J + 1;
+      if (isSignedTypeName(Path[0]))
         return true;
-      auto It = KnownType.find(Id.lower());
+      if (Path.size() > 1) {
+        std::string FT = FieldTypeName(Path);
+        if (!FT.empty() && IsSignedType(FT))
+          return true;
+        continue;
+      }
+      auto It = KnownType.find(Path[0].lower());
       if (It != KnownType.end() && IsSignedType(It->second.Name))
         return true;
     }
     return false;
   };
-  // The instruction parser only knows the unsigned PTR sizes: rewrite a
-  // signed type name only where it is a size qualifier ("sdword ptr").
-  auto Unsign = [&](StringRef Operand) {
-    std::string Text = Operand.str();
-    auto Ids = Identifiers(Operand);
-    SmallVector<size_t, 2> Erase;
-    for (size_t I = 0; I + 1 < Ids.size(); ++I)
-      if (IsSignedType(Operand.substr(Ids[I].first, Ids[I].second)) &&
-          Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
-              .equals_insensitive("ptr"))
-        Erase.push_back(Ids[I].first);
-    for (size_t Pos : llvm::reverse(Erase))
-      Text.erase(Pos, 1);
-    return Text;
-  };
+  auto Unsign = hllUnsign;
 
   // Primary condition.
   StringRef CC;
@@ -7650,10 +7707,27 @@ bool MasmParser::parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
         return Error(DirectiveLoc,
                      "'.untilcxz' supports a single '==' or '!=' condition");
       size_t Pos = Eq != StringRef::npos ? Eq : Ne;
-      OS << "cmp " << C.substr(0, Pos).trim() << ", "
-         << C.substr(Pos + 2).trim() << "\n";
-      // Repeat while the condition is false.
-      OS << (Eq != StringRef::npos ? "loopne " : "loope ") << B.Top << "\n";
+      std::string LHS = hllUnsign(C.substr(0, Pos).trim());
+      std::string RHS = hllUnsign(C.substr(Pos + 2).trim());
+      int64_t LV, RV;
+      bool LConst = tryEvaluateConstant(LHS, LV);
+      bool RConst = tryEvaluateConstant(RHS, RV);
+      if (LConst && RConst) {
+        // A constant condition: LOOP still counts down the register.
+        bool Done = (LV == RV) == (Eq != StringRef::npos);
+        OS << "loop " << (Done ? B.Exit : B.Top) << "\n";
+      } else {
+        // The comparison is symmetric: keep the immediate on the right.
+        if (LConst) {
+          LHS = std::move(RHS);
+          RHS = std::to_string(LV) + "t";
+        } else if (RConst) {
+          RHS = std::to_string(RV) + "t";
+        }
+        OS << "cmp " << LHS << ", " << RHS << "\n";
+        // Repeat while the condition is false.
+        OS << (Eq != StringRef::npos ? "loopne " : "loope ") << B.Top << "\n";
+      }
     }
     OS << B.Exit << ":\n";
     break;
@@ -9228,6 +9302,11 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
 
   // Parameter layout.
   const bool Is64 = is64Bit();
+  if (!Is64 && (P.Lang == LANG_FASTCALL || P.Lang == LANG_VECTORCALL) &&
+      !P.Params.empty())
+    // Keep the procedure open so that its ENDP still matches.
+    Error(NameLoc, "32-bit register calling conventions are not "
+                   "supported for procedures with parameters");
   const char *FrameReg = Is64 ? "rbp" : "ebp";
   unsigned Offset = Is64 ? 16 : 8;
   bool Reverse =
@@ -9823,6 +9902,10 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
 
   MasmLanguage Lang = Proto->Lang;
   const bool Is64 = is64Bit();
+  if (!Is64 && (Lang == LANG_FASTCALL || Lang == LANG_VECTORCALL) &&
+      !Args.empty())
+    return Error(Loc, "'invoke' does not support 32-bit register calling "
+                      "conventions with arguments");
   struct ArgInfo {
     std::string Text;
     bool Addr = false;
@@ -9876,7 +9959,9 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
     auto KT = KnownType.find(A.lower());
     if (KT != KnownType.end()) {
       Info.IsMem = true;
-      Info.MemSize = KT->second.Size;
+      // A scalar use of an array name refers to its first element.
+      Info.MemSize =
+          KT->second.ElementSize ? KT->second.ElementSize : KT->second.Size;
       MasmType T;
       Info.MemSigned = resolveType(KT->second.Name, T) && T.Signed;
       Info.Mem = A.str();
@@ -10178,7 +10263,9 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
                 (PSize >= 8 && Signed ? Reg64 : R32[I]) + ", " + A.Text + "\n";
       else if (RS == 4 && PSize >= 8 && Signed)
         Text += "movsxd " + Reg64 + ", " + A.Text + "\n";
-      else if (!StringRef(Dst).equals_insensitive(A.Text))
+      else if (!StringRef(Dst).equals_insensitive(A.Text) ||
+               (RS == 4 && PSize >= 8))
+        // A 32-bit self-move still zero-extends into the full register.
         Text += "mov " + Dst + ", " + A.Text + "\n";
     } else if (A.IsMem) {
       unsigned S = A.MemSize ? A.MemSize : PSize;
