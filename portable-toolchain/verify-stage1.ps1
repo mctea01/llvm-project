@@ -1,6 +1,7 @@
 # Stage 1: driver + portable sysroot, with no Visual Studio environment.
 # Builds and runs Win32 programs with clang and clang-cl, with and without
-# ThinLTO, and a Vulkan program when <Prefix>\include\vulkan\vulkan.h exists.
+# ThinLTO, and a Vulkan program when <Prefix>\include\vulkan\vulkan.h and
+# <Prefix>\lib\vulkan-1.lib exist.
 #
 # Usage: pwsh -File verify-stage1.ps1 -Prefix D:\Toolchain
 param([string]$Prefix = "D:\Toolchain")
@@ -53,7 +54,9 @@ Step "DLL + implib"     {
     if ($? -and -not (Test-Path answer.lib)) { $global:LASTEXITCODE = 1 }
 }
 
-if (Test-Path (Join-Path $Prefix "include\vulkan\vulkan.h")) {
+$vkHeader = Test-Path (Join-Path $Prefix "include\vulkan\vulkan.h")
+$vkLib = Test-Path (Join-Path $Prefix "lib\vulkan-1.lib")
+if ($vkHeader -and $vkLib) {
     Set-Content -Encoding UTF8 vk.c @'
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -62,7 +65,8 @@ int main(void) { uint32_t v = 0; vkEnumerateInstanceVersion(&v);
 '@
     Step "Vulkan (no -I/-L)" { clang -flto=thin vk.c -lvulkan-1 -o vk.exe; if ($?) { .\vk.exe } }
 } else {
-    Write-Host "SKIP: Vulkan headers not installed in $Prefix\include"
+    if (-not $vkHeader) { Write-Host "SKIP: Vulkan headers not installed in $Prefix\include" }
+    else { Write-Host "SKIP: vulkan-1.lib not installed in $Prefix\lib (headers found; copy the Vulkan loader import library there)" }
 }
 
 Pop-Location
