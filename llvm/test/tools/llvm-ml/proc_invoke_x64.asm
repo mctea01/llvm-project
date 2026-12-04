@@ -8,6 +8,9 @@ Fn6 proto a:qword, b:dword, c:real8, d:sword, e:qword, f:byte
 PFN typedef proto :qword
 PPFN typedef ptr PFN
 two proto :qword, :qword
+vfn proto :real8, :vararg
+five proto :qword, :qword, :qword, :qword, :sqword
+s64 proto :sqword
 
 .data
 msg byte "hi", 0
@@ -65,7 +68,7 @@ caller proc
 ; CHECK: lea rax, [rip + msg]
 ; CHECK: mov qword ptr [rsp + 32], rax
 ; CHECK: movzx eax, byte ptr [rip + b8]
-; CHECK: mov dword ptr [rsp + 40], eax
+; CHECK: mov qword ptr [rsp + 40], rax
 ; CHECK: mov edx, 5
 ; CHECK: movsd xmm2, qword ptr [rip + dval]
 ; CHECK: movsx r9d, word ptr [rip + w16]
@@ -93,6 +96,29 @@ caller proc
   invoke two, qword ptr [rsp+8], addr [rsp+16]
   ret
 caller endp
+
+; A narrow signed value fills the whole qword stack slot or register.
+; CHECK-LABEL: widen:
+; CHECK: movsxd rax, eax
+; CHECK: mov qword ptr [rsp + 32], rax
+; CHECK: movsx rcx, word ptr [rip + w16]
+; Variadic calls also pass register reals in the integer registers.
+; CHECK: movsd xmm0, qword ptr [rip + dval]
+; CHECK: movq rcx, xmm0
+; CHECK: movq rdx, xmm1
+; Generated numbers do not depend on the current radix.
+; CHECK: sub rsp, 40
+; CHECK: mov rcx, 16
+; CHECK: add rsp, 40
+widen proc
+  invoke five, 0, 0, 0, 0, eax
+  invoke s64, w16
+  invoke vfn, dval, xmm1
+.radix 16
+  invoke s64, 10
+.radix 10
+  ret
+widen endp
 
 ; A frame keeps RSP aligned, so no padding there.
 ; CHECK-LABEL: framed:

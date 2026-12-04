@@ -9236,7 +9236,7 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
       S.Size = S.ElementSize = Param.Type.Size;
       S.Replacement = ptrTypeText(
           Param.Type.Name, Param.Type.IsStruct,
-          ("[" + Twine(FrameReg) + "+" + Twine(Offset) + "]").str());
+          ("[" + Twine(FrameReg) + "+" + Twine(Offset) + "t]").str());
       P.Symbols[StringRef(Param.Name).lower()] = S;
       P.ParamBytes += Slot;
     } else {
@@ -9244,7 +9244,8 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
       ProcSymbol S;
       S.Offset = Offset;
       S.Size = S.ElementSize = pointerSize();
-      S.Replacement = ("[" + Twine(FrameReg) + "+" + Twine(Offset) + "]").str();
+      S.Replacement =
+          ("[" + Twine(FrameReg) + "+" + Twine(Offset) + "t]").str();
       P.Symbols[StringRef(Param.Name).lower()] = S;
     }
     Offset += Slot;
@@ -9381,7 +9382,7 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
     bool IsStruct = Type.consume_back("\x01");
     int Off = S.Offset - int(UsesBytes);
     S.Replacement = ptrTypeText(
-        Type, IsStruct, ("[" + Twine(FrameReg) + Twine(Off) + "]").str());
+        Type, IsStruct, ("[" + Twine(FrameReg) + Twine(Off) + "t]").str());
   }
   (void)FramePointer;
 
@@ -9391,8 +9392,8 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
     for (const std::string &R : P.Uses)
       Regs += (Regs.empty() ? "" : ",") + R;
     Text = OptionPrologue + " " + P.Name + ", 0, " +
-           std::to_string(P.ParamBytes) + ", " + std::to_string(LocalBytes) +
-           ", <" + Regs + ">, <" + P.PrologueArg + ">\n";
+           std::to_string(P.ParamBytes) + "t, " + std::to_string(LocalBytes) +
+           "t" + ", <" + Regs + ">, <" + P.PrologueArg + ">\n";
   } else if (OptionPrologue != "none") {
     // Win64: the caller only reserves the home slots of the register
     // parameters; store them so the [rbp+16+8*i] references are valid.
@@ -9402,7 +9403,7 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
         const ProcParam &Param = P.Params[I];
         if (Param.Vararg)
           break;
-        std::string Slot = "[rsp+" + std::to_string(8 + 8 * I) + "]";
+        std::string Slot = "[rsp+" + std::to_string(8 + 8 * I) + "t]";
         if (Param.Type.Real)
           Text += std::string(Param.Type.Size == 4 ? "movss dword ptr "
                                                    : "movsd qword ptr ") +
@@ -9426,9 +9427,9 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
     }
     if (P.HasFrame && LocalBytes) {
       Text += std::string("sub ") + StackReg + ", " +
-              std::to_string(LocalBytes) + "\n";
+              std::to_string(LocalBytes) + "t\n";
       if (P.Framed)
-        Text += ".allocstack " + std::to_string(LocalBytes) + "\n";
+        Text += ".allocstack " + std::to_string(LocalBytes) + "t\n";
     }
     if (P.Framed && (P.HasFrame || !P.Uses.empty()))
       Text += ".endprolog\n";
@@ -9452,14 +9453,14 @@ std::string MasmParser::epilogueText(const ProcInfo &P) const {
     for (const std::string &R : P.Uses)
       Regs += (Regs.empty() ? "" : ",") + R;
     return OptionEpilogue + " " + P.Name + ", 0, " +
-           std::to_string(P.ParamBytes) + ", " + std::to_string(P.LocalBytes) +
-           ", <" + Regs + ">, <" + P.PrologueArg + ">\n";
+           std::to_string(P.ParamBytes) + "t, " + std::to_string(P.LocalBytes) +
+           "t" + ", <" + Regs + ">, <" + P.PrologueArg + ">\n";
   }
   unsigned UsesBytes = P.Uses.size() * pointerSize();
   if (P.HasFrame && (P.LocalBytes || !P.Uses.empty())) {
     if (UsesBytes)
       Text += std::string("lea ") + StackReg + ", [" + FrameReg + "-" +
-              std::to_string(UsesBytes) + "]\n";
+              std::to_string(UsesBytes) + "t]\n";
     else
       Text += std::string("mov ") + StackReg + ", " + FrameReg + "\n";
   }
@@ -9495,7 +9496,7 @@ bool MasmParser::handleProcRet(StringRef IDVal, SMLoc IDLoc) {
     if (!Operand.empty())
       Text += " " + Operand.str();
     else if (RetBytes)
-      Text += " " + std::to_string(RetBytes);
+      Text += " " + std::to_string(RetBytes) + "t";
     Text += "\n";
   }
   ++RawRetCount;
@@ -9680,7 +9681,7 @@ bool MasmParser::rewriteProcSymbols(StringRef Line, std::string &Out) const {
                    : (PrevId == "lengthof" || PrevId == "length") ? S->Length
                                                                   : S->Size;
       Out.resize(PrevOutPos);
-      Out.append(std::to_string(V));
+      Out.append(std::to_string(V) + "t");
     } else {
       Out.append(S->Replacement);
     }
@@ -9878,8 +9879,8 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
     if (!Off)
       return Mem.str();
     if (Mem.ends_with("]"))
-      return (Mem.drop_back() + "+" + Twine(Off) + "]").str();
-    return (Mem + "+" + Twine(Off)).str();
+      return (Mem.drop_back() + "+" + Twine(Off) + "t]").str();
+    return (Mem + "+" + Twine(Off) + "t").str();
   };
   auto RegFamily = [](StringRef R) -> std::string {
     std::string L = R.lower();
@@ -9928,7 +9929,7 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
     if (!Delta || !Mentions(Operand, "sp") || !Operand.contains('['))
       return Operand.str();
     size_t Close = Operand.rfind(']');
-    return (Operand.substr(0, Close) + "+" + Twine(Delta) +
+    return (Operand.substr(0, Close) + "+" + Twine(Delta) + "t" +
             Operand.substr(Close))
         .str();
   };
@@ -10025,7 +10026,7 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
                             "arguments");
     Text += "call " + Rebase(Target, Pushed) + "\n";
     if (Pushed && (!isCalleeCleanup(Lang) || Proto->Vararg))
-      Text += "add esp, " + std::to_string(Pushed) + "\n";
+      Text += "add esp, " + std::to_string(Pushed) + "t\n";
     return emitHLLText(Loc, Text);
   }
 
@@ -10045,7 +10046,7 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
       Pad = (8 + (OptionPrologue == "none" ? 0 : 8 * P.Uses.size())) % 16;
   }
   unsigned Stack = alignTo(std::max<size_t>(4, NumArgs) * 8, 16) + Pad;
-  Text += "sub rsp, " + std::to_string(Stack) + "\n";
+  Text += "sub rsp, " + std::to_string(Stack) + "t\n";
   auto SizeName = [](unsigned S) -> std::string {
     return S == 1 ? "byte" : S == 2 ? "word" : S == 4 ? "dword" : "qword";
   };
@@ -10063,35 +10064,46 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
                             "' uses RAX, which 'invoke' overwrites while "
                             "storing another stack argument");
     RebaseArg(A, Stack);
-    if (A.Addr || !A.IsReg)
-      RaxUsed = true;
     const ProcParam *Param =
         I < Proto->Params.size() ? &Proto->Params[I] : nullptr;
-    std::string Dest = "[rsp+" + std::to_string(I * 8) + "]";
+    std::string Dest = "[rsp+" + std::to_string(I * 8) + "t]";
     bool Signed = A.MemSigned || (Param && Param->Type.Signed);
+    bool Real = Param && Param->Type.Real;
+    bool IsXmm = A.IsReg && StringRef(A.Text).starts_with_insensitive("xmm");
+    if (!IsXmm && !(A.IsReg && A.RegSize >= 8))
+      RaxUsed = true;
+    // Integer arguments fill the whole 8-byte slot, extended according to
+    // their signedness; reals are stored at their own size.
+    auto ExtendToRax = [&](StringRef Src, unsigned S) {
+      if (S >= 8)
+        Text += "mov rax, " + Src.str() + "\n";
+      else if (S == 4)
+        Text += Signed ? "movsxd rax, " + Src.str() + "\n"
+                       : "mov eax, " + Src.str() + "\n";
+      else
+        Text += std::string(Signed ? "movsx rax, " : "movzx eax, ") +
+                Src.str() + "\n";
+      Text += "mov qword ptr " + Dest + ", rax\n";
+    };
     if (A.Addr) {
       Text += "lea rax, " + A.Text + "\nmov qword ptr " + Dest + ", rax\n";
+    } else if (IsXmm) {
+      Text += std::string(Real && Param->Type.Size == 4 ? "movss dword ptr "
+                                                        : "movsd qword ptr ") +
+              Dest + ", " + A.Text + "\n";
     } else if (A.IsReg) {
-      if (StringRef(A.Text).starts_with_insensitive("xmm"))
-        Text += std::string(Param && Param->Type.Real && Param->Type.Size == 4
-                                ? "movss dword ptr "
-                                : "movsd qword ptr ") +
-                Dest + ", " + A.Text + "\n";
+      if (A.RegSize >= 8)
+        Text += "mov qword ptr " + Dest + ", " + A.Text + "\n";
       else
-        Text += "mov " + SizeName(A.RegSize) + " ptr " + Dest + ", " + A.Text +
-                "\n";
+        ExtendToRax(A.Text, A.RegSize);
     } else if (A.IsMem) {
       unsigned S = A.MemSize ? A.MemSize : (Param ? Param->Type.Size : 8);
-      if (S >= 8)
-        Text += "mov rax, qword ptr " + A.Mem + "\nmov qword ptr " + Dest +
-                ", rax\n";
-      else if (S == 4)
+      if (Real && S == 4)
         Text += "mov eax, dword ptr " + A.Mem + "\nmov dword ptr " + Dest +
                 ", eax\n";
       else
-        Text += std::string(Signed ? "movsx" : "movzx") + " eax, " +
-                SizeName(S) + " ptr " + A.Mem + "\nmov dword ptr " + Dest +
-                ", eax\n";
+        ExtendToRax(SizeName(std::min(S, 8u)) + " ptr " + A.Mem,
+                    std::min(S, 8u));
     } else {
       Text += "mov rax, " + A.Text + "\nmov qword ptr " + Dest + ", rax\n";
     }
@@ -10119,20 +10131,29 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
                      : A.IsMem && A.MemSize ? A.MemSize
                                             : 8;
     bool Signed = A.MemSigned || (Param && Param->Type.Signed);
-    if (Param && Param->Type.Real) {
+    bool XmmVararg =
+        !Param && A.IsReg && StringRef(A.Text).starts_with_insensitive("xmm");
+    if ((Param && Param->Type.Real) || XmmVararg) {
       std::string X = "xmm" + std::to_string(I);
-      std::string Mov = Param->Type.Size == 4 ? "movss" : "movsd";
+      unsigned RealSize = Param ? Param->Type.Size : 8;
+      std::string Mov = RealSize == 4 ? "movss" : "movsd";
       if (A.IsReg) {
         if (!StringRef(A.Text).equals_insensitive(X))
           Text += "movaps " + X + ", " + A.Text + "\n";
       } else if (A.IsMem) {
-        Text += Mov + " " + X + ", " + SizeName(Param->Type.Size) + " ptr " +
-                A.Mem + "\n";
+        Text +=
+            Mov + " " + X + ", " + SizeName(RealSize) + " ptr " + A.Mem + "\n";
       } else {
         return Error(Loc, "floating-point 'invoke' arguments must be in a "
                           "register or memory");
       }
       Assigned.push_back("x" + std::to_string(I));
+      // Variadic callees read register arguments from the integer
+      // registers as well.
+      if (Proto->Vararg) {
+        Text += std::string("movq ") + R64[I] + ", " + X + "\n";
+        Assigned.push_back(RegFamily(R64[I]));
+      }
       continue;
     }
     std::string Reg64 = R64[I];
@@ -10160,8 +10181,9 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
       else if (S == 4)
         Text += std::string("mov ") + R32[I] + ", dword ptr " + A.Mem + "\n";
       else
-        Text += std::string(Signed ? "movsx " : "movzx ") + R32[I] + ", " +
-                SizeName(S) + " ptr " + A.Mem + "\n";
+        Text += std::string(Signed ? "movsx " : "movzx ") +
+                (PSize >= 8 && Signed ? Reg64 : R32[I]) + ", " + SizeName(S) +
+                " ptr " + A.Mem + "\n";
     } else {
       Text += "mov " + std::string(PSize >= 8 ? R64[I] : R32[I]) + ", " +
               A.Text + "\n";
@@ -10171,7 +10193,7 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
   if (CheckClobber(Target))
     return true;
   Text += "call " + Rebase(Target, Stack) + "\nadd rsp, " +
-          std::to_string(Stack) + "\n";
+          std::to_string(Stack) + "t\n";
   return emitHLLText(Loc, Text);
 }
 
