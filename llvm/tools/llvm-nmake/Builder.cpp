@@ -110,8 +110,25 @@ static size_t findInlineMarker(const std::string &S, size_t From) {
   return S.find("<<", From);
 }
 
+// File macros name files as written in the dependency, so a name with
+// spaces keeps its quotes when it reaches a command.
+static std::string commandName(const std::string &Name) {
+  if (Name.find_first_of(" \t") == std::string::npos ||
+      (Name.size() >= 2 && Name.front() == '"' && Name.back() == '"'))
+    return Name;
+  return "\"" + Name + "\"";
+}
+
 void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
-                          FileMacros &FM) {
+                          FileMacros &Plain) {
+  FileMacros FM;
+  FM.Target = commandName(Plain.Target);
+  for (const std::string &S : Plain.All)
+    FM.All.push_back(commandName(S));
+  for (const std::string &S : Plain.Newer)
+    FM.Newer.push_back(commandName(S));
+  for (const std::string &S : Plain.Inferred)
+    FM.Inferred.push_back(commandName(S));
   for (const Command &C : Cmds) {
     StringRef Rest = C.Text;
     bool Echo = true, Ignore = false, Repeat = false;

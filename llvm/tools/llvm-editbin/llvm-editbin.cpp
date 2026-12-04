@@ -399,6 +399,20 @@ bool editFile(const std::string &Path) {
       uint8_t *S = D.data() + SecOff + I * 40;
       StringRef N(reinterpret_cast<char *>(S), 8);
       N = N.take_until([](char C) { return C == 0; });
+      // Object files keep names longer than 8 bytes in the string table,
+      // referenced as "/offset".
+      uint32_t StrOff;
+      if (!Image && N.size() > 1 && N[0] == '/' &&
+          !N.drop_front().getAsInteger(10, StrOff)) {
+        uint32_t SymPtr = read32le(Coff + (BigObj ? 48 : 8));
+        uint32_t NumSyms = read32le(Coff + (BigObj ? 52 : 12));
+        uint64_t Table = SymPtr + (uint64_t)NumSyms * (BigObj ? 20 : 18);
+        if (Table + StrOff < D.size()) {
+          StringRef Rest(reinterpret_cast<char *>(D.data() + Table + StrOff),
+                         D.size() - Table - StrOff);
+          N = Rest.take_until([](char C) { return C == 0; });
+        }
+      }
       if (N != E.Name)
         continue;
       Found = true;

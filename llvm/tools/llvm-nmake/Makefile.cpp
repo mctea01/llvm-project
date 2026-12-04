@@ -59,6 +59,7 @@ static std::string trim(StringRef S) { return S.trim(" \t\r\n").str(); }
 // macro invocations $(...) and quoted strings.
 static size_t findTopLevel(StringRef S, StringRef Chars, size_t From = 0) {
   bool InQuote = false;
+  int Braces = 0; // {dir;dir} search paths and {path} in inference rules
   for (size_t I = From; I < S.size(); ++I) {
     char C = S[I];
     if (C == '"') {
@@ -66,6 +67,16 @@ static size_t findTopLevel(StringRef S, StringRef Chars, size_t From = 0) {
       continue;
     }
     if (InQuote)
+      continue;
+    if (C == '{') {
+      ++Braces;
+      continue;
+    }
+    if (C == '}' && Braces > 0) {
+      --Braces;
+      continue;
+    }
+    if (Braces > 0)
       continue;
     if (C == '$' && I + 1 < S.size()) {
       if (S[I + 1] == '$') {

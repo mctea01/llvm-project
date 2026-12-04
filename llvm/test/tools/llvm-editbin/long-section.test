@@ -1,0 +1,19 @@
+## /SECTION finds object sections whose names live in the string table.
+
+# RUN: yaml2obj %s -o %t.obj
+# RUN: llvm-editbin /nologo /section:.longsection,!r %t.obj 2>&1 | count 0
+# RUN: llvm-readobj --sections %t.obj | FileCheck %s
+# CHECK:      Name: .longsection
+# CHECK:      Characteristics [ (0x40)
+# CHECK-NEXT:   IMAGE_SCN_CNT_INITIALIZED_DATA (0x40)
+# CHECK-NEXT: ]
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [  ]
+sections:
+  - Name:            .longsection
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_READ ]
+    SectionData:     '01'
+symbols:
