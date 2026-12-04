@@ -161,6 +161,23 @@ names_test PROC
   ret
 names_test ENDP
 
+; An explicit PTR cast decides signedness, and a signed cast in a
+; single-operand condition is reduced to plain size.
+cast_test PROC
+; CHECK-LABEL: cast_test:
+  .if dword ptr [sv] < 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rip + sv], 0
+; CHECK-NEXT: jae
+  .if sdword ptr [rax]
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rax], 0
+; CHECK-NEXT: je
+  ret
+cast_test ENDP
+
 ; A text macro as the leading operand of a condition.
 reg_tm textequ <eax>
 ; CHECK-LABEL: textmacro_test:
