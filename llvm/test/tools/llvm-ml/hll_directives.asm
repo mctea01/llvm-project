@@ -186,4 +186,37 @@ radix_test PROC
 radix_test ENDP
 .radix 10
 
+; Constant expressions and named constants in conditions.
+LIMIT_C EQU 5
+ALWAYS_C EQU 1
+NEVER_C EQU 0
+; CHECK-LABEL: const_test:
+; CHECK: cmp eax, -1
+; CHECK-NEXT: jne
+; CHECK: cmp eax, 5
+; CHECK-NEXT: jbe
+; CHECK: cmp eax, 6
+; CHECK-NEXT: jne
+; CHECK: jmp [[NEVER:@C[0-9A-F]+]]
+; CHECK-NEXT: int3
+; CHECK-NEXT: [[NEVER]]:
+const_test PROC
+  .if -1 == eax
+    nop
+  .endif
+  .if LIMIT_C < eax
+    nop
+  .endif
+  .if eax == LIMIT_C + 1
+    nop
+  .endif
+  .if NEVER_C
+    int3
+  .endif
+  .while ALWAYS_C
+    .break
+  .endw
+  ret
+const_test ENDP
+
 end
