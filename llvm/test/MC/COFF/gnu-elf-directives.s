@@ -43,6 +43,10 @@ notype: .zero   4
         .section .patch,"awx",@progbits
 patch:  ret
 
+        .section .text.cd,"xr",discard,cdsym
+        .globl  cdsym
+cdsym:  ret
+
         .p2align 4
         .ident  "GCC: (GNU) 14"
         .version "01.01"
@@ -73,6 +77,8 @@ patch:  ret
 // CHECK:        IMAGE_SCN_MEM_EXECUTE
 // CHECK:        IMAGE_SCN_MEM_READ
 // CHECK:        IMAGE_SCN_MEM_WRITE
+// CHECK:      Name: .text.cd
+// CHECK:        IMAGE_SCN_LNK_COMDAT
 // CHECK-NOT:  Name: .note
 // CHECK:      Name: func
 
