@@ -28,7 +28,9 @@ set(LLVM_ENABLE_RUNTIMES "compiler-rt;libcxx;openmp;flang-rt" CACHE STRING "")
 
 # 3. 目標架構
 set(LLVM_TARGETS_TO_BUILD "all" CACHE STRING "")
-set(LLVM_RUNTIME_TARGETS "default;amdgcn-amd-amdhsa;nvptx64-nvidia-cuda;x86_64-pc-windows-msvc;i686-pc-windows-msvc;aarch64-pc-windows-msvc" CACHE STRING "")
+set(LLVM_RUNTIME_TARGETS "default;x86_64-pc-windows-msvc" CACHE STRING "")
+set(LLVM_BUILTIN_TARGETS "default;x86_64-pc-windows-msvc;i686-pc-windows-msvc;aarch64-pc-windows-msvc" CACHE STRING "")
+set(LIBC_GPU_BUILD OFF CACHE BOOL "")
 
 # 4. 動態 CRT (/MD)，bin\ 內附 Redist DLL
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "")
@@ -54,6 +56,12 @@ set(LLVM_PARALLEL_LINK_JOBS "4" CACHE STRING "")
 
 # 7. 依賴庫
 set(DEP_DIR "D:/source/LLVM")
+
+set(LLVM_ENABLE_LZMA "FORCE_ON" CACHE STRING "")
+set(LIBLZMA_INCLUDE_DIR "${DEP_DIR}/include" CACHE PATH "")
+set(LIBLZMA_LIBRARY "${DEP_DIR}/lib/lzma.lib" CACHE FILEPATH "")
+
+set(MSVC_DIA_SDK_DIR "C:/Program Files/Microsoft Visual Studio/2022/Community/DIA SDK/" CACHE STRING "")
 
 set(LLVM_ENABLE_ZLIB "FORCE_ON" CACHE STRING "")
 set(ZLIB_INCLUDE_DIR "${DEP_DIR}/include" CACHE PATH "")
