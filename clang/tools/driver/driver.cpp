@@ -165,11 +165,17 @@ static void translateGNUAsArgs(SmallVectorImpl<const char *> &ArgVector,
     } else if (A == "--noexecstack") {
       // Meaningful for ELF targets (emits .note.GNU-stack).
       Out.push_back("-Wa,--noexecstack");
+    } else if (A == "-msyntax=intel" || A == "-msyntax=att") {
+      // The integrated assembler implements Intel syntax without register
+      // prefixes (-mnaked-reg); %-prefixed registers are diagnosed rather
+      // than silently assembled as AT&T operands.
+      Out.push_back(A == "-msyntax=intel" ? "-masm=intel" : "-masm=att");
+    } else if (A == "-mnaked-reg" || A == "-mno-naked-reg") {
+      // See above.
     } else if (A == "-Qy" || A == "-Qn" || A == "-V" || A == "--execstack" ||
                A == "-K" || A == "-R" || A == "--warn" ||
                A == "--keep-locals" || A == "-L" ||
                A.starts_with("--hash-size=") || A.starts_with("-mmnemonic=") ||
-               A.starts_with("-msyntax=") ||
                A.starts_with("-mx86-used-note=") ||
                A.starts_with("--compress-debug-sections")) {
       // No equivalent needed for COFF output with the integrated assembler.

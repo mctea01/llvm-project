@@ -42,6 +42,13 @@
 // MAP-SAME: "-dwarf-version=5"
 // MAP-SAME: "{{-?}}-defsym" "FOO=1"
 
+// -msyntax selects the integrated assembler syntax.
+// RUN: %t/x86_64-pc-windows-msvc-as -msyntax=intel -mnaked-reg -o %t/out.obj %s -### 2>&1 \
+// RUN:   | FileCheck --check-prefix=INTEL %s
+// INTEL: "-cc1as"
+// INTEL-SAME: "-mllvm" "-x86-asm-syntax=intel"
+// INTEL-NOT: naked-reg
+
 // GNU style source for Linux assembles into a COFF object.
 // RUN: %t/x86_64-pc-windows-msvc-as --64 -o %t/out.obj %s
 // RUN: llvm-readobj --sections %t/out.obj | FileCheck --check-prefix=OBJ %s

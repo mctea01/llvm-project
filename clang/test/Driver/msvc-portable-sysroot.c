@@ -98,6 +98,14 @@
 // WRAP: "-m" "i386pe" "--msvc-coff"
 // WRAP-SAME: "-Xlink=/subsystem:windows"
 
+// Dash-prefixed lld-link options are wrapped too; GNU -l: and -L keep their
+// meaning.
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -fuse-ld=lld -Wl,--gc-sections,-pdb:foo.pdb,-nologo,-l:libx.a,-LC:/lib \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=DASH %s
+// DASH: "--msvc-coff"
+// DASH-SAME: "--gc-sections" "-Xlink=-pdb:foo.pdb" "-Xlink=-nologo" "-l:libx.a" "-LC:/lib"
+
 // clang-cl does not switch implicitly.
 // RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
 // RUN:   -Xlinker --gc-sections -### -- %s 2>&1 | FileCheck --check-prefix=CL %s
