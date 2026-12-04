@@ -47,6 +47,13 @@ patch:  ret
         .globl  cdsym
 cdsym:  ret
 
+        .section .text.u,"xr",unique,1
+u1:     ret
+        .section .text.u,"xr",unique,2
+u2:     ret
+        .section .bss.u,"bw",unique,3
+        .zero   4
+
         .p2align 4
         .ident  "GCC: (GNU) 14"
         .version "01.01"
@@ -79,6 +86,12 @@ cdsym:  ret
 // CHECK:        IMAGE_SCN_MEM_WRITE
 // CHECK:      Name: .text.cd
 // CHECK:        IMAGE_SCN_LNK_COMDAT
+// CHECK:      Name: .text.u
+// CHECK:        IMAGE_SCN_CNT_CODE
+// CHECK:      Name: .text.u
+// CHECK:        IMAGE_SCN_CNT_CODE
+// CHECK:      Name: .bss.u
+// CHECK:        IMAGE_SCN_CNT_UNINITIALIZED_DATA
 // CHECK-NOT:  Name: .note
 // CHECK:      Name: func
 
