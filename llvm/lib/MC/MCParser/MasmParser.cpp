@@ -1036,8 +1036,9 @@ private:
   unsigned RawRetCount = 0;
   DenseMap<MCSymbol *, unsigned> ScopedLabelOwner;
 
-  bool parseDirectiveProc(StringRef Name, SMLoc NameLoc);
-  bool parseDirectiveEndp(StringRef Name, SMLoc NameLoc);
+  bool parseDirectiveProc(StringRef Name, SMLoc NameLoc, StringRef Directive);
+  bool parseDirectiveEndp(StringRef Name, SMLoc NameLoc, StringRef Directive,
+                          SMLoc DirectiveLoc);
   bool parseDirectiveLocal(SMLoc Loc);
   bool parseDirectiveProto(StringRef Name, SMLoc NameLoc);
   bool parseDirectiveInvoke(SMLoc Loc);
@@ -2770,10 +2771,12 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     return parseDirectiveLabel(IDVal, IDLoc);
   case DK_PROC:
     Lex();
-    return parseDirectiveProc(IDVal, IDLoc);
-  case DK_ENDP:
+    return parseDirectiveProc(IDVal, IDLoc, nextVal);
+  case DK_ENDP: {
+    SMLoc DirLoc = getTok().getLoc();
     Lex();
-    return parseDirectiveEndp(IDVal, IDLoc);
+    return parseDirectiveEndp(IDVal, IDLoc, nextVal, DirLoc);
+  }
   case DK_PROTO:
     Lex();
     return parseDirectiveProto(IDVal, IDLoc);
@@ -8913,7 +8916,8 @@ bool MasmParser::parseDirectiveProto(StringRef Name, SMLoc NameLoc) {
 /// parseDirectiveProc
 ///   ::= name PROC [distance] [langtype] [visibility] [<prologuearg>]
 ///         [FRAME [:handler]] [USES reglist] [,] [param[:type] [, ...]]
-bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc) {
+bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
+                                    StringRef Directive) {
   if (!getStreamer().getCurrentFragment())
     return Error(NameLoc, "expected section directive");
 
@@ -8939,12 +8943,25 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc) {
     }
   }
 
+  int Stage = 0;
   while (getTok().is(AsmToken::Identifier) &&
          (peekTok().isNot(AsmToken::Colon) ||
           getTok().getString().equals_insensitive("frame"))) {
     StringRef W = getTok().getString();
     SMLoc WLoc = getTok().getLoc();
     std::string L = W.lower();
+    // Attributes come in order: distance, language, visibility, then
+    // FRAME / USES / <prologuearg>.
+    int WStage = (L == "near" || L == "near32" || L == "far" || L == "far32")
+                     ? 1
+                 : parseLanguageName(W)                               ? 2
+                 : (L == "private" || L == "public" || L == "export") ? 3
+                 : (L == "frame" || L == "uses")                      ? 4
+                                                                      : 0;
+    if (WStage && (WStage < Stage || (WStage < 4 && WStage == Stage)))
+      return Error(WLoc, "expected newline in '" + Directive + "' directive");
+    if (WStage)
+      Stage = WStage;
     if (L == "near" || L == "near32") {
       Lex();
     } else if (L == "far" || L == "far32") {
@@ -9275,9 +9292,10 @@ bool MasmParser::handleProcRet(StringRef IDVal, SMLoc IDLoc) {
 
 /// parseDirectiveEndp
 ///   ::= name ENDP
-bool MasmParser::parseDirectiveEndp(StringRef Name, SMLoc NameLoc) {
+bool MasmParser::parseDirectiveEndp(StringRef Name, SMLoc NameLoc,
+                                    StringRef Directive, SMLoc DirectiveLoc) {
   if (ProcStack.empty())
-    return Error(NameLoc, "endp outside of procedure block");
+    return Error(DirectiveLoc, "endp outside of procedure block");
   ProcInfo &P = ProcStack.back();
   if (!StringRef(P.Name).equals_insensitive(Name) &&
       !(DecoratedNames.count(Name.lower()) &&
@@ -9285,7 +9303,7 @@ bool MasmParser::parseDirectiveEndp(StringRef Name, SMLoc NameLoc) {
     return Error(NameLoc,
                  "endp does not match current procedure '" + P.Name + "'");
   if (parseEOL())
-    return true;
+    return addErrorSuffix(" in '" + Twine(Directive) + "' directive");
   // Unresolved forward references inside the procedure refer to symbols
   // outside of it.
   for (const auto &F : P.ForwardLabels) {

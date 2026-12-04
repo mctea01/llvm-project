@@ -20,6 +20,17 @@ f proc
   ret
 f endp
 
-; CHECK: :[[# @LINE + 1]]:1: error: endp outside of procedure block
+; CHECK: :[[# @LINE + 1]]:3: error: endp outside of procedure block
 g endp
+
+; Attributes must come in order: distance, language, visibility, FRAME/USES.
+; CHECK: :[[# @LINE + 1]]:16: error: expected newline in 'PROC' directive
+h1 PROC PUBLIC NEAR
+; CHECK: :[[# @LINE + 1]]:16: error: expected newline in 'PROC' directive
+h2 PROC PUBLIC C
+; CHECK: :[[# @LINE + 1]]:15: error: expected newline in 'PROC' directive
+h3 PROC FRAME PUBLIC
+h4 PROC
+; CHECK: :[[# @LINE + 1]]:9: error: expected newline in 'ENDP' directive
+h4 ENDP extra
 end
