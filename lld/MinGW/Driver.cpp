@@ -173,6 +173,40 @@ static std::string searchLibrary(StringRef name,
   return "";
 }
 
+// -lfoo in --msvc-coff mode: MSVC import/static libraries first, then the
+// GNU spellings. If nothing is found, pass "foo.lib" on and let the COFF
+// linker search its /libpath list and %LIB%.
+static std::string searchLibraryMSVC(StringRef name,
+                                     ArrayRef<StringRef> searchPaths,
+                                     bool bStatic) {
+  if (name.starts_with(":")) {
+    for (StringRef dir : searchPaths)
+      if (std::optional<std::string> s = findFile(dir, name.substr(1)))
+        return *s;
+    return name.substr(1).str();
+  }
+  for (StringRef dir : searchPaths) {
+    if (name.ends_with_insensitive(".lib"))
+      if (std::optional<std::string> s = findFile(dir, name))
+        return *s;
+    if (std::optional<std::string> s = findFile(dir, name + ".lib"))
+      return *s;
+    if (std::optional<std::string> s = findFile(dir, "lib" + name + ".lib"))
+      return *s;
+    if (std::optional<std::string> s = findFile(dir, "lib" + name + ".a"))
+      return *s;
+    if (!bStatic) {
+      if (std::optional<std::string> s = findFile(dir, "lib" + name + ".dll.a"))
+        return *s;
+      if (std::optional<std::string> s = findFile(dir, name + ".dll.a"))
+        return *s;
+    }
+  }
+  if (name.ends_with_insensitive(".lib"))
+    return name.str();
+  return (name + ".lib").str();
+}
+
 static bool isI386Target(const opt::InputArgList &args,
                          const Triple &defaultTarget) {
   auto *a = args.getLastArg(OPT_m);
@@ -231,8 +265,14 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
   std::vector<std::string> linkArgs;
   auto add = [&](const Twine &s) { linkArgs.push_back(s.str()); };
 
+  // --msvc-coff: plain MSVC ABI link driven by GNU ld style options. The
+  // COFF linker is not put into MinGW mode, so MSVC entry point and import
+  // library conventions apply and no MinGW runtime features are enabled.
+  bool msvcCoff = args.hasArg(OPT_msvc_coff);
+
   add("lld-link");
-  add("-lldmingw");
+  if (!msvcCoff)
+    add("-lldmingw");
 
   if (auto *a = args.getLastArg(OPT_entry)) {
     StringRef s = a->getValue();
@@ -285,8 +325,13 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
     add("-subsystem:" + subSysName + sep + subSysVer);
   }
 
-  if (auto *a = args.getLastArg(OPT_out_implib))
+  if (auto *a = args.getLastArg(OPT_out_implib)) {
     add("-implib:" + StringRef(a->getValue()));
+  } else if (msvcCoff && args.hasArg(OPT_shared)) {
+    SmallString<128> implib(args.getLastArgValue(OPT_o, "a.dll"));
+    sys::path::replace_extension(implib, "lib");
+    add("-implib:" + implib);
+  }
   if (auto *a = args.getLastArg(OPT_stack))
     add("-stack:" + StringRef(a->getValue()));
   if (auto *a = args.getLastArg(OPT_output_def))
@@ -323,12 +368,16 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
     } else if (args.hasArg(OPT_strip_debug)) {
       add("-debug:nodwarf,symtab");
     }
+  } else if (msvcCoff) {
+    // Like link.exe: no debug info unless --pdb is given.
   } else if (args.hasArg(OPT_strip_debug)) {
     add("-debug:symtab");
   } else if (!args.hasArg(OPT_strip_all)) {
     add("-debug:dwarf");
   }
-  if (auto *a = args.getLastArg(OPT_build_id)) {
+  if (msvcCoff && !args.hasArg(OPT_build_id)) {
+    // No implicit build id in MSVC mode.
+  } else if (auto *a = args.getLastArg(OPT_build_id)) {
     StringRef v = a->getValue();
     if (v == "none")
       add("-build-id:no");
@@ -413,14 +462,14 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
   else
     add("-demangle:no");
 
-  if (args.hasFlag(OPT_enable_auto_import, OPT_disable_auto_import, true))
+  if (args.hasFlag(OPT_enable_auto_import, OPT_disable_auto_import, !msvcCoff))
     add("-auto-import");
-  else
+  else if (!msvcCoff)
     add("-auto-import:no");
   if (args.hasFlag(OPT_enable_runtime_pseudo_reloc,
-                   OPT_disable_runtime_pseudo_reloc, true))
+                   OPT_disable_runtime_pseudo_reloc, !msvcCoff))
     add("-runtime-pseudo-reloc");
-  else
+  else if (!msvcCoff)
     add("-runtime-pseudo-reloc:no");
 
   if (args.hasFlag(OPT_allow_multiple_definition,
@@ -486,6 +535,14 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
 
   if (auto *a = args.getLastArg(OPT_rpath))
     warn("parameter " + a->getSpelling() + " has no effect on PE/COFF targets");
+  for (auto *a : args.filtered(OPT_soname, OPT_version_script)) {
+    if (msvcCoff)
+      warn("parameter " + a->getAsString(args) +
+           " has no effect on PE/COFF targets; use __declspec(dllexport) "
+           "or a .def file to control exports");
+    else
+      error("unknown argument: " + a->getAsString(args));
+  }
 
   for (auto *a : args.filtered(OPT_mllvm))
     add("-mllvm:" + StringRef(a->getValue()));
@@ -595,8 +652,11 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
       }
       break;
     case OPT_l:
-      add(prefix +
-          searchLibrary(a->getValue(), searchPaths, isStatic, dllPrefix));
+      if (msvcCoff)
+        add(prefix + searchLibraryMSVC(a->getValue(), searchPaths, isStatic));
+      else
+        add(prefix +
+            searchLibrary(a->getValue(), searchPaths, isStatic, dllPrefix));
       break;
     case OPT_whole_archive:
       prefix = "-wholearchive:";
