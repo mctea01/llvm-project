@@ -31,6 +31,7 @@
 #include "llvm/Option/ArgList.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/Compression.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FileUtilities.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/FormattedStream.h"
@@ -41,6 +42,7 @@
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
+#include "llvm/Support/VersionTuple.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/WithColor.h"
 #include "llvm/TargetParser/Host.h"
@@ -189,6 +191,64 @@ static int AssembleInput(StringRef ProgName, const Target *TheTarget,
   return Res;
 }
 
+// Return the subdirectory of Dir with the highest version-like name.
+static std::string latestVersionDir(StringRef Dir) {
+  std::string Best;
+  VersionTuple BestVersion;
+  std::error_code EC;
+  for (sys::fs::directory_iterator It(Dir, EC), End; It != End && !EC;
+       It.increment(EC)) {
+    StringRef Name = sys::path::filename(It->path());
+    VersionTuple V;
+    if (V.tryParse(Name))
+      continue;
+    if (Best.empty() || V > BestVersion) {
+      Best = It->path();
+      BestVersion = V;
+    }
+  }
+  return Best;
+}
+
+// When a Windows sysroot created by "xwin splat --use-winsysroot-style" sits
+// at <bindir>/../sysroot/msvc, search its MSVC and Windows SDK headers (which
+// include the SDK's .inc files) after /I and INCLUDE. Nothing is added when
+// the directory does not exist.
+static void addSysrootIncludeDirs(const char *Argv0,
+                                  std::vector<std::string> &IncludeDirs) {
+  std::string Exe = sys::fs::getMainExecutable(
+      Argv0, (void *)(intptr_t)&addSysrootIncludeDirs);
+  if (Exe.empty())
+    return;
+  SmallString<256> Root(sys::path::parent_path(sys::path::parent_path(Exe)));
+  sys::path::append(Root, "sysroot", "msvc");
+  if (!sys::fs::is_directory(Root))
+    return;
+  auto AddIfDir = [&](const Twine &Path) {
+    std::string P = Path.str();
+    if (sys::fs::is_directory(P) && !is_contained(IncludeDirs, P))
+      IncludeDirs.push_back(P);
+  };
+  SmallString<256> VC(Root);
+  sys::path::append(VC, "VC", "Tools", "MSVC");
+  std::string VCVer = latestVersionDir(VC);
+  if (!VCVer.empty()) {
+    SmallString<256> P(VCVer);
+    sys::path::append(P, "include");
+    AddIfDir(P);
+  }
+  SmallString<256> SDK(Root);
+  sys::path::append(SDK, "Windows Kits", "10", "Include");
+  std::string SDKVer = latestVersionDir(SDK);
+  if (!SDKVer.empty()) {
+    for (const char *Sub : {"shared", "um", "ucrt", "winrt"}) {
+      SmallString<256> P(SDKVer);
+      sys::path::append(P, Sub);
+      AddIfDir(P);
+    }
+  }
+}
+
 int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
   StringRef ProgName = sys::path::filename(Argv[0]);
 
@@ -320,6 +380,8 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
         IncludeDirs.push_back(Dir.str());
     }
   }
+  if (!InputArgs.hasArg(OPT_ignore_include_envvar))
+    addSysrootIncludeDirs(Argv[0], IncludeDirs);
   SrcMgr.setIncludeDirs(IncludeDirs);
   SrcMgr.setVirtualFileSystem(vfs::getRealFileSystem());
 

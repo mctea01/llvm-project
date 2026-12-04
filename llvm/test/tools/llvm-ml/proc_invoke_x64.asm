@@ -1,0 +1,94 @@
+; RUN: llvm-ml64 -filetype=s %s /Fo - | FileCheck %s
+; RUN: llvm-ml64 %s /Fo %t.obj
+; RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
+
+option casemap:none
+MessageBoxA proto :qword, :qword, :qword, :dword
+Fn6 proto a:qword, b:dword, c:real8, d:sword, e:qword, f:byte
+PFN typedef proto :qword
+PPFN typedef ptr PFN
+
+.data
+msg byte "hi", 0
+dval real8 1.5
+w16 sword -3
+b8 byte 7
+
+.code
+; CHECK: .seh_proc callee
+; CHECK-LABEL: callee:
+; CHECK: push rbp
+; CHECK: .seh_pushreg rbp
+; CHECK: mov rbp, rsp
+; CHECK: .seh_setframe rbp, 0
+; CHECK: push rbx
+; CHECK: .seh_pushreg rbx
+; CHECK: sub rsp, 40
+; CHECK: .seh_stackalloc 40
+; CHECK: .seh_endprologue
+; CHECK: mov rax, qword ptr [rbp + 16]
+; CHECK: mov dword ptr [rbp - 44], ecx
+; CHECK: lea rbx, [rbp - 40]
+; CHECK: cmp dword ptr [rbp - 44], 0
+; CHECK: cmp dword ptr [rbp + 24], 1
+; CHECK: lea rsp, [rbp - 8]
+; CHECK: pop rbx
+; CHECK: pop rbp
+; CHECK: ret
+; CHECK: .seh_endproc
+callee proc frame uses rbx a:qword, b:dword
+  local buf[32]:byte, cnt:dword
+  mov rax, a
+  mov cnt, ecx
+  lea rbx, buf
+  .if cnt == 0 && b != 1
+    xor eax, eax
+  .endif
+  ret
+callee endp
+
+; CHECK-LABEL: caller:
+caller proc
+; CHECK: sub rsp, 32
+; CHECK: mov rcx, 0
+; CHECK: lea rdx, [rip + msg]
+; CHECK: lea r8, [rip + msg]
+; CHECK: mov r9d, 0
+; CHECK: call MessageBoxA
+; CHECK: add rsp, 32
+  invoke MessageBoxA, 0, addr msg, addr msg, 0
+; CHECK: sub rsp, 48
+; CHECK: lea rax, [rip + msg]
+; CHECK: mov qword ptr [rsp + 32], rax
+; CHECK: movzx eax, byte ptr [rip + b8]
+; CHECK: mov dword ptr [rsp + 40], eax
+; CHECK: mov edx, 5
+; CHECK: movsd xmm2, qword ptr [rip + dval]
+; CHECK: movsx r9d, word ptr [rip + w16]
+; CHECK: call Fn6
+; CHECK: add rsp, 48
+  invoke Fn6, rcx, 5, dval, w16, addr msg, b8
+; CHECK: sub rsp, 32
+; CHECK: mov rcx, 1
+; CHECK: mov edx, eax
+; CHECK: call callee
+; CHECK: add rsp, 32
+  invoke callee, 1, eax
+; CHECK: sub rsp, 32
+; CHECK: mov rcx, 1
+; CHECK: call qword ptr [rbx]
+; CHECK: add rsp, 32
+  invoke PPFN ptr [rbx], 1
+; CHECK: mov rcx, 2
+; CHECK: call rax
+  invoke PFN ptr rax, 2
+  ret
+caller endp
+
+; UNWIND-LABEL: StartAddress: callee
+; UNWIND: FrameRegister: RBP
+; UNWIND: ALLOC_SMALL size=40
+; UNWIND-NEXT: PUSH_NONVOL reg=RBX
+; UNWIND-NEXT: SET_FPREG reg=RBP, offset=0x0
+; UNWIND-NEXT: PUSH_NONVOL reg=RBP
+end

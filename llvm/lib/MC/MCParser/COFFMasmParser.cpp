@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/ADT/StringRef.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmMacro.h"
@@ -43,8 +44,6 @@ class COFFMasmParser : public MCAsmParserExtension {
   bool parseDirectiveEndProc(StringRef, SMLoc);
   bool parseDirectiveSegment(StringRef, SMLoc);
   bool parseDirectiveSegmentEnd(StringRef, SMLoc);
-  bool parseDirectiveIncludelib(StringRef, SMLoc);
-  bool parseDirectiveOption(StringRef, SMLoc);
 
   bool parseDirectiveAlias(StringRef, SMLoc);
 
@@ -124,6 +123,14 @@ class COFFMasmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("subtitle");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".tfcond");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("title");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("subttl");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".lall");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".sall");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xall");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xcref");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xlist");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".lfcond");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".sfcond");
 
     // Macro directives
     // goto
@@ -132,18 +139,17 @@ class COFFMasmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFMasmParser::parseDirectiveAlias>("alias");
     // assume
     // .fpo
-    addDirectiveHandler<&COFFMasmParser::parseDirectiveIncludelib>(
-        "includelib");
-    addDirectiveHandler<&COFFMasmParser::parseDirectiveOption>("option");
+    // .fpo carries frame pointer omission data for debug information only.
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".fpo");
     // popcontext
     // pushcontext
     // .safeseh
 
     // Procedure directives
-    addDirectiveHandler<&COFFMasmParser::parseDirectiveEndProc>("endp");
-    // invoke (32-bit only)
-    addDirectiveHandler<&COFFMasmParser::parseDirectiveProc>("proc");
-    // proto
+    // PROC/ENDP, PROTO and INVOKE are parsed by MasmParser, which hands the
+    // COFF symbol and unwind setup to these internal directives.
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveEndProc>(".masm_endp");
+    addDirectiveHandler<&COFFMasmParser::parseDirectiveProc>(".masm_proc");
 
     // Processor directives; all ignored
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".386");
@@ -158,15 +164,28 @@ class COFFMasmParser : public MCAsmParserExtension {
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".k3d");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".mmx");
     addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".xmm");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".8086");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".8087");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".186");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".286");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".286c");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".286p");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".287");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".386c");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".no87");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".x64");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".x64p");
 
     // Scope directives
     // comm
     // externdef
 
     // Segment directives
-    // .alpha (32-bit only, order segments alphabetically)
-    // .dosseg (32-bit only, order segments in DOS convention)
-    // .seq (32-bit only, order segments sequentially)
+    // Segment ordering has no meaning in COFF objects.
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".alpha");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".dosseg");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>("dosseg");
+    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".seq");
     addDirectiveHandler<&COFFMasmParser::parseDirectiveSegmentEnd>("ends");
     // group (32-bit only)
     addDirectiveHandler<&COFFMasmParser::parseDirectiveSegment>("segment");
@@ -181,7 +200,6 @@ class COFFMasmParser : public MCAsmParserExtension {
     // .exit
     // .fardata
     // .fardata?
-    addDirectiveHandler<&COFFMasmParser::IgnoreDirective>(".model");
     // .stack
     // .startup
 
@@ -217,6 +235,10 @@ class COFFMasmParser : public MCAsmParserExtension {
   /// Stack of active procedure definitions.
   SmallVector<StringRef, 1> CurrentProcedures;
   SmallVector<bool, 1> CurrentProceduresFramed;
+
+  /// Stack of open SEGMENT blocks (lower-case names).
+  // Open SEGMENTs, and whether a previous section was saved for each.
+  SmallVector<std::pair<std::string, bool>, 1> OpenSegments;
 
 public:
   COFFMasmParser() = default;
@@ -266,6 +288,12 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
           (".text$" + SegmentName.substr(6)).toStringRef(SectionNameVector);
     }
     Class = "CODE";
+  } else if (SegmentName.equals_insensitive("_DATA")) {
+    SectionName = ".data";
+    Class = "DATA";
+  } else if (SegmentName.equals_insensitive("_BSS")) {
+    SectionName = ".bss";
+    Class = "BSS";
   }
 
   // Parse all options to end of statement.
@@ -328,6 +356,15 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
               "Expected (string) following ALIAS in SEGMENT directive");
       } else if (Keyword.equals_insensitive("readonly")) {
         Readonly = true;
+      } else if (StringSwitch<bool>(Keyword)
+                     .CasesLower(
+                         {"public", "private", "stack", "common", "memory"},
+                         true)
+                     .CasesLower({"use16", "use32", "use64", "flat"}, true)
+                     .Default(false)) {
+        // Combine types and segment sizes have no effect in COFF.
+      } else if (Keyword.equals_insensitive("at")) {
+        return Error(KeywordLoc, "AT segments are not supported in COFF");
       } else {
         unsigned Characteristic =
             StringSwitch<unsigned>(Keyword)
@@ -356,6 +393,7 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
                          .CaseLower("data", SectionKind::getData())
                          .CaseLower("code", SectionKind::getText())
                          .CaseLower("const", SectionKind::getReadOnly())
+                         .CaseLower("bss", SectionKind::getBSS())
                          .Default(SectionKind::getData());
   if (Kind.isText()) {
     if (DefaultCharacteristics) {
@@ -366,7 +404,8 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
     if (DefaultCharacteristics) {
       Flags |= COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE;
     }
-    Flags |= COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+    Flags |= Kind.isBSS() ? COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA
+                          : COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
   }
   if (Readonly) {
     Flags &= ~COFF::IMAGE_SCN_MEM_WRITE;
@@ -377,7 +416,13 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
   if (Alignment != 0) {
     Section->setAlignment(Align(Alignment));
   }
+  // Only save the previous section if there is one; the streamer cannot
+  // restore "no section".
+  bool Saved = getStreamer().getCurrentSection().first != nullptr;
+  if (Saved)
+    getStreamer().pushSection();
   getStreamer().switchSection(Section);
+  OpenSegments.emplace_back(SegmentName.lower(), Saved);
   return false;
 }
 
@@ -388,72 +433,24 @@ bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
   if (!getLexer().is(AsmToken::Identifier))
     return TokError("expected identifier in directive");
   SegmentName = getTok().getIdentifier();
-
-  // Ignore; no action necessary.
   Lex();
-  return false;
-}
 
-/// parseDirectiveIncludelib
-///  ::= "includelib" identifier
-bool COFFMasmParser::parseDirectiveIncludelib(StringRef Directive, SMLoc Loc) {
-  StringRef Lib;
-  if (getParser().parseIdentifier(Lib))
-    return TokError("expected identifier in includelib directive");
-
-  unsigned Flags = COFF::IMAGE_SCN_MEM_PRELOAD | COFF::IMAGE_SCN_MEM_16BIT;
-  getStreamer().pushSection();
-  getStreamer().switchSection(getContext().getCOFFSection(
-      ".drectve", Flags, "", (COFF::COMDATType)(0)));
-  getStreamer().emitBytes("/DEFAULTLIB:");
-  getStreamer().emitBytes(Lib);
-  getStreamer().emitBytes(" ");
-  getStreamer().popSection();
-  return false;
-}
-
-/// parseDirectiveOption
-///  ::= "option" option-list
-bool COFFMasmParser::parseDirectiveOption(StringRef Directive, SMLoc Loc) {
-  auto parseOption = [&]() -> bool {
-    StringRef Option;
-    if (getParser().parseIdentifier(Option))
-      return TokError("expected identifier for option name");
-    if (Option.equals_insensitive("prologue")) {
-      StringRef MacroId;
-      if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(MacroId))
-        return TokError("expected :macroId after OPTION PROLOGUE");
-      if (MacroId.equals_insensitive("none")) {
-        // Since we currently don't implement prologues/epilogues, NONE is our
-        // default.
-        return false;
-      }
-      return TokError("OPTION PROLOGUE is currently unsupported");
-    }
-    if (Option.equals_insensitive("epilogue")) {
-      StringRef MacroId;
-      if (parseToken(AsmToken::Colon) || getParser().parseIdentifier(MacroId))
-        return TokError("expected :macroId after OPTION EPILOGUE");
-      if (MacroId.equals_insensitive("none")) {
-        // Since we currently don't implement prologues/epilogues, NONE is our
-        // default.
-        return false;
-      }
-      return TokError("OPTION EPILOGUE is currently unsupported");
-    }
-    return TokError("OPTION '" + Option + "' is currently unsupported");
-  };
-
-  if (parseMany(parseOption))
-    return addErrorSuffix(" in OPTION directive");
+  // Return to the section that was active before the matching SEGMENT.
+  if (!OpenSegments.empty() &&
+      OpenSegments.back().first == SegmentName.lower()) {
+    bool Saved = OpenSegments.back().second;
+    OpenSegments.pop_back();
+    if (Saved)
+      getStreamer().popSection();
+  }
   return false;
 }
 
 /// parseDirectiveProc
-/// TODO(epastor): Implement parameters and other attributes.
-///  ::= label "proc" [[distance]]
-///          statements
-///      label "endproc"
+///  ::= ".masm_proc" name ["private" | "public" | "export"]
+///        ["frame" [":" handler]]
+/// Internal form of PROC; MasmParser parses the full MASM syntax (language,
+/// USES, parameters, ...) and passes the symbol attributes here.
 bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   if (!getStreamer().getCurrentFragment())
     return Error(getTok().getLoc(), "expected section directive");
@@ -461,32 +458,52 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   MCSymbol *Sym;
   if (getParser().parseSymbol(Sym))
     return Error(Loc, "expected identifier for procedure");
-  if (getLexer().is(AsmToken::Identifier)) {
-    StringRef nextVal = getTok().getString();
-    SMLoc nextLoc = getTok().getLoc();
-    if (nextVal.equals_insensitive("far")) {
-      // TODO(epastor): Handle far procedure definitions.
+
+  bool Private = false, Export = false, Framed = false;
+  MCSymbol *Handler = nullptr;
+  while (getLexer().is(AsmToken::Identifier)) {
+    StringRef Keyword = getTok().getString();
+    if (Keyword.equals_insensitive("private")) {
+      Private = true;
+    } else if (Keyword.equals_insensitive("public")) {
+      Private = false;
+    } else if (Keyword.equals_insensitive("export")) {
+      Export = true;
+    } else if (Keyword.equals_insensitive("frame")) {
+      Framed = true;
       Lex();
-      return Error(nextLoc, "far procedure definitions not yet supported");
-    } else if (nextVal.equals_insensitive("near")) {
-      Lex();
-      nextVal = getTok().getString();
-      nextLoc = getTok().getLoc();
+      if (getLexer().is(AsmToken::Colon)) {
+        Lex();
+        if (getParser().parseSymbol(Handler))
+          return TokError("expected exception handler name after 'frame:'");
+      }
+      continue;
+    } else {
+      return TokError("unexpected token '" + Keyword + "' in PROC directive");
     }
+    Lex();
   }
 
-  // Define symbol as simple external function
   auto *COFFSym = static_cast<MCSymbolCOFF *>(Sym);
-  COFFSym->setExternal(true);
+  if (!Private)
+    COFFSym->setExternal(true);
   COFFSym->setType(COFF::IMAGE_SYM_DTYPE_FUNCTION
                    << COFF::SCT_COMPLEX_TYPE_SHIFT);
+  if (Export) {
+    getStreamer().pushSection();
+    getStreamer().switchSection(getContext().getCOFFSection(
+        ".drectve", COFF::IMAGE_SCN_LNK_INFO | COFF::IMAGE_SCN_LNK_REMOVE, "",
+        (COFF::COMDATType)(0)));
+    getStreamer().emitBytes(" /EXPORT:");
+    getStreamer().emitBytes(Sym->getName());
+    getStreamer().popSection();
+  }
 
-  bool Framed = false;
-  if (getLexer().is(AsmToken::Identifier) &&
-      getTok().getString().equals_insensitive("frame")) {
-    Lex();
-    Framed = true;
+  if (Framed) {
     getStreamer().emitWinCFIStartProc(Sym, Loc);
+    if (Handler)
+      getStreamer().emitWinEHHandler(Handler, /*Unwind=*/true,
+                                     /*Except=*/true, Loc);
   }
   getStreamer().emitLabel(Sym, Loc);
 
@@ -494,6 +511,7 @@ bool COFFMasmParser::parseDirectiveProc(StringRef Directive, SMLoc Loc) {
   CurrentProceduresFramed.push_back(Framed);
   return false;
 }
+
 bool COFFMasmParser::parseDirectiveEndProc(StringRef Directive, SMLoc Loc) {
   StringRef Label;
   SMLoc LabelLoc = getTok().getLoc();

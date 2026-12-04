@@ -1903,6 +1903,32 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
         SM.onOffset(Val, OffsetLoc, ID, Info, isParsingMSInlineAsm(), ErrMsg);
     if (ParseError)
       return Error(SMLoc::getFromPointer(Name.data()), ErrMsg);
+  } else if (getParser().isParsingMasm() &&
+             (Name.equals_insensitive("imagerel") ||
+              Name.equals_insensitive("sectionrel"))) {
+    // MASM IMAGEREL/SECTIONREL: an immediate relocated relative to the image
+    // base or to the containing section, like OFFSET.
+    SMLoc OffsetLoc = getTok().getLoc();
+    const MCExpr *Val = nullptr;
+    StringRef ID;
+    InlineAsmIdentifierInfo Info;
+    ParseError = ParseIntelOffsetOperator(Val, ID, Info, End);
+    if (ParseError)
+      return true;
+    if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(Val)) {
+      if (SRE->getSpecifier() == 0)
+        Val = MCSymbolRefExpr::create(&SRE->getSymbol(),
+                                      Name.equals_insensitive("imagerel")
+                                          ? MCSymbolRefExpr::VK_COFF_IMGREL32
+                                          : uint16_t(X86::S_COFF_SECREL),
+                                      getContext());
+    }
+    StringRef ErrMsg;
+    ParseError =
+        SM.onOffset(Val, OffsetLoc, ID, Info, isParsingMSInlineAsm(), ErrMsg);
+    if (ParseError)
+      return Error(SMLoc::getFromPointer(Name.data()), ErrMsg);
+    return true;
   } else {
     return false;
   }
@@ -2639,6 +2665,7 @@ bool X86AsmParser::ParseIntelMemoryOperandSize(unsigned &Size,
              .Cases({"XWORD", "xword"}, 80)
              .Cases({"TBYTE", "tbyte"}, 80)
              .Cases({"XMMWORD", "xmmword"}, 128)
+             .Cases({"OWORD", "oword"}, 128)
              .Cases({"YMMWORD", "ymmword"}, 256)
              .Cases({"ZMMWORD", "zmmword"}, 512)
              .Default(0);

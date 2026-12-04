@@ -1,0 +1,35 @@
+## When the tool sits in <dir>/bin and <dir>/sysroot/msvc holds a Windows
+## sysroot laid out by "xwin splat --use-winsysroot-style", the newest MSVC and
+## Windows SDK include directories are searched after /I and INCLUDE.
+## /X turns this off along with INCLUDE.
+
+# UNSUPPORTED: llvm-driver
+# RUN: rm -rf %t && split-file %s %t
+# RUN: mkdir -p %t/bin
+# RUN: %python -c "import os, shutil, sys; t = shutil.which('llvm-ml'); \
+# RUN:   shutil.copy(t, sys.argv[1] + os.path.splitext(t)[1])" %t/bin/llvm-ml
+# RUN: %t/bin/llvm-ml -m64 -filetype=s %t/main.asm /Fo - | FileCheck %s
+# RUN: not %t/bin/llvm-ml -m64 /X -filetype=s %t/main.asm /Fo - 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOSYS
+
+# CHECK: mov eax, 7
+# NOSYS: error: Could not find include file 'listing.inc'
+
+#--- main.asm
+include listing.inc
+include ksamd64.inc
+.code
+mov eax, VCNEW + SDKNEW
+end
+
+#--- sysroot/msvc/VC/Tools/MSVC/14.29.30133/include/listing.inc
+VCOLD equ 100
+
+#--- sysroot/msvc/VC/Tools/MSVC/14.44.35207/include/listing.inc
+VCNEW equ 1
+
+#--- sysroot/msvc/Windows Kits/10/Include/10.0.22621.0/shared/ksamd64.inc
+SDKOLD equ 100
+
+#--- sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/shared/ksamd64.inc
+SDKNEW equ 6
