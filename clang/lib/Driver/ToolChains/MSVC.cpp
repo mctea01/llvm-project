@@ -110,36 +110,35 @@ static bool isMSVCDashOption(StringRef V) {
   bool HasValue = Name.size() + 1 < V.size();
   std::string Lower = Name.lower();
   // Options that take a value; their colon form never clashes with GNU ld.
-  bool ValueOpt = llvm::StringSwitch<bool>(Lower)
-                      .Cases({"align", "aligncomm", "alternatename", "base",
-                              "debug", "debugtype", "def", "defaultlib",
-                              "delayload", "dependentloadflag", "entry"},
-                             true)
-                      .Cases({"export", "filealign", "force", "functionpadmin",
-                              "guard", "heap", "ignore", "implib", "include",
-                              "incremental", "libpath", "lldmap", "machine"},
-                             true)
-                      .Cases({"manifest", "manifestdependency", "manifestfile",
-                              "manifestinput", "manifestuac", "map", "merge",
-                              "natvis", "nodefaultlib", "opt", "order", "out",
-                              "pdb", "pdbaltpath", "section"},
-                             true)
-                      .Cases({"stack", "stub", "subsystem", "timestamp",
-                              "version", "wholearchive", "winmd",
-                              "largeaddressaware", "dynamicbase", "nxcompat",
-                              "highentropyva", "tsaware", "appcontainer"},
-                             true)
-                      .Default(false);
+  bool ValueOpt =
+      llvm::StringSwitch<bool>(Lower)
+          .Cases({"align", "aligncomm", "alternatename", "base", "debug",
+                  "debugtype", "def", "defaultlib", "delayload",
+                  "dependentloadflag", "entry"},
+                 true)
+          .Cases({"export", "filealign", "force", "functionpadmin", "guard",
+                  "heap", "ignore", "implib", "include", "incremental",
+                  "libpath", "lldmap", "machine"},
+                 true)
+          .Cases({"manifest", "manifestdependency", "manifestfile",
+                  "manifestinput", "manifestuac", "map", "merge", "natvis",
+                  "nodefaultlib", "opt", "order", "out", "pdb", "pdbaltpath",
+                  "section"},
+                 true)
+          .Cases({"stack", "stub", "subsystem", "timestamp", "version",
+                  "wholearchive", "winmd", "largeaddressaware", "dynamicbase",
+                  "nxcompat", "highentropyva", "tsaware", "appcontainer"},
+                 true)
+          .Default(false);
   if (HasValue)
     return ValueOpt;
   // Flags the GNU front end does not define under the same name.
   return llvm::StringSwitch<bool>(Lower)
-      .Cases({"debug", "nologo", "release", "fixed", "noentry", "wx",
-              "brepro", "driver", "profile", "lldignoreenv"},
+      .Cases({"debug", "nologo", "release", "fixed", "noentry", "wx", "brepro",
+              "driver", "profile", "lldignoreenv"},
              true)
-      .Cases({"integritycheck", "safeseh", "largeaddressaware",
-              "highentropyva", "incremental", "manifest", "cetcompat",
-              "lldmap", "wholearchive"},
+      .Cases({"integritycheck", "safeseh", "largeaddressaware", "highentropyva",
+              "incremental", "manifest", "cetcompat", "lldmap", "wholearchive"},
              true)
       .Default(false);
 }
