@@ -197,15 +197,21 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
   }
 }
 
-void Builder::touch(const std::string &Name) {
+bool Builder::touch(const std::string &Name) {
   int FD;
   if (sys::fs::openFileForWrite(Name, FD, sys::fs::CD_OpenAlways,
                                 sys::fs::OF_Append)) {
     error("", 1078, "cannot touch '" + Name + "'");
-    return;
+    return false;
   }
-  sys::fs::setLastAccessAndModificationTime(FD, std::chrono::system_clock::now());
+  std::error_code EC = sys::fs::setLastAccessAndModificationTime(
+      FD, std::chrono::system_clock::now());
   sys::Process::SafelyCloseFileDescriptor(FD);
+  if (EC) {
+    error("", 1078, "cannot touch '" + Name + "'");
+    return false;
+  }
+  return true;
 }
 
 void Builder::evaluate(int N) {
@@ -307,9 +313,8 @@ void Builder::evaluate(int N) {
   if (Opts.Touch) {
     if (!Opts.Silent)
       outs() << "\ttouch " << Nodes[N].Name << "\n";
-    if (!Opts.DryRun)
-      touch(Nodes[N].Name);
-    finish(N, true, true);
+    bool Ok = Opts.DryRun || touch(Nodes[N].Name);
+    finish(N, Ok, true);
     return;
   }
   if (J->Commands.empty() && J->TempFiles.empty() && J->Output.empty()) {

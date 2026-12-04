@@ -315,12 +315,20 @@ bool editFile(const std::string &Path) {
   } else if (!Need(0, 20)) {
     return false;
   }
+  // An object built with /bigobj has a 56-byte header with a 32-bit section
+  // count and no characteristics field.
+  bool BigObj = !Image && D.size() >= sizeof(COFF::BigObjHeader) &&
+                read16le(D.data()) == COFF::IMAGE_FILE_MACHINE_UNKNOWN &&
+                read16le(D.data() + 2) == 0xFFFF &&
+                read16le(D.data() + 4) >= COFF::BigObjHeader::MinBigObjectVersion &&
+                memcmp(D.data() + 12, COFF::BigObjMagic,
+                       sizeof(COFF::BigObjMagic)) == 0;
   uint8_t *Coff = D.data() + CoffOff;
-  uint16_t NumSections = read16le(Coff + 2);
-  uint16_t OptSize = read16le(Coff + 16);
+  uint32_t NumSections = BigObj ? read32le(Coff + 44) : read16le(Coff + 2);
+  uint16_t OptSize = BigObj ? 0 : read16le(Coff + 16);
   size_t OptOff = CoffOff + 20;
-  size_t SecOff = OptOff + OptSize;
-  if (!Need(SecOff, NumSections * 40u))
+  size_t SecOff = BigObj ? sizeof(COFF::BigObjHeader) : OptOff + OptSize;
+  if (!Need(SecOff, (size_t)NumSections * 40))
     return false;
 
   bool NeedsImage = Opt.Subsystem || Opt.SubsystemVersion || Opt.OSVersion ||
@@ -333,8 +341,14 @@ bool editFile(const std::string &Path) {
     return false;
   }
 
-  uint16_t Ch = read16le(Coff + 18);
-  write16le(Coff + 18, (Ch | Opt.FileSet) & ~Opt.FileClear);
+  if (BigObj) {
+    if (Opt.FileSet || Opt.FileClear)
+      warn("'" + Path + "' is a bigobj object, which has no characteristics "
+           "field; file header options ignored");
+  } else {
+    uint16_t Ch = read16le(Coff + 18);
+    write16le(Coff + 18, (Ch | Opt.FileSet) & ~Opt.FileClear);
+  }
 
   if (Image && OptSize >= 96) {
     uint8_t *O = D.data() + OptOff;
@@ -419,6 +433,8 @@ bool editFile(const std::string &Path) {
   }
 
   BufOr->reset();
+  // FileOutputBuffer replaces the file with a new one; keep the original mode.
+  ErrorOr<sys::fs::perms> Perms = sys::fs::getPermissions(Path);
   Expected<std::unique_ptr<FileOutputBuffer>> OutOr =
       FileOutputBuffer::create(Path, D.size());
   if (!OutOr) {
@@ -431,6 +447,10 @@ bool editFile(const std::string &Path) {
     errs() << "LLVM-EDITBIN : fatal error LNK1104: cannot write '" << Path
            << "': " << toString(std::move(E)) << "\n";
     return false;
+  }
+  if (Perms) {
+    if (std::error_code EC = sys::fs::setPermissions(Path, *Perms))
+      warn("cannot restore permissions of '" + Path + "': " + EC.message());
   }
   return true;
 }

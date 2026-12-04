@@ -240,7 +240,7 @@ private:
   void runJob(Job &J);
   void worker();
   void complete(Job &J);
-  void touch(const std::string &Name);
+  bool touch(const std::string &Name);
   std::vector<std::string> buildEnvironment() const;
 
   Makefile &MF;
