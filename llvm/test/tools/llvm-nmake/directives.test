@@ -1,0 +1,70 @@
+## Preprocessing directives and expressions.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /f dir.mak | FileCheck %s
+# RUN: not llvm-nmake /nologo /f dir.mak FAIL=1 2>&1 | FileCheck %s --check-prefix=ERR
+
+# CHECK:      if-ok
+# CHECK-NEXT: elseif-ok
+# CHECK-NEXT: ifdef-ok
+# CHECK-NEXT: ifndef-ok
+# CHECK-NEXT: arith-ok
+# CHECK-NEXT: exist-ok
+# CHECK-NEXT: command-ok
+# CHECK-NEXT: included VALUE=42
+# CHECK-NEXT: undef-ok
+# CHECK-NEXT: nested-ok
+# CHECK: built
+
+# ERR: dir.mak(43) : fatal error U1050: failing on purpose
+# ERR: Stop.
+
+#--- dir.mak
+A = abc
+!IF "$(A)" == "abc"
+!MESSAGE if-ok
+!ELSE
+!MESSAGE if-bad
+!ENDIF
+!IF "$(A)" == "x"
+!MESSAGE elseif-bad
+!ELSEIF "$(A)" != "y"
+!MESSAGE elseif-ok
+!ENDIF
+!IFDEF A
+!MESSAGE ifdef-ok
+!ENDIF
+!IFNDEF B
+!MESSAGE ifndef-ok
+!ENDIF
+!IF (1 + 2 * 3 == 7) && (0x10 >> 2 == 4) && !0 && (7 % 4 == 3) && DEFINED(A)
+!MESSAGE arith-ok
+!ENDIF
+!IF EXIST(inc.mak) && !EXIST(nothere.mak)
+!MESSAGE exist-ok
+!ENDIF
+!IF [exit 3] == 3
+!MESSAGE command-ok
+!ENDIF
+!INCLUDE inc.mak
+!MESSAGE included VALUE=$(VALUE)
+!UNDEF VALUE
+!IFNDEF VALUE
+!MESSAGE undef-ok
+!ENDIF
+!IF 1
+!  IF 0
+!MESSAGE nested-bad
+!  ELSE
+!MESSAGE nested-ok
+!  ENDIF
+!ELSE IF 1
+!MESSAGE nested-bad2
+!ENDIF
+!IFDEF FAIL
+!ERROR failing on purpose
+!ENDIF
+all:
+    @echo built
+#--- inc.mak
+VALUE = 42

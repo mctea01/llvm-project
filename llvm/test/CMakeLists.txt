@@ -101,7 +101,9 @@ set(LLVM_TEST_DEPENDS
   dsymutil
   llvm-dwarfdump
   llvm-dwarfutil
+  llvm-dumpbin
   llvm-dwp
+  llvm-editbin
   llvm-exegesis
   llvm-extract
   llvm-extract-bundle-entry
@@ -122,7 +124,9 @@ set(LLVM_TEST_DEPENDS
   llvm-ml
   llvm-ml64
   llvm-modextract
+  llvm-msvc-shim
   llvm-nm
+  llvm-nmake
   llvm-objcopy
   llvm-objdump
   llvm-opt-fuzzer

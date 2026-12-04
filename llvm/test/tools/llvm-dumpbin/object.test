@@ -1,0 +1,23 @@
+## Object files: /SYMBOLS, /DIRECTIVES, /RAWDATA, /RELOCATIONS and /DISASM.
+
+# RUN: llvm-dumpbin /nologo /symbols /directives /rawdata %p/../llvm-readobj/COFF/Inputs/directives.obj.coff-x86_64 | FileCheck %s
+# CHECK:      File Type: COFF OBJECT
+# CHECK:         Linker Directives
+# CHECK-NEXT:    -----------------
+# CHECK-NEXT:    /DEFAULTLIB:"LIBCMT"
+# CHECK-NEXT:    /DEFAULTLIB:"OLDNAMES"
+# CHECK:      RAW DATA #2
+# CHECK-NEXT:   00000000: 33 C0 C3                                         3..
+# CHECK:      COFF SYMBOL TABLE
+# CHECK-NEXT: 000 00000000 SECT1  notype       Static       | .drectve
+# CHECK-NEXT:     Section length   2F, #relocs    0, #linenums    0, checksum        0
+# CHECK-NEXT: 002 00000000 SECT2  notype       Static       | .text$mn
+# CHECK:      004 00000000 SECT2  notype ()    External     | main
+# CHECK:        Summary
+# CHECK-EMPTY:
+# CHECK-NEXT:           2F .drectve
+# CHECK-NEXT:            3 .text$mn
+
+# RUN: llvm-dumpbin /nologo /relocations %p/../llvm-readobj/COFF/Inputs/relocs-no-symtab.obj.coff-i386 | FileCheck %s --check-prefix=REL
+# REL: RELOCATIONS #
+# REL: Offset    Type              Applied To         Index     Name

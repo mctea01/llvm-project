@@ -1,0 +1,49 @@
+## Macros, substitution, file-name macros, inference rules and up-to-date
+## checks.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /f basic.mak | FileCheck %s --check-prefix=FIRST
+# RUN: llvm-nmake /nologo /f basic.mak prog.out | FileCheck %s --check-prefix=SECOND
+# RUN: llvm-nmake /nologo /f basic.mak NAME=cmdline show | FileCheck %s --check-prefix=CMD
+
+# FIRST:      echo compile a.src
+# FIRST:      echo compile b.src
+# FIRST:      echo link a.obj b.obj
+# FIRST:      target=prog.out dir=. base=prog root=prog
+# FIRST-NEXT: list=one two three
+# FIRST-NEXT: subst=a.src b.src
+# FIRST-NEXT: dollar=$
+# FIRST-NEXT: all done
+
+# SECOND: 'prog.out' is up-to-date
+
+# CMD: name=cmdline
+
+#--- basic.mak
+LIST = one
+LIST = $(LIST) two
+LIST = $(LIST) three
+OBJS = a.obj b.obj
+NAME = makefile
+
+.SUFFIXES: .src
+
+all: prog.out
+    @echo all done
+
+prog.out: $(OBJS)
+    echo link $** > $@
+    @echo target=$@ dir=$(@D) base=$(@B) root=$(@R)
+    @echo list=$(LIST)
+    @echo subst=$(OBJS:.obj=.src)
+    @echo dollar=$$
+
+.src.obj:
+    echo compile $< > $@
+
+show:
+    @echo name=$(NAME)
+#--- a.src
+a
+#--- b.src
+b

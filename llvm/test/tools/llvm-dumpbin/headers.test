@@ -1,0 +1,33 @@
+## /HEADERS, /PDBPATH and /LOADCONFIG.
+
+# RUN: llvm-dumpbin /nologo /headers %p/../llvm-readobj/COFF/Inputs/has_pdb.exe | FileCheck %s
+# CHECK:      FILE HEADER VALUES
+# CHECK-NEXT:              14C machine (x86)
+# CHECK-NEXT:                7 number of sections
+# CHECK:                   102 characteristics
+# CHECK-NEXT:                    Executable
+# CHECK-NEXT:                    32 bit word machine
+# CHECK:      OPTIONAL HEADER VALUES
+# CHECK-NEXT:              10B magic # (PE32)
+# CHECK-NEXT:            14.00 linker version
+# CHECK:                15E6 entry point (004015E6)
+# CHECK:              400000 image base (00400000 to 00464FFF)
+# CHECK:                   3 subsystem (Windows CUI)
+# CHECK-NEXT:           8140 DLL characteristics
+# CHECK-NEXT:                    Dynamic base
+# CHECK-NEXT:                    NX compatible
+# CHECK-NEXT:                    Terminal Server Aware
+# CHECK:               5F1EC [      3C] RVA [size] of Import Directory
+# CHECK:      SECTION HEADER #1
+# CHECK-NEXT:    .text name
+# CHECK-NEXT:    4FDEC virtual size
+# CHECK-NEXT:     1000 virtual address (00401000 to 00450DEB)
+# CHECK:      60000020 flags
+# CHECK-NEXT:          Code
+# CHECK-NEXT:          Execute Read
+# CHECK:      Format: RSDS, {42408396-0781-409D-901B-4A3C0D4F5632}, 3, D:\src\llvm\build\has_pdb.pdb
+
+# RUN: llvm-dumpbin /nologo /loadconfig %p/../llvm-readobj/COFF/Inputs/coff-load-config-x64.dll | FileCheck %s --check-prefix=LC
+# LC:      Section contains the following load config:
+# LC:      0000000180003018 Security Cookie
+# LC:                     9 Guard CF function count

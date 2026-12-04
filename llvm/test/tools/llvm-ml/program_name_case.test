@@ -1,0 +1,9 @@
+## The 64-bit default is chosen from the program name without regard to case,
+## so ML64.EXE assembles for x86-64 like ml64.exe.
+
+# RUN: rm -rf %t && mkdir %t
+# RUN: %python -c "import shutil, sys; shutil.copy(shutil.which('llvm-ml'), sys.argv[1])" %t/ML64.EXE
+# RUN: echo "END" > %t/empty.asm
+# RUN: %t/ML64.EXE /c /Fo %t/empty.obj %t/empty.asm
+# RUN: llvm-readobj --file-headers %t/empty.obj | FileCheck %s
+# CHECK: Machine: IMAGE_FILE_MACHINE_AMD64

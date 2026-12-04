@@ -1,0 +1,44 @@
+## /EXPORTS, /IMPORTS and /DEPENDENTS on PE images.
+
+# RUN: llvm-dumpbin /nologo /exports %p/../llvm-readobj/COFF/Inputs/export-x64.dll | FileCheck %s --check-prefix=EXP
+# EXP:      Dump of file {{.*}}export-x64.dll
+# EXP:      File Type: DLL
+# EXP:      Section contains the following exports for export-x64.dll
+# EXP:                 1 ordinal base
+# EXP-NEXT:            1 number of functions
+# EXP-NEXT:            1 number of names
+# EXP:          ordinal hint RVA      name
+# EXP-EMPTY:
+# EXP-NEXT:           1    0 00001000 function
+# EXP:        Summary
+# EXP-EMPTY:
+# EXP-NEXT:         1000 .data
+# EXP-NEXT:         1000 .rdata
+# EXP-NEXT:         1000 .reloc
+# EXP-NEXT:         1000 .text
+
+# RUN: llvm-dumpbin /nologo /dependents %p/../llvm-readobj/COFF/Inputs/imports.exe.coff-x86-64 | FileCheck %s --check-prefix=DEP
+# DEP:      Image has the following dependencies:
+# DEP-EMPTY:
+# DEP-NEXT:     KERNEL32.dll
+# DEP-NEXT:     USER32.dll
+# DEP-NEXT:     mydll.dll
+# DEP-EMPTY:
+# DEP-NEXT:   Image has the following delay load dependencies:
+# DEP-EMPTY:
+# DEP-NEXT:     lazyload.dll
+
+# RUN: llvm-dumpbin /nologo /imports:mydll.dll %p/../llvm-readobj/COFF/Inputs/imports.exe.coff-x86-64 | FileCheck %s --check-prefix=IMP
+# IMP:      Section contains the following imports:
+# IMP-EMPTY:
+# IMP-NEXT:     mydll.dll
+# IMP-NEXT:              140002048 Import Address Table
+# IMP-NEXT:              1400021B8 Import Name Table
+# IMP-NEXT:                      0 time date stamp
+# IMP-NEXT:                      0 Index of first forwarder reference
+# IMP-EMPTY:
+# IMP-NEXT:                             0 Func1
+# IMP-NEXT:                             1 Func2
+# IMP-NEXT:                   Ordinal     3
+# IMP-NOT:  KERNEL32.dll
+# IMP-NOT:  lazyload.dll

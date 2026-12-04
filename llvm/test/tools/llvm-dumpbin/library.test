@@ -1,0 +1,24 @@
+## Import libraries: /LINKERMEMBER, /EXPORTS, /HEADERS and /ARCHIVEMEMBERS.
+
+# RUN: llvm-dumpbin /nologo /linkermember /exports %p/../llvm-readobj/COFF/Inputs/const-import.lib | FileCheck %s
+# CHECK:      File Type: LIBRARY
+# CHECK:      Archive member name at 8: /
+# CHECK-NEXT:        5 public symbols
+# CHECK:           432 ___CFConstantStringClassReference
+# CHECK:           Exports
+# CHECK-EMPTY:
+# CHECK-NEXT:        ordinal    name
+# CHECK-EMPTY:
+# CHECK-NEXT:                   ___CFConstantStringClassReference
+
+# RUN: llvm-dumpbin /nologo /headers %p/../llvm-readobj/COFF/Inputs/const-import.lib | FileCheck %s --check-prefix=HDR
+# HDR:      DLL name     : export.dll
+# HDR-NEXT: Symbol name  : ___CFConstantStringClassReference
+# HDR-NEXT: Type         : const
+
+# RUN: llvm-dumpbin /nologo /archivemembers %p/../llvm-readobj/COFF/Inputs/library.lib | FileCheck %s --check-prefix=MEM
+# MEM: Archive member name at {{[0-9A-F]+}}: library.dll/
+# MEM: correct header end
+
+# RUN: not llvm-dumpbin /nologo no-such-file.obj 2>&1 | FileCheck %s --check-prefix=MISSING
+# MISSING: cannot open input file
