@@ -39,6 +39,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/Program.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/TargetSelect.h"
 #include "llvm/Support/ToolOutputFile.h"
@@ -186,9 +187,132 @@ static int AssembleInput(StringRef ProgName, const Target *TheTarget,
     }
   }
 
+  // Command-line equivalents of OPTION directives.
+  std::vector<std::string> Options;
+  if (const opt::Arg *A = InputArgs.getLastArg(OPT_preserve_identifier_case,
+                                               OPT_uppercase_identifiers,
+                                               OPT_preserve_extern_case)) {
+    Options.push_back(A->getOption().matches(OPT_preserve_identifier_case)
+                          ? "casemap:none"
+                      : A->getOption().matches(OPT_uppercase_identifiers)
+                          ? "casemap:all"
+                          : "casemap:notpublic");
+  }
+  if (const opt::Arg *A = InputArgs.getLastArg(
+          OPT_pascal_conventions, OPT_c_conventions, OPT_stdcall_conventions)) {
+    Options.push_back(
+        A->getOption().matches(OPT_pascal_conventions) ? "language:pascal"
+        : A->getOption().matches(OPT_c_conventions)    ? "language:c"
+                                                       : "language:stdcall");
+  }
+  if (const opt::Arg *A = InputArgs.getLastArg(OPT_structure_packing)) {
+    StringRef N = A->getValue();
+    unsigned Align = 0;
+    if (N.empty())
+      Align = 8;
+    else if (N.getAsInteger(10, Align) || Align == 0 || Align > 16 ||
+             (Align & (Align - 1))) {
+      WithColor::error(errs(), ProgName)
+          << "invalid /Zp alignment '" << N << "'; expected 1, 2, 4, 8 or 16\n";
+      return 1;
+    }
+    Options.push_back("fieldalign:" + std::to_string(Align));
+  }
+  if (InputArgs.hasArg(OPT_export_all_symbols))
+    Options.push_back("allpublic");
+  for (const std::string &O : Options) {
+    if (Parser->addCommandLineOption(O)) {
+      WithColor::error(errs(), ProgName)
+          << "can't apply option '" << O << "'\n";
+      return 1;
+    }
+  }
+
   int Res = Parser->Run(/*NoInitialTextSection=*/true);
 
   return Res;
+}
+
+// ml without /c links its output. To stay compatible with existing uses of
+// llvm-ml, a link only happens when a linking option is given.
+static bool wantsLink(const opt::InputArgList &Args) {
+  if (Args.hasArg(OPT_assemble_only))
+    return false;
+  return Args.hasArg(OPT_executable_file, OPT_stacksize, OPT_linker_map_file,
+                     OPT_alternate_linker, OPT_link);
+}
+
+static int linkOutput(StringRef ProgName, const opt::InputArgList &Args,
+                      StringRef ObjectFile, StringRef InputFilename,
+                      StringRef Argv0) {
+  std::string Linker = Args.getLastArgValue(OPT_alternate_linker).str();
+  if (Linker.empty()) {
+    // Prefer the lld-link installed next to llvm-ml.
+    std::string Exe = sys::fs::getMainExecutable(
+        Argv0.data(), reinterpret_cast<void *>(&wantsLink));
+    if (!Exe.empty()) {
+      if (ErrorOr<std::string> P =
+              sys::findProgramByName("lld-link", {sys::path::parent_path(Exe)}))
+        Linker = *P;
+    }
+    if (Linker.empty()) {
+      ErrorOr<std::string> P = sys::findProgramByName("lld-link");
+      if (!P) {
+        WithColor::error(errs(), ProgName)
+            << "unable to find lld-link; use /Bl to name a linker\n";
+        return 1;
+      }
+      Linker = *P;
+    }
+  } else if (!sys::fs::exists(Linker)) {
+    ErrorOr<std::string> P = sys::findProgramByName(Linker);
+    if (!P) {
+      WithColor::error(errs(), ProgName)
+          << "unable to find linker '" << Linker << "'\n";
+      return 1;
+    }
+    Linker = *P;
+  }
+
+  std::vector<std::string> LinkArgs = {Linker, "/nologo"};
+  SmallString<256> ExeName;
+  if (const opt::Arg *A = Args.getLastArg(OPT_executable_file)) {
+    ExeName = A->getValue();
+  } else {
+    ExeName = sys::path::filename(InputFilename);
+    sys::path::replace_extension(ExeName, "exe");
+  }
+  LinkArgs.push_back(("/OUT:" + ExeName).str());
+  if (const opt::Arg *A = Args.getLastArg(OPT_stacksize)) {
+    StringRef Hex = A->getValue();
+    Hex.consume_front_insensitive("0x");
+    uint64_t Size;
+    if (Hex.getAsInteger(16, Size)) {
+      WithColor::error(errs(), ProgName)
+          << "invalid /F stack size '" << A->getValue() << "'\n";
+      return 1;
+    }
+    LinkArgs.push_back("/STACK:" + std::to_string(Size));
+  }
+  if (const opt::Arg *A = Args.getLastArg(OPT_linker_map_file)) {
+    StringRef Map = A->getValue();
+    LinkArgs.push_back(Map.empty() ? std::string("/MAP")
+                                   : ("/MAP:" + Map).str());
+  }
+  LinkArgs.push_back(ObjectFile.str());
+  for (const opt::Arg *A : Args.filtered(OPT_link))
+    for (const char *V : A->getValues())
+      LinkArgs.push_back(V);
+
+  SmallVector<StringRef, 16> Refs(LinkArgs.begin(), LinkArgs.end());
+  std::string ErrMsg;
+  int RC = sys::ExecuteAndWait(Linker, Refs, std::nullopt, {}, 0, 0, &ErrMsg);
+  if (RC < 0) {
+    WithColor::error(errs(), ProgName)
+        << "unable to run '" << Linker << "': " << ErrMsg << "\n";
+    return 1;
+  }
+  return RC;
 }
 
 // Return the subdirectory of Dir with the highest version-like name.
@@ -327,6 +451,10 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
   MCTargetOptions MCOptions;
   MCOptions.AssemblyLanguage = "masm";
   MCOptions.MCFatalWarnings = InputArgs.hasArg(OPT_fatal_warnings);
+  // /w is /W0 /WX; /W0 disables warnings.
+  if (InputArgs.hasArg(OPT_no_warnings) ||
+      InputArgs.getLastArgValue(OPT_warning_level) == "0")
+    MCOptions.MCNoWarn = true;
   MCOptions.MCSaveTempLabels = InputArgs.hasArg(OPT_save_temp_labels);
   MCOptions.ShowMCInst = InputArgs.hasArg(OPT_show_inst);
   MCOptions.AsmVerbose = true;
@@ -514,5 +642,14 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
   // Keep output if no errors.
   if (Res == 0)
     Out->keep();
+
+  if (Res == 0 && FileType == "obj" && wantsLink(InputArgs)) {
+    // Close the object file before the linker reads it.
+    Str.reset();
+    BOS.reset();
+    std::string ObjectFile = OutputFilename.str();
+    Out.reset();
+    return linkOutput(ProgName, InputArgs, ObjectFile, InputFilename, Argv[0]);
+  }
   return Res;
 }

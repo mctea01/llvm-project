@@ -133,6 +133,15 @@ struct StructInfo {
   std::vector<FieldInfo> Fields;
   StringMap<size_t> FieldsByName;
 
+  // "name LABEL type" inside the structure: a typed alias at an offset that
+  // takes no storage and no initializer.
+  struct LabelAlias {
+    unsigned Offset = 0;
+    std::string TypeName; // structure name, or "" for a scalar type
+    unsigned Size = 0;
+  };
+  StringMap<LabelAlias> Labels;
+
   FieldInfo &addField(StringRef FieldName, FieldType FT,
                       unsigned FieldAlignmentSize);
 
@@ -510,6 +519,7 @@ public:
   bool isParsingMasm() const override { return true; }
 
   bool defineMacro(StringRef Name, StringRef Value) override;
+  bool addCommandLineOption(StringRef Option) override;
 
   bool lookUpField(StringRef Name, AsmFieldInfo &Info) const override;
   bool lookUpField(StringRef Base, StringRef Member,
@@ -977,6 +987,14 @@ private:
   int64_t evaluateOpAttr(StringRef Operand);
 
   // OPTION state.
+  enum CaseMapKind { CASEMAP_NONE, CASEMAP_NOTPUBLIC, CASEMAP_ALL };
+  CaseMapKind CaseMap = CASEMAP_NONE;
+  StringMap<std::string> CaseMapSpellings; // lower-case name -> spelling
+  void setCaseMap(CaseMapKind K);
+  unsigned OptionFieldAlign = 1;
+  unsigned OptionProcAlign = 0;
+  bool AllPublic = false;
+  std::vector<std::string> CommandLineOptions;
   bool OptionScoped = true;
   bool OptionProcPrivate = false;
   bool OptionProcExport = false;
@@ -1299,10 +1317,41 @@ MasmParser::MasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
 MasmParser::~MasmParser() {
   assert((HadError || ActiveMacros.empty()) &&
          "Unexpected active macro instantiation!");
+  // The name mapper refers to this parser.
+  if (CaseMap != CASEMAP_NONE)
+    getContext().setSymbolNameMapper(nullptr);
 
   // Restore the saved diagnostics handler and context for use during
   // finalization.
   SrcMgr.setDiagHandler(SavedDiagHandler, SavedDiagContext);
+}
+
+void MasmParser::setCaseMap(CaseMapKind K) {
+  CaseMap = K;
+  if (K == CASEMAP_NONE) {
+    getContext().setSymbolNameMapper(nullptr);
+    return;
+  }
+  getContext().setSymbolNameMapper([this](StringRef Name) -> std::string {
+    // Internal and predefined names keep their spelling.
+    if (Name.empty() || Name[0] == '.' || Name[0] == '@' || Name[0] == '$' ||
+        Name.starts_with(MAI.getInternalSymbolPrefix()))
+      return Name.str();
+    if (CaseMap == CASEMAP_ALL)
+      return Name.upper();
+    // NOTPUBLIC: names are case-insensitive; the first spelling is kept,
+    // which is how public and external names are declared.
+    return CaseMapSpellings.try_emplace(Name.lower(), Name.str()).first->second;
+  });
+}
+
+bool MasmParser::addCommandLineOption(StringRef Option) {
+  if (Option.equals_insensitive("allpublic")) {
+    AllPublic = true;
+    return false;
+  }
+  CommandLineOptions.push_back(Option.str());
+  return false;
 }
 
 void MasmParser::printMacroInstantiations() {
@@ -1553,6 +1602,15 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
 
   // Prime the lexer.
   Lex();
+
+  // Options from the command line act like OPTION directives at the top of
+  // the source.
+  if (!CommandLineOptions.empty()) {
+    std::string Text;
+    for (const std::string &O : CommandLineOptions)
+      Text += "option " + O + "\n";
+    emitHLLText(getTok().getLoc(), Text);
+  }
 
   HadError = false;
   AsmCond StartingCondState = TheCondState;
@@ -4759,7 +4817,8 @@ bool MasmParser::parseDirectiveStruct(StringRef Directive,
   // We ignore NONUNIQUE; we do not support OPTION M510 or OPTION OLDSTRUCTS
   // anyway, so all field accesses must be qualified.
   AsmToken NextTok = getTok();
-  int64_t AlignmentValue = 1;
+  // Without an explicit alignment, OPTION FIELDALIGN (or /Zp) applies.
+  int64_t AlignmentValue = OptionFieldAlign;
   if (NextTok.isNot(AsmToken::Comma) &&
       NextTok.isNot(AsmToken::EndOfStatement) &&
       parseAbsoluteExpression(AlignmentValue)) {
@@ -4869,6 +4928,11 @@ bool MasmParser::parseDirectiveNestedEnds() {
       FirstFieldOffset = llvm::alignTo(
           ParentStruct.NextOffset,
           std::min(ParentStruct.Alignment, Structure.AlignmentSize));
+    }
+    for (const auto &E : Structure.Labels) {
+      StructInfo::LabelAlias L = E.getValue();
+      L.Offset += FirstFieldOffset;
+      ParentStruct.Labels[E.getKey()] = L;
     }
 
     if (ParentStruct.IsUnion) {
@@ -6601,8 +6665,26 @@ bool MasmParser::lookUpField(const StructInfo &Structure, StringRef Member,
     return lookUpField(StructIt->second, FieldMember, Info);
 
   auto FieldIt = Structure.FieldsByName.find(FieldName.lower());
-  if (FieldIt == Structure.FieldsByName.end())
-    return true;
+  if (FieldIt == Structure.FieldsByName.end()) {
+    auto LIt = Structure.Labels.find(FieldName.lower());
+    if (LIt == Structure.Labels.end())
+      return true;
+    const StructInfo::LabelAlias &L = LIt->second;
+    if (!FieldMember.empty()) {
+      auto SIt = Structs.find(StringRef(L.TypeName).lower());
+      if (L.TypeName.empty() || SIt == Structs.end() ||
+          lookUpField(SIt->second, FieldMember, Info))
+        return true;
+      Info.Offset += L.Offset;
+      return false;
+    }
+    Info.Offset += L.Offset;
+    Info.Type.Size = L.Size;
+    Info.Type.ElementSize = L.Size;
+    Info.Type.Length = 1;
+    Info.Type.Name = L.TypeName.empty() ? StringRef() : StringRef(L.TypeName);
+    return false;
+  }
 
   const FieldInfo &Field = Structure.Fields[FieldIt->second];
   if (FieldMember.empty()) {
@@ -8224,12 +8306,25 @@ bool MasmParser::lookUpRecordMaskWidth(StringRef Name, bool Mask,
 /// parseDirectiveLabel
 ///   ::= name LABEL type
 bool MasmParser::parseDirectiveLabel(StringRef Name, SMLoc NameLoc) {
-  if (!StructInProgress.empty())
-    return Error(NameLoc, "LABEL is not supported inside a structure");
-  if (checkForValidSection())
-    return true;
   MasmType Type;
   StringRef Spelled;
+  if (!StructInProgress.empty()) {
+    if (parseTypeSpec(Type, Spelled) || parseEOL())
+      return addErrorSuffix(" in 'label' directive");
+    if (StringSwitch<bool>(Spelled)
+            .CasesLower({"near", "far", "near32", "far32", "proc"}, true)
+            .Default(false))
+      return Error(NameLoc, "code labels are not allowed inside a structure");
+    StructInfo &Struct = StructInProgress.back();
+    StructInfo::LabelAlias L;
+    L.Offset = Struct.IsUnion ? 0 : Struct.NextOffset;
+    L.TypeName = Type.IsStruct ? Type.Name : "";
+    L.Size = Type.Size;
+    Struct.Labels[Name.lower()] = L;
+    return false;
+  }
+  if (checkForValidSection())
+    return true;
   if (parseTypeSpec(Type, Spelled) || parseEOL())
     return addErrorSuffix(" in 'label' directive");
   MCSymbol *Sym = getContext().parseSymbol(Name);
@@ -8739,6 +8834,21 @@ bool MasmParser::parseDirectivePublic() {
 }
 
 void MasmParser::finalizeMasmSymbols() {
+  // /Zf: every label defined in a section becomes public.
+  if (AllPublic) {
+    std::vector<MCSymbol *> Defined;
+    for (const auto &E : getContext().getSymbols()) {
+      MCSymbol *Sym = E.second.Symbol;
+      StringRef Name = E.first();
+      if (!Sym || Sym->isTemporary() || !Sym->isInSection() ||
+          Sym->isVariable() || Name.starts_with("@") || Name.starts_with(".") ||
+          Name.starts_with("$"))
+        continue;
+      Defined.push_back(Sym);
+    }
+    for (MCSymbol *Sym : Defined)
+      getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
+  }
   if (!PendingLinkerDirectives.empty()) {
     if (!getStreamer().getCurrentSection().first)
       Out.initSections(getTargetParser().getSTI());
@@ -8823,9 +8933,14 @@ bool MasmParser::parseDirectiveOption(SMLoc Loc) {
     if (O == "casemap") {
       if (parseValue(Value))
         return true;
-      if (!StringSwitch<bool>(Value.lower())
-               .Cases({"none", "notpublic", "all"}, true)
-               .Default(false))
+      std::string V = Value.lower();
+      if (V == "none")
+        setCaseMap(CASEMAP_NONE);
+      else if (V == "notpublic")
+        setCaseMap(CASEMAP_NOTPUBLIC);
+      else if (V == "all")
+        setCaseMap(CASEMAP_ALL);
+      else
         return Error(OptLoc, "invalid OPTION CASEMAP value '" + Value + "'");
       return false;
     }
@@ -8868,8 +8983,20 @@ bool MasmParser::parseDirectiveOption(SMLoc Loc) {
         Target = Value.str();
       return false;
     }
-    if (O == "segment" || O == "offset" || O == "frame" || O == "win64" ||
-        O == "fieldalign" || O == "procalign") {
+    if (O == "fieldalign" || O == "procalign") {
+      int64_t N;
+      SMLoc ValLoc;
+      if (parseToken(AsmToken::Colon))
+        return true;
+      ValLoc = getTok().getLoc();
+      if (parseAbsoluteExpression(N))
+        return true;
+      if (N < 1 || N > 256 || !isPowerOf2_64(N))
+        return Error(ValLoc, "alignment must be a power of two from 1 to 256");
+      (O == "fieldalign" ? OptionFieldAlign : OptionProcAlign) = unsigned(N);
+      return false;
+    }
+    if (O == "segment" || O == "offset" || O == "frame" || O == "win64") {
       // Accepted for compatibility; flat COFF output is unaffected.
       if (parseToken(AsmToken::Colon))
         return true;
@@ -9417,7 +9544,10 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
         decorateName(SourceName, P.Lang, true, Vararg ? 0 : P.ParamBytes);
   bool Aliased = Decorated != SymName;
 
-  std::string Text = ".masm_proc " + SymName;
+  std::string Text;
+  if (OptionProcAlign > 1)
+    Text = "align " + std::to_string(OptionProcAlign) + "t\n";
+  Text += ".masm_proc " + SymName;
   if (Private || Aliased)
     Text += " private";
   if (Export && !Aliased)

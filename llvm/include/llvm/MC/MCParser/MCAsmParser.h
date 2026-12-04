@@ -195,6 +195,11 @@ public:
 
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
+  /// MASM: apply an option given on the assembler command line, written as
+  /// an OPTION directive argument (e.g. "casemap:none", "fieldalign:4"), or
+  /// "allpublic" to make every symbol public. Returns true on error.
+  virtual bool addCommandLineOption(StringRef Option) { return true; }
+
   virtual bool lookUpField(StringRef Name, AsmFieldInfo &Info) const {
     return true;
   }

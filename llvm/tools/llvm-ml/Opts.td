@@ -93,24 +93,54 @@ def parse_only : MLFlag<"Zs">, HelpText<"Run a syntax-check only">,
 def ignore_include_envvar : MLFlag<"X">,
                             HelpText<"Ignore the INCLUDE environment variable">;
 
+def coff_object_file : MLFlag<"coff">,
+                       HelpText<"Generate a COFF object file (the default)">;
+def preserve_identifier_case : MLFlag<"Cp">,
+                               HelpText<"Preserve the case of all user "
+                                        "identifiers (OPTION CASEMAP:NONE)">;
+def uppercase_identifiers : MLFlag<"Cu">,
+                            HelpText<"Map all identifiers to upper case "
+                                     "(OPTION CASEMAP:ALL)">;
+def preserve_extern_case : MLFlag<"Cx">,
+                           HelpText<"Preserve the case of public and extern "
+                                    "symbols (OPTION CASEMAP:NOTPUBLIC)">;
+def pascal_conventions : MLFlag<"Gc">,
+                         HelpText<"Use Pascal conventions (OPTION "
+                                  "LANGUAGE:PASCAL)">;
+def c_conventions : MLFlag<"Gd">,
+                    HelpText<"Use C conventions (OPTION LANGUAGE:C)">;
+def stdcall_conventions : MLFlag<"Gz">,
+                          HelpText<"Use STDCALL conventions (OPTION "
+                                   "LANGUAGE:STDCALL)">;
+def stdcall_conventions_upper : MLFlag<"GZ">, Alias<stdcall_conventions>;
+def structure_packing : MLJoined<"Zp">, MetaVarName<"<n>">,
+                        HelpText<"Pack structures on an <n>-byte boundary "
+                                 "(OPTION FIELDALIGN:<n>; 8 if omitted)">;
+def export_all_symbols : MLFlag<"Zf">, HelpText<"Make all symbols public">;
+def enable_m510_option : MLFlag<"Zm">,
+                         HelpText<"Enable OPTION M510 (accepted, no effect)">;
+def warning_level : MLJoined<"W">, MetaVarName<"<level>">,
+                    HelpText<"Set the warning level; /W0 disables warnings">;
+def no_warnings : MLFlag<"w">, HelpText<"Same as /W0 /WX">;
+def executable_file : MLJoinedOrSeparate<"Fe">,
+                      HelpText<"Link, and name the executable file">;
+def stacksize : MLSeparate<"F">, MetaVarName<"<hex>">,
+                HelpText<"Link with the given stack size (hexadecimal)">;
+def linker_map_file : MLJoined<"Fm">,
+                      HelpText<"Link, and create a linker map file">;
+def alternate_linker : MLJoined<"Bl">,
+                       HelpText<"Link with the given linker instead of "
+                                "lld-link">;
+def link : Option<["/", "-"], "link", KIND_REMAINING_ARGS>, Group<ml_Group>,
+           HelpText<"Link, passing the remaining arguments to the linker">;
+
 def tiny_model_support : UnsupportedFlag<"AT">, HelpText<"">;
-def alternate_linker : UnsupportedJoined<"Bl">, HelpText<"">;
-def coff_object_file : UnsupportedFlag<"coff">, HelpText<"">;
-def preserve_identifier_case : UnsupportedFlag<"Cp">, HelpText<"">;
-def uppercase_identifiers : UnsupportedFlag<"Cu">, HelpText<"">;
-def preserve_extern_case : UnsupportedFlag<"Cx">, HelpText<"">;
 def output_preprocessed : UnsupportedFlag<"EP">, HelpText<"">;
 def errorreport : UnsupportedJoined<"ERRORREPORT">, HelpText<"">;
-def stacksize : UnsupportedSeparate<"F">, HelpText<"">;
-def executable_file : UnsupportedSeparate<"Fe">, HelpText<"">;
 def code_listing_file : UnsupportedJoined<"FI">, HelpText<"">;
-def linker_map_file : UnsupportedJoined<"Fm">, HelpText<"">;
 def fp_emulator_fixups : UnsupportedFlag<"FPi">, HelpText<"">;
 def source_browser_file : UnsupportedJoined<"Fr">, HelpText<"">;
 def extended_source_browser_file : UnsupportedJoined<"FR">, HelpText<"">;
-def pascal_conventions : UnsupportedFlag<"Gc">, HelpText<"">;
-def c_conventions : UnsupportedFlag<"Gd">, HelpText<"">;
-def stdcall_conventions : UnsupportedFlag<"GZ">, HelpText<"">;
 def extern_name_limit : UnsupportedSeparate<"H">, HelpText<"">;
 def omf_object_file : UnsupportedFlag<"omf">, HelpText<"">;
 def full_listing : UnsupportedFlag<"Sa">, HelpText<"">;
@@ -121,10 +151,5 @@ def listing_page_length : UnsupportedSeparate<"Sp">, HelpText<"">;
 def listing_subtitle : UnsupportedSeparate<"Ss">, HelpText<"">;
 def listing_title : UnsupportedSeparate<"St">, HelpText<"">;
 def listing_false_conditionals : UnsupportedFlag<"Sx">, HelpText<"">;
-def extra_warnings : UnsupportedFlag<"w">, HelpText<"">;
-def warning_level : UnsupportedJoined<"W">, HelpText<"">;
 def line_number_info : UnsupportedFlag<"Zd">, HelpText<"">;
-def export_all_symbols : UnsupportedFlag<"Zf">, HelpText<"">;
 def codeview_info : UnsupportedFlag<"Zi">, HelpText<"">;
-def enable_m510_option : UnsupportedFlag<"Zm">, HelpText<"">;
-def structure_packing : UnsupportedJoined<"Zp">, HelpText<"">;
