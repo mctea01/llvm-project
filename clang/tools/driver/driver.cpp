@@ -139,6 +139,10 @@ static void translateGNUAsArgs(SmallVectorImpl<const char *> &ArgVector,
       if (const char *V = Next())
         Out.push_back(V);
       HasOutput |= A == "-o";
+    } else if (A.starts_with("-o") && A.size() > 2) {
+      // Joined form: -ofoo.o
+      Out.push_back(ArgVector[I]);
+      HasOutput = true;
     } else if (A == "--64") {
       Out.push_back("-m64");
     } else if (A == "--32") {
