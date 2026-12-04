@@ -137,6 +137,16 @@ public:
 
   bool FoundMSVCInstall() const { return !VCToolChainPath.empty(); }
 
+  /// True when the MSVC CRT and Windows SDK come from the portable sysroot
+  /// located at <driver dir>/../sysroot/msvc (an `xwin splat
+  /// --use-winsysroot-style` layout). In that mode the INCLUDE/LIB
+  /// environment variables are ignored and the global <prefix>/include and
+  /// <prefix>/lib directories are added to the search paths.
+  bool usingPortableSysroot() const { return PortableSysRoot.has_value(); }
+
+  /// Returns <driver dir>/.. (the toolchain install prefix).
+  std::string getPortablePrefix() const;
+
   void
   addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
                         llvm::opt::ArgStringList &CC1Args, BoundArch BA,
@@ -156,6 +166,7 @@ protected:
 
 private:
   std::optional<llvm::StringRef> WinSdkDir, WinSdkVersion, WinSysRoot;
+  std::optional<std::string> PortableSysRoot;
   std::string VCToolChainPath;
   llvm::ToolsetLayout VSLayout = llvm::ToolsetLayout::OlderVS;
   LazyDetector<CudaInstallationDetector> CudaInstallation;
