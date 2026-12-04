@@ -1,6 +1,7 @@
 ; RUN: not llvm-ml64 -filetype=s %s /Fo - 2>&1 | FileCheck %s --implicit-check-not=error:
 
 two proto :qword, :qword
+five proto :qword, :qword, :qword, :qword, :qword
 ; CHECK: :[[# @LINE + 1]]:14: error: unknown type 'nosuchtype' in 'typedef' directive
 BADT typedef nosuchtype
 
@@ -12,8 +13,12 @@ f proc
   invoke two, 1
 ; CHECK: :[[# @LINE + 1]]:3: error: too many arguments to 'invoke' of 'two'
   invoke two, 1, 2, 3
-; CHECK: :[[# @LINE + 1]]:3: error: register 'rcx' is overwritten by an earlier 'invoke' argument
+; CHECK: :[[# @LINE + 1]]:3: error: 'rcx' uses a register that 'invoke' has already overwritten while setting up arguments
   invoke two, rdx, rcx
+; CHECK: :[[# @LINE + 1]]:3: error: 'rax' uses a register that 'invoke' has already overwritten while setting up arguments
+  invoke five, rax, 0, 0, 0, 1
+; CHECK: :[[# @LINE + 1]]:3: error: 'invoke' cannot pass the stack pointer
+  invoke two, rsp, 0
   nop
 ; CHECK: :[[# @LINE + 1]]:3: error: LOCAL must come before the first instruction of a procedure
   local late:dword

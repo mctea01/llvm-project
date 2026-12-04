@@ -95,6 +95,11 @@ start:
 ; CHECK: call _qfun
 ; CHECK: add esp, 8
   invoke qfun, qv
+; ESP-relative operands follow the pushes.
+; CHECK: push dword ptr [esp + 12]
+; CHECK: push dword ptr [esp + 12]
+; CHECK: call _qfun
+  invoke qfun, qword ptr [esp+8]
 ; CHECK: push 0
 ; CHECK: call _ExitProcess@4
   invoke ExitProcess, 0
