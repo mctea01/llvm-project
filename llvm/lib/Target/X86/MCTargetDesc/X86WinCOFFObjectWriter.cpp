@@ -118,10 +118,9 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
         return COFF::IMAGE_REL_I386_SECREL;
       return COFF::IMAGE_REL_I386_DIR32;
     case FK_Data_2:
-      if (Spec != X86::S_COFF_SECIDX) {
-        Ctx.reportError(Fixup.getLoc(), "unsupported relocation type");
-        return COFF::IMAGE_REL_I386_DIR32;
-      }
+      // 16-bit code: offsets and near branches.
+      if (Spec != X86::S_COFF_SECIDX)
+        return PCRel ? COFF::IMAGE_REL_I386_REL16 : COFF::IMAGE_REL_I386_DIR16;
       [[fallthrough]];
     case FK_SecRel_2:
       return COFF::IMAGE_REL_I386_SECTION;

@@ -24,6 +24,7 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/MC/MCAssembler.h"
+#include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -1250,6 +1251,18 @@ private:
   void pushMasmAssumptions() override {
     MasmAssumeStack.push_back(MasmAssumedTypes);
   }
+  unsigned getMasmCodeSize() const override {
+    return is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
+  }
+  void setMasmCodeSize(unsigned Bits) override {
+    if (Bits == 16 && !is16BitMode()) {
+      SwitchMode(X86::Is16Bit);
+      getTargetStreamer().emitCode16();
+    } else if (Bits == 32 && !is32BitMode()) {
+      SwitchMode(X86::Is32Bit);
+      getTargetStreamer().emitCode32();
+    }
+  }
   void popMasmAssumptions() override {
     if (MasmAssumeStack.empty())
       return;
@@ -1331,6 +1344,11 @@ private:
   /// Wrapper around MCStreamer::emitInstruction(). Possibly adds
   /// instrumentation around Inst.
   void emitInstruction(MCInst &Inst, OperandVector &Operands, MCStreamer &Out);
+
+  /// MASM /FPi: emit a floating-point instruction with the fixups that let an
+  /// emulator library replace it. Returns false if Inst is not affected.
+  bool emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out);
+  std::unique_ptr<MCCodeEmitter> FPEmitter;
 
   bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                OperandVector &Operands, MCStreamer &Out,
@@ -4404,11 +4422,98 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       getSTI().hasFeature(X86::FeatureLVIControlFlowIntegrity))
     applyLVICFIMitigation(Inst, Out);
 
-  Out.emitInstruction(Inst, getSTI());
+  if (!emitEmulatedFPInstruction(Inst, Out))
+    Out.emitInstruction(Inst, getSTI());
 
   if (LVIInlineAsmHardening &&
       getSTI().hasFeature(X86::FeatureLVILoadHardening))
     applyLVILoadHardeningMitigation(Inst, Out);
+}
+
+bool X86AsmParser::emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out) {
+  if (!getParser().isParsingMasm() || !is16BitMode() ||
+      !getParser().getMasmFPEmulation())
+    return false;
+  MCContext &Ctx = getContext();
+  auto Fixup = [&](MCSymbol *At, unsigned Delta, StringRef Name,
+                   unsigned Inline) {
+    MCAssembler *Asm = Out.getAssemblerPtr();
+    if (!Asm)
+      return;
+    const MCExpr *Off =
+        MCBinaryExpr::createAdd(MCSymbolRefExpr::create(At, Ctx),
+                                MCConstantExpr::create(Delta, Ctx), Ctx);
+    MCSymbol *Sym = Ctx.getOrCreateSymbol(Name);
+    Out.emitSymbolAttribute(Sym, MCSA_Global);
+    const MCExpr *Val =
+        MCBinaryExpr::createAdd(MCSymbolRefExpr::create(Sym, Ctx),
+                                MCConstantExpr::create(Inline, Ctx), Ctx);
+    Asm->addRelocDirective({*Off, Val, FK_Data_2});
+  };
+  // FWAIT becomes NOP, WAIT with an FIWRQQ fixup.
+  if (Inst.getOpcode() == X86::WAIT) {
+    MCSymbol *At = Ctx.createTempSymbol();
+    Out.emitLabel(At);
+    Out.emitIntValue(0x90, 1);
+    Out.emitInstruction(Inst, getSTI());
+    Fixup(At, 0, "FIWRQQ", 0x9B90);
+    return true;
+  }
+  // Every one-byte opcode D8-DF is an x87 escape, so look at the encoding.
+  if (!FPEmitter) {
+    std::string Err;
+    const Target *T =
+        TargetRegistry::lookupTarget(getSTI().getTargetTriple(), Err);
+    if (!T)
+      return false;
+    FPEmitter.reset(T->createMCCodeEmitter(MII, Ctx));
+  }
+  SmallVector<char, 16> Code;
+  SmallVector<MCFixup, 4> Fixups;
+  FPEmitter->encodeInstruction(Inst, Code, Fixups, getSTI());
+  unsigned I = 0;
+  uint8_t Seg = 0;
+  while (I < Code.size() &&
+         (uint8_t(Code[I]) < 0xD8 || uint8_t(Code[I]) > 0xDF)) {
+    uint8_t B = Code[I];
+    if (Seg || (B != 0x26 && B != 0x2E && B != 0x36 && B != 0x3E))
+      return false; // not an emulated instruction
+    Seg = B;
+    ++I;
+  }
+  if (I >= Code.size())
+    return false;
+  uint8_t Esc = Code[I];
+  MCSymbol *At = Ctx.createTempSymbol();
+  Out.emitLabel(At);
+  Out.emitIntValue(0x9B, 1);
+  Out.emitInstruction(Inst, getSTI());
+  if (!Seg) {
+    Fixup(At, 0, "FIDRQQ", (Esc << 8) | 0x9B);
+    return true;
+  }
+  StringRef FI, FJ;
+  switch (Seg) {
+  case 0x26:
+    FI = "FIERQQ";
+    break;
+  case 0x2E:
+    FI = "FICRQQ";
+    FJ = "FJCRQQ";
+    break;
+  case 0x36:
+    FI = "FISRQQ";
+    FJ = "FJSRQQ";
+    break;
+  default:
+    FI = "FIARQQ";
+    FJ = "FJARQQ";
+    break;
+  }
+  Fixup(At, 0, FI, (Seg << 8) | 0x9B);
+  if (!FJ.empty())
+    Fixup(At, 1, FJ, (Esc << 8) | Seg);
+  return true;
 }
 
 static unsigned getPrefixes(OperandVector &Operands) {
@@ -4835,6 +4940,31 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
                                          MissingFeatures, MatchingInlineAsm,
                                          false /*isParsingIntelSyntax()*/));
         Op.setTokenValue(Base);
+      }
+    }
+  }
+
+  // In 16-bit code, RET, RETF and a CALL to a label use the 16-bit forms.
+  if (is16BitMode() && Match.empty() && !ForcedDataPrefix) {
+    StringRef W;
+    if (Mnemonic == "ret" || Mnemonic == "retn")
+      W = "retw";
+    else if (Mnemonic == "retf" || Mnemonic == "lret")
+      W = "lretw";
+    else if (Mnemonic == "call" && Operands.size() == 2 &&
+             (static_cast<X86Operand &>(*Operands[1]).isImm() ||
+              static_cast<X86Operand &>(*Operands[1]).isAbsMem()))
+      W = "callw";
+    if (!W.empty()) {
+      MCInst Tmp;
+      Op.setTokenValue(W);
+      unsigned M =
+          MatchInstruction(Operands, Tmp, ErrorInfo, MissingFeatures,
+                           MatchingInlineAsm, false /*isParsingIntelSyntax()*/);
+      Op.setTokenValue(Base);
+      if (M == Match_Success) {
+        Inst = Tmp;
+        Match.push_back(M);
       }
     }
   }

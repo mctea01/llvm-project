@@ -530,6 +530,16 @@ public:
   const std::vector<MasmListingRecord> *getListing() const override {
     return &Listing;
   }
+  bool getMasmFPEmulation() const override { return FPEmulation; }
+  unsigned getMasmDefaultSegmentBits() const override {
+    if (is64Bit())
+      return 0;
+    if (!MemoryModel.empty())
+      return MemoryModel == "flat" ? 32 : Model16 ? 16 : 32;
+    // Without .MODEL, a tiny-model program (/AT) has 16-bit segments unless
+    // a 386 or later processor was selected.
+    return TinyModel ? (CPU32 ? 32 : 16) : 0;
+  }
 
   bool lookUpField(StringRef Name, AsmFieldInfo &Info) const override;
   bool lookUpField(StringRef Base, StringRef Member,
@@ -923,7 +933,25 @@ private:
   std::string decorateName(StringRef Name, MasmLanguage Lang, bool IsProc,
                            unsigned ParamBytes) const;
   bool is64Bit() const;
-  unsigned pointerSize() const { return is64Bit() ? 8 : 4; }
+  /// Size in bits of the code being assembled (16 in 16-bit memory models
+  /// and USE16 segments).
+  unsigned codeBits() const {
+    unsigned B = getTargetParser().getMasmCodeSize();
+    return B ? B : is64Bit() ? 64 : 32;
+  }
+  bool is16Bit() const { return !is64Bit() && codeBits() == 16; }
+  unsigned pointerSize() const { return is64Bit() ? 8 : is16Bit() ? 2 : 4; }
+  const char *frameReg() const {
+    return is64Bit() ? "rbp" : is16Bit() ? "bp" : "ebp";
+  }
+  const char *stackReg() const {
+    return is64Bit() ? "rsp" : is16Bit() ? "sp" : "esp";
+  }
+  // Processor and memory model state.
+  bool CPU32 = false;
+  std::string MemoryModel;
+  bool Model16 = false;
+  std::string StartupLabel;
 
   // Stable storage for names referenced by AsmTypeInfo.
   BumpPtrAllocator NameAllocator;
@@ -1409,6 +1437,8 @@ bool MasmParser::addCommandLineOption(StringRef Option) {
   }
   if (Option.equals_insensitive("tiny")) {
     TinyModel = true;
+    if (!is64Bit())
+      getTargetParser().setMasmCodeSize(16);
     return false;
   }
   if (Option.equals_insensitive("fpi")) {
@@ -2706,6 +2736,19 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
       return Error(IDLoc, "unexpected token at start of statement");
     }
     IDVal = "";
+  }
+
+  // Track the processor level: a 386 or later processor before .MODEL makes
+  // the segments of a 16-bit memory model 32-bit.
+  if (!TheCondState.Ignore && IDVal.starts_with(".")) {
+    std::string P = IDVal.lower();
+    if (P == ".386" || P == ".386p" || P == ".386c" || P == ".486" ||
+        P == ".486p" || P == ".586" || P == ".586p" || P == ".686" ||
+        P == ".686p")
+      CPU32 = true;
+    else if (P == ".8086" || P == ".186" || P == ".286" || P == ".286c" ||
+             P == ".286p")
+      CPU32 = false;
   }
 
   // Handle conditional assembly here before checking for skipping.  We
@@ -6029,6 +6072,8 @@ bool MasmParser::parseDirectiveEnd(SMLoc DirectiveLoc) {
     if (parseIdentifier(Entry))
       return Error(EntryLoc, "expected start address in 'end' directive");
     emitLinkerDirective((" /ENTRY:" + Entry).str());
+  } else if (!StartupLabel.empty()) {
+    emitLinkerDirective(" /ENTRY:" + StartupLabel);
   }
   if (parseEOL())
     return true;
@@ -9282,8 +9327,29 @@ bool MasmParser::parseDirectiveOption(SMLoc Loc) {
 ///   ::= .MODEL memorymodel [, langtype] [, stackoption]
 bool MasmParser::parseDirectiveModel(SMLoc Loc) {
   StringRef Model;
+  SMLoc ModelLoc = getTok().getLoc();
   if (parseIdentifier(Model))
     return TokError("expected memory model in '.model' directive");
+  std::string M = Model.lower();
+  if (M == "tiny" || M == "small" || M == "compact" || M == "medium" ||
+      M == "large" || M == "huge") {
+    if (is64Bit())
+      return Error(ModelLoc, "16-bit memory models are not supported in "
+                             "64-bit mode");
+    MemoryModel = M;
+    // Segments are 16-bit unless a 386 or later processor came first.
+    Model16 = !CPU32;
+    getTargetParser().setMasmCodeSize(Model16 ? 16 : 32);
+  } else if (M == "flat") {
+    MemoryModel = M;
+    Model16 = false;
+    if (!is64Bit())
+      getTargetParser().setMasmCodeSize(32);
+  } else {
+    return Error(ModelLoc, "unknown memory model '" + Model + "'");
+  }
+  if (TinyModel && M != "tiny")
+    return Error(ModelLoc, "/AT requires the TINY memory model");
   while (parseOptionalToken(AsmToken::Comma)) {
     StringRef Word;
     SMLoc WordLoc = getTok().getLoc();
@@ -9477,6 +9543,15 @@ bool MasmParser::parseDirectiveSimplifiedSegment(DirectiveKind DirKind,
                     COFF::IMAGE_SCN_MEM_READ | COFF::IMAGE_SCN_MEM_WRITE));
     break;
   case DK_STARTUP:
+    if (MemoryModel == "tiny") {
+      // A .COM program starts at offset 100h.
+      StartupLabel = "@Startup";
+      return emitHLLText(Loc, "org 100h\n@Startup:\n");
+    }
+    if (Model16)
+      return Error(Loc, "'.startup' needs segment fixups, which COFF "
+                        "cannot express, in the " +
+                            MemoryModel + " model");
     // Flat model programs need no start-up code.
     break;
   default:
@@ -9491,6 +9566,13 @@ bool MasmParser::parseDirectiveExit(SMLoc Loc) {
   std::string ValueText = parseExpandedText();
   StringRef Value = StringRef(ValueText).trim();
   std::string Text;
+  if (Model16) {
+    // DOS: terminate with INT 21h function 4Ch.
+    if (!Value.empty())
+      Text += "mov al, " + Value.str() + "\n";
+    Text += "mov ah, 4Ch\nint 21h\n";
+    return emitHLLText(Loc, Text);
+  }
   if (!Value.empty())
     Text += "mov eax, " + Value.str() + "\n";
   Text += "ret\n";
@@ -9727,12 +9809,17 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
 
   // Parameter layout.
   const bool Is64 = is64Bit();
+  const unsigned Word = pointerSize();
   P.Vararg = Vararg;
-  const char *FrameReg = Is64 ? "rbp" : "ebp";
-  // A FAR return address also holds CS.
-  unsigned Offset = Is64 ? 16 : P.Far ? 12 : 8;
+  const char *FrameReg = frameReg();
+  // Saved frame pointer and return address; a FAR return address also holds
+  // CS.
+  unsigned Offset = Is64 ? 16 : (P.Far ? 3 : 2) * Word;
   // 32-bit FASTCALL / VECTORCALL: registers for the leading arguments.
   std::vector<std::string> RegFor(P.Params.size());
+  if (Word == 2 && isRegisterConvention(P.Lang))
+    return Error(NameLoc, "FASTCALL and VECTORCALL are not supported in "
+                          "16-bit code");
   if (!Is64 && isRegisterConvention(P.Lang) && !Vararg) {
     static const char *const Regs[3][2] = {
         {"cl", "dl"}, {"cx", "dx"}, {"ecx", "edx"}};
@@ -9754,7 +9841,7 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
     Order[I] = Reverse ? Order.size() - 1 - I : I;
   for (size_t I : Order) {
     ProcParam &Param = P.Params[I];
-    unsigned Slot = Is64 ? 8 : alignTo(std::max(4u, Param.Type.Size), 4);
+    unsigned Slot = Is64 ? 8 : alignTo(std::max(Word, Param.Type.Size), Word);
     if (!RegFor[I].empty()) {
       // A register parameter lives in a hidden local of the frame.
       unsigned Size = Param.Type.Size;
@@ -9919,8 +10006,8 @@ bool MasmParser::procNeedsFrame(const ProcInfo &P) const {
 bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
   P.PrologueDone = true;
   const bool Is64 = is64Bit();
-  const char *FrameReg = Is64 ? "rbp" : "ebp";
-  const char *StackReg = Is64 ? "rsp" : "esp";
+  const char *FrameReg = frameReg();
+  const char *StackReg = stackReg();
   unsigned UsesBytes = usesBytes(P);
   P.HasFrame = procNeedsFrame(P) && OptionPrologue != "none";
   bool FramePointer = procNeedsFrame(P);
@@ -9929,7 +10016,7 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
   if (Is64)
     LocalBytes = alignTo(UsesBytes + LocalBytes, 16) - UsesBytes;
   else
-    LocalBytes = alignTo(LocalBytes, 4);
+    LocalBytes = alignTo(LocalBytes, pointerSize());
   P.LocalBytes = LocalBytes;
   for (auto &E : P.Symbols) {
     ProcSymbol &S = E.second;
@@ -10029,9 +10116,8 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
 }
 
 std::string MasmParser::epilogueText(const ProcInfo &P) const {
-  const bool Is64 = is64Bit();
-  const char *FrameReg = Is64 ? "rbp" : "ebp";
-  const char *StackReg = Is64 ? "rsp" : "esp";
+  const char *FrameReg = frameReg();
+  const char *StackReg = stackReg();
   std::string Text;
   if (!OptionEpilogue.empty() && OptionEpilogue != "none") {
     std::string Regs;
@@ -10563,6 +10649,13 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
   };
   std::string Text;
   if (!Is64) {
+    const unsigned Word = pointerSize();
+    const bool W16 = Word == 2;
+    const std::string Acc = W16 ? "ax" : "eax";
+    const std::string WPtr = W16 ? "word ptr " : "dword ptr ";
+    if (W16 && isRegisterConvention(Lang))
+      return Error(Loc, "FASTCALL and VECTORCALL are not supported in 16-bit "
+                        "code");
     bool Reverse =
         !(Lang == LANG_PASCAL || Lang == LANG_FORTRAN || Lang == LANG_BASIC);
     unsigned Pushed = 0;
@@ -10601,35 +10694,35 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
       const ProcParam *Param =
           I < Proto->Params.size() ? &Proto->Params[I] : nullptr;
       unsigned Size = Param                  ? Param->Type.Size
-                      : A.IsReg              ? std::max(4u, A.RegSize)
-                      : A.IsMem && A.MemSize ? std::max(4u, A.MemSize)
-                                             : 4;
+                      : A.IsReg              ? std::max(Word, A.RegSize)
+                      : A.IsMem && A.MemSize ? std::max(Word, A.MemSize)
+                                             : Word;
       bool Signed = A.MemSigned || (Param && Param->Type.Signed);
       if (A.Addr) {
         if (A.Text.find('[') != std::string::npos) {
-          Text += "lea eax, " + A.Text + "\npush eax\n";
+          Text += "lea " + Acc + ", " + A.Text + "\npush " + Acc + "\n";
           EaxUsed = true;
         } else {
           Text += "push offset " + A.Text + "\n";
         }
-        Pushed += 4;
+        Pushed += Word;
         continue;
       }
-      if (Size <= 4) {
-        if (A.IsReg && A.RegSize < 4) {
-          Text += std::string(Signed ? "movsx" : "movzx") + " eax, " + A.Text +
-                  "\npush eax\n";
+      if (Size <= Word) {
+        if (A.IsReg && A.RegSize < Word) {
+          Text += std::string(Signed ? "movsx " : "movzx ") + Acc + ", " +
+                  A.Text + "\npush " + Acc + "\n";
           EaxUsed = true;
-        } else if (A.IsMem && A.MemSize && A.MemSize < 4) {
-          Text += std::string(Signed ? "movsx" : "movzx") + " eax, " + A.Text +
-                  "\npush eax\n";
+        } else if (A.IsMem && A.MemSize && A.MemSize < Word) {
+          Text += std::string(Signed ? "movsx " : "movzx ") + Acc + ", " +
+                  A.Text + "\npush " + Acc + "\n";
           EaxUsed = true;
         } else if (A.IsMem) {
-          Text += "push dword ptr " + A.Mem + "\n";
+          Text += "push " + WPtr + A.Mem + "\n";
         } else {
           Text += "push " + A.Text + "\n";
         }
-        Pushed += 4;
+        Pushed += Word;
         continue;
       }
       // Arguments wider than a dword are pushed high part first.
@@ -10637,13 +10730,32 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
       if (Pair != std::string::npos) {
         Text += "push " + A.Text.substr(0, Pair) + "\npush " +
                 A.Text.substr(Pair + 2) + "\n";
-        Pushed += 8;
+        Pushed += 2 * Word;
         continue;
+      }
+      // 16-bit code: a 32-bit register is pushed whole, and a narrower
+      // source is extended in EAX.
+      if (W16 && Size == 4) {
+        if (A.IsReg && A.RegSize == 4) {
+          Text += "push " + A.Text + "\n";
+          Pushed += 4;
+          continue;
+        }
+        if ((A.IsReg && A.RegSize < 4) ||
+            (A.IsMem && A.MemSize && A.MemSize < 4)) {
+          Text += std::string(Signed ? "movsx" : "movzx") + " eax, " +
+                  (A.IsReg ? A.Text : SizeName(A.MemSize) + " ptr " + A.Mem) +
+                  "\npush eax\n";
+          EaxUsed = true;
+          Pushed += 4;
+          continue;
+        }
       }
       // A dword or narrower source widened to a qword: extend it in EAX,
       // push it twice and then fix the high half in place.
-      if (Size == 8 && ((A.IsReg && A.RegSize <= 4) ||
-                        (A.IsMem && A.MemSize && A.MemSize <= 4))) {
+      if (!W16 && Size == 8 &&
+          ((A.IsReg && A.RegSize <= 4) ||
+           (A.IsMem && A.MemSize && A.MemSize <= 4))) {
         unsigned SrcSize = A.IsReg ? A.RegSize : A.MemSize;
         if (SrcSize < 4)
           Text += std::string(Signed ? "movsx" : "movzx") + " eax, " +
@@ -10664,10 +10776,10 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
         // Each push moves ESP; keep ESP-relative operands pointing at the
         // original location.
         ArgInfo Orig = Classify(Args[I]);
-        for (int Off = int(alignTo(Size, 4)) - 4; Off >= 0; Off -= 4) {
-          Text += "push dword ptr " + AddOffset(Rebase(Orig.Mem, Pushed), Off) +
-                  "\n";
-          Pushed += 4;
+        for (int Off = int(alignTo(Size, Word)) - Word; Off >= 0; Off -= Word) {
+          Text +=
+              "push " + WPtr + AddOffset(Rebase(Orig.Mem, Pushed), Off) + "\n";
+          Pushed += Word;
         }
         continue;
       }
@@ -10675,6 +10787,12 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
         return Error(Loc, "register '" + A.Text +
                               "' is too small for an argument of " +
                               Twine(Size) + " bytes");
+      if (W16 && Size == 4) {
+        Text +=
+            "push highword (" + A.Text + ")\npush lowword (" + A.Text + ")\n";
+        Pushed += 4;
+        continue;
+      }
       Text += "push high32 (" + A.Text + ")\npush low32 (" + A.Text + ")\n";
       Pushed += 8;
     }
@@ -10756,13 +10874,14 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
     // A FAR procedure returns with RETF: push CS for a near call.
     if (Proto->Far) {
       Text += "push cs\n";
-      Pushed += 4;
+      Pushed += Word;
     }
     Text += "call " + Rebase(Target, Pushed) + "\n";
     if (Proto->Far)
-      Pushed -= 4;
+      Pushed -= Word;
     if (Pushed && (!isCalleeCleanup(Lang) || Proto->Vararg))
-      Text += "add esp, " + std::to_string(Pushed) + "t\n";
+      Text += std::string("add ") + stackReg() + ", " + std::to_string(Pushed) +
+              "t\n";
     return emitHLLText(Loc, Text);
   }
 

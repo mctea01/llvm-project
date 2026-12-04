@@ -241,6 +241,8 @@ class COFFMasmParser : public MCAsmParserExtension {
   /// Stack of open SEGMENT blocks (lower-case names).
   // Open SEGMENTs, and whether a previous section was saved for each.
   SmallVector<std::pair<std::string, bool>, 1> OpenSegments;
+  // For each open segment, the code size to restore at ENDS (0: none).
+  SmallVector<unsigned, 1> OpenSegmentBits;
 
   /// AT segments: a discarded placeholder section whose labels become
   /// absolute symbols (offsets within the segment) at ENDS.
@@ -316,6 +318,7 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
   unsigned Flags = 0;
   // "obsolete" according to the documentation, but still supported.
   bool Readonly = false;
+  unsigned SegBits = 0;
   while (getLexer().isNot(AsmToken::EndOfStatement)) {
     switch (getTok().getKind()) {
     default:
@@ -368,13 +371,18 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
               "Expected (string) following ALIAS in SEGMENT directive");
       } else if (Keyword.equals_insensitive("readonly")) {
         Readonly = true;
+      } else if (Keyword.equals_insensitive("use16")) {
+        SegBits = 16;
+      } else if (Keyword.equals_insensitive("use32") ||
+                 Keyword.equals_insensitive("flat")) {
+        SegBits = 32;
       } else if (StringSwitch<bool>(Keyword)
                      .CasesLower(
                          {"public", "private", "stack", "common", "memory"},
                          true)
-                     .CasesLower({"use16", "use32", "use64", "flat"}, true)
+                     .CasesLower({"use64"}, true)
                      .Default(false)) {
-        // Combine types and segment sizes have no effect in COFF.
+        // Combine types have no effect in COFF.
       } else if (Keyword.equals_insensitive("at")) {
         return parseAtSegment(SegmentName, KeywordLoc);
       } else {
@@ -435,6 +443,16 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
     getStreamer().pushSection();
   getStreamer().switchSection(Section);
   OpenSegments.emplace_back(SegmentName.lower(), Saved);
+  // USE16 / USE32 select the code size inside the segment.
+  if (!SegBits)
+    SegBits = getParser().getMasmDefaultSegmentBits();
+  unsigned PrevBits = getParser().getTargetParser().getMasmCodeSize();
+  if (SegBits && PrevBits != 64 && SegBits != PrevBits) {
+    getParser().getTargetParser().setMasmCodeSize(SegBits);
+    OpenSegmentBits.push_back(PrevBits);
+  } else {
+    OpenSegmentBits.push_back(0);
+  }
   return false;
 }
 
@@ -477,6 +495,7 @@ bool COFFMasmParser::parseAtSegment(StringRef SegmentName, SMLoc Loc) {
     getStreamer().emitLabel(It->second.Start);
   }
   OpenSegments.emplace_back(Key, Saved);
+  OpenSegmentBits.push_back(0);
   return false;
 }
 
@@ -532,6 +551,10 @@ bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
       OpenSegments.back().first == SegmentName.lower()) {
     bool Saved = OpenSegments.back().second;
     OpenSegments.pop_back();
+    if (!OpenSegmentBits.empty()) {
+      if (unsigned Bits = OpenSegmentBits.pop_back_val())
+        getParser().getTargetParser().setMasmCodeSize(Bits);
+    }
     if (Saved)
       getStreamer().popSection();
   }

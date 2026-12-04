@@ -997,6 +997,9 @@ void WinCOFFWriter::recordRelocation(const MCFragment &F, const MCFixup &Fixup,
       (COFF::isAnyArm64(Header.Machine) &&
        Reloc.Data.Type == COFF::IMAGE_REL_ARM64_REL32))
     FixedValue += 4;
+  else if (Header.Machine == COFF::IMAGE_FILE_MACHINE_I386 &&
+           Reloc.Data.Type == COFF::IMAGE_REL_I386_REL16)
+    FixedValue += 2;
 
   if (Header.Machine == COFF::IMAGE_FILE_MACHINE_ARMNT) {
     switch (Reloc.Data.Type) {

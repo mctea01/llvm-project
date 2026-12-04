@@ -236,6 +236,13 @@ public:
     return nullptr;
   }
 
+  /// MASM: the size in bits of a SEGMENT without USE16 or USE32, or 0 to
+  /// keep the current size.
+  virtual unsigned getMasmDefaultSegmentBits() const { return 0; }
+
+  /// MASM: true when floating-point instructions get emulator fixups (/FPi).
+  virtual bool getMasmFPEmulation() const { return false; }
+
   virtual bool lookUpField(StringRef Name, AsmFieldInfo &Info) const {
     return true;
   }
