@@ -510,16 +510,23 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
     StringRef FlagsStr = getTok().getStringContents();
     Lex();
 
-    // A COFF COMDAT suffix (",discard,sym") or unique ID (",unique,N") means
-    // native COFF syntax: keep the name and flags exactly as written.
+    // A COFF COMDAT suffix (",discard,sym"), unique ID (",unique,N") or a
+    // COFF-only flag letter without any ELF-only one (e.g. "ds") means native
+    // COFF syntax: keep the name and flags exactly as written.
+    bool COFFFlags = FlagsStr.find_first_of("bdrynsDi") != StringRef::npos &&
+                     FlagsStr.find_first_of("aMSGTRoe?") == StringRef::npos &&
+                     !(getLexer().is(AsmToken::Comma) &&
+                       (getLexer().peekTok().is(AsmToken::At) ||
+                        getLexer().peekTok().is(AsmToken::Percent)));
     bool COFFComdat =
-        getLexer().is(AsmToken::Comma) &&
-        getLexer().peekTok().is(AsmToken::Identifier) &&
-        llvm::StringSwitch<bool>(getLexer().peekTok().getIdentifier())
-            .Cases({"one_only", "discard", "same_size", "same_contents",
-                    "associative", "largest", "newest", "unique"},
-                   true)
-            .Default(false);
+        COFFFlags ||
+        (getLexer().is(AsmToken::Comma) &&
+         getLexer().peekTok().is(AsmToken::Identifier) &&
+         llvm::StringSwitch<bool>(getLexer().peekTok().getIdentifier())
+             .Cases({"one_only", "discard", "same_size", "same_contents",
+                     "associative", "largest", "newest", "unique"},
+                    true)
+             .Default(false));
     if (GNUCompat && COFFComdat && !MappedName.empty()) {
       SectionName = OrigName;
       MappedName.clear();
