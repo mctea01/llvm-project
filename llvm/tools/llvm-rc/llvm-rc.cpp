@@ -210,6 +210,19 @@ std::string getMingwTriple() {
   return (Twine(T.getArchName()) + "-w64-mingw32").str();
 }
 
+// windres defaults to MinGW triples. A toolchain whose default target is an
+// MSVC environment (e.g. a portable clang + MSVC sysroot install) has no
+// MinGW headers, so preprocess and convert for the MSVC triple instead.
+static bool defaultIsMSVC() {
+  return Triple(sys::getDefaultTargetTriple()).isWindowsMSVCEnvironment();
+}
+
+static std::string getWindresTriple(StringRef ArchName) {
+  if (defaultIsMSVC())
+    return (ArchName + "-pc-windows-msvc").str();
+  return (ArchName + "-w64-mingw32").str();
+}
+
 enum Format { Rc, Res, Coff, Unknown };
 
 struct RcOptions {
@@ -423,15 +436,17 @@ RcOptions parseWindresOptions(ArrayRef<const char *> ArgsArr,
   if (InputArgs.hasArg(WINDRES_target)) {
     StringRef Value = InputArgs.getLastArgValue(WINDRES_target);
     if (Value == "pe-i386")
-      Opts.Triple = "i686-w64-mingw32";
+      Opts.Triple = getWindresTriple("i686");
     else if (Value == "pe-x86-64")
-      Opts.Triple = "x86_64-w64-mingw32";
+      Opts.Triple = getWindresTriple("x86_64");
     else
       // Implicit extension; if the --target value isn't one of the known
       // BFD targets, allow setting the full triple string via this instead.
       Opts.Triple = Value.str();
   } else if (TT.getArch() != Triple::UnknownArch)
     Opts.Triple = Prefix;
+  else if (defaultIsMSVC())
+    Opts.Triple = getClangClTriple();
   else
     Opts.Triple = getMingwTriple();
 
@@ -586,11 +601,31 @@ RcOptions parseRcOptions(ArrayRef<const char *> ArgsArr,
   return Opts;
 }
 
+// Options that only GNU windres accepts. rc.exe style options use a single
+// "/" or "-" prefix and are case insensitive, so only spellings that cannot
+// be valid rc options are considered.
+static bool hasWindresOnlyOptions(ArrayRef<const char *> ArgsArr) {
+  for (StringRef A : ArgsArr) {
+    if (A.size() > 2 && A.starts_with("--"))
+      return true;
+    if (A == "-O" || A == "-J" || A == "-F" || A == "-o")
+      return true;
+    // Joined short forms such as -Ocoff, -Jrc, -Fpe-x86-64.
+    if (A.size() > 2 && (A.starts_with("-O") || A.starts_with("-J")))
+      return true;
+    if (A.starts_with("-Fpe-"))
+      return true;
+  }
+  return false;
+}
+
 RcOptions getOptions(const char *Argv0, ArrayRef<const char *> ArgsArr,
                      ArrayRef<const char *> InputArgs) {
   std::string Prefix;
   bool IsWindres;
   std::tie(IsWindres, Prefix) = isWindres(Argv0);
+  if (!IsWindres && hasWindresOnlyOptions(ArgsArr))
+    IsWindres = true;
   if (IsWindres)
     return parseWindresOptions(ArgsArr, InputArgs, Prefix);
   else
