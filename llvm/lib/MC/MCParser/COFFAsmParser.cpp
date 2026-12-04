@@ -509,13 +509,18 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
     Lex();
 
     // ELF form: .section name, "flags", @type [, entsize] [, group, comdat]
+    // A name mapped from ELF always uses ELF flag semantics.
     bool ELFForm =
-        GNUCompat && (FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
-                      (getLexer().is(AsmToken::Comma) &&
-                       (getLexer().peekTok().is(AsmToken::At) ||
-                        getLexer().peekTok().is(AsmToken::Percent))));
+        GNUCompat &&
+        (!MappedName.empty() ||
+         FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
+         (getLexer().is(AsmToken::Comma) &&
+          (getLexer().peekTok().is(AsmToken::At) ||
+           getLexer().peekTok().is(AsmToken::Percent))));
     if (ELFForm) {
-      bool NoBits = false;
+      // Without an explicit @type, keep the storage class implied by the
+      // name (e.g. .bss.* is zero-fill).
+      bool NoBits = Flags & COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
       if (getLexer().is(AsmToken::Comma)) {
         Lex();
         if (getLexer().is(AsmToken::At) || getLexer().is(AsmToken::Percent))
@@ -529,6 +534,11 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
       while (getLexer().isNot(AsmToken::EndOfStatement) &&
              getLexer().isNot(AsmToken::Eof))
         Lex();
+      if (Flags & COFF::IMAGE_SCN_CNT_CODE) {
+        const Triple &T = getContext().getTargetTriple();
+        if (T.getArch() == Triple::arm || T.getArch() == Triple::thumb)
+          Flags |= COFF::IMAGE_SCN_MEM_16BIT;
+      }
       parseSectionSwitch(SectionName, Flags);
       return false;
     }
