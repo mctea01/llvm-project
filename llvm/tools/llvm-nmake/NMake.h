@@ -187,6 +187,9 @@ struct JobCommand {
   bool Echo = true;
   bool IgnoreError = false;
   int MaxOk = -1; // -n: exit codes up to n are ignored
+  // Inline files (path, contents), written just before the command runs so
+  // commands that reuse a file name each see their own contents.
+  std::vector<std::pair<std::string, std::string>> Inlines;
 };
 
 struct Job {

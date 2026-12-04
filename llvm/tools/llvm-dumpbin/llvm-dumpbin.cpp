@@ -14,6 +14,7 @@
 
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/Object/CVDebugRecord.h"
 #include "llvm/MC/MCAsmInfo.h"
@@ -1110,9 +1111,11 @@ struct ImportMember {
 std::optional<ImportMember> parseImport(MemoryBufferRef B) {
   if (B.getBufferSize() < sizeof(coff_import_header))
     return std::nullopt;
-  const auto *H = reinterpret_cast<const coff_import_header *>(B.getBufferStart());
-  if (H->Sig1 != 0 || H->Sig2 != 0xFFFF)
+  // A bigobj object starts with the same signature; identify_magic tells
+  // them apart by the bigobj class ID.
+  if (identify_magic(B.getBuffer()) != file_magic::coff_import_library)
     return std::nullopt;
+  const auto *H = reinterpret_cast<const coff_import_header *>(B.getBufferStart());
   StringRef Rest = B.getBuffer().drop_front(sizeof(coff_import_header));
   ImportMember M;
   M.Symbol = Rest.take_until([](char C) { return C == 0; }).str();

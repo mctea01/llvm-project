@@ -138,6 +138,7 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
 
     auto Emit = [&](const FileMacros &F) {
       std::string Text = MF.expand(Rest, &F);
+      std::vector<std::pair<std::string, std::string>> Inlines;
       size_t Pos = 0;
       for (const InlineFile &IF : C.Inlines) {
         Pos = findInlineMarker(Text, Pos);
@@ -154,16 +155,7 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
         std::string Content;
         for (const std::string &L : IF.Lines)
           Content += MF.expand(L, &F) + "\n";
-        {
-          std::error_code EC;
-          raw_fd_ostream OS(Path, EC, sys::fs::OF_Text);
-          if (EC)
-            fatal("", 1007, "cannot create inline file '" + Path +
-                                "' : " + EC.message(), 4);
-          OS << Content;
-        }
-        if (Opts.DumpInline)
-          J.Output += Path + " :\n" + Content;
+        Inlines.push_back({Path, Content});
         if (!IF.Keep)
           J.TempFiles.push_back(Path);
         Text.replace(Pos, E - Pos, Path);
@@ -176,6 +168,7 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
       JC.Echo = Echo && !Opts.Silent && !MF.SilentAll;
       JC.IgnoreError = Ignore || Opts.IgnoreErrors || MF.IgnoreAll;
       JC.MaxOk = Ignore ? MaxOk : -1;
+      JC.Inlines = std::move(Inlines);
       J.Commands.push_back(std::move(JC));
     };
 
@@ -414,6 +407,24 @@ void Builder::runJob(Job &J) {
   for (const JobCommand &C : J.Commands) {
     if (C.Echo || Opts.DryRun)
       Print("\t" + C.Text + "\n", false);
+    for (const auto &IF : C.Inlines) {
+      if (Opts.DumpInline)
+        Print(IF.first + " :\n" + IF.second, false);
+      if (Opts.DryRun)
+        continue;
+      std::error_code EC;
+      raw_fd_ostream F(IF.first, EC, sys::fs::OF_Text);
+      if (EC) {
+        Print("NMAKE : fatal error U1007: cannot create inline file '" +
+                  IF.first + "' : " + EC.message() + "\n",
+              true);
+        J.Ok = false;
+        break;
+      }
+      F << IF.second;
+    }
+    if (!J.Ok)
+      break;
     if (Opts.DryRun)
       continue;
 

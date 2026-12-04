@@ -1,0 +1,6 @@
+## A bigobj object starts with the short-import signature but is an object.
+
+# RUN: llvm-dumpbin /nologo /symbols %p/../llvm-readobj/COFF/Inputs/bigobj.coff-x86-64 | FileCheck %s
+# CHECK:     File Type: COFF OBJECT
+# CHECK:     COFF SYMBOL TABLE
+# CHECK-NOT: IMPORT LIBRARY MEMBER
