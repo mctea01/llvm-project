@@ -116,6 +116,70 @@ static void insertTargetAndModeArgs(const ParsedClangName &NameParts,
   }
 }
 
+// When invoked as "as" or "<triple>-as" (a hardlink to clang), behave like a
+// GNU assembler: assemble a single input (stdin by default) with the
+// integrated assembler and write "a.out" unless -o is given. GNU as options
+// are mapped to clang options or dropped when they have no equivalent.
+static void translateGNUAsArgs(SmallVectorImpl<const char *> &ArgVector,
+                               llvm::StringSet<> &SavedStrings) {
+  auto Save = [&](const Twine &S) {
+    return GetStableCStr(SavedStrings, S.str());
+  };
+  SmallVector<const char *, 32> Out;
+  Out.push_back(ArgVector[0]);
+  Out.append({"-c", "-x", "assembler"});
+  bool HasInput = false, HasOutput = false;
+  for (size_t I = 1, E = ArgVector.size(); I < E; ++I) {
+    StringRef A = ArgVector[I];
+    auto Next = [&]() -> const char * {
+      return I + 1 < E ? ArgVector[++I] : nullptr;
+    };
+    if (A == "-target" || A == "-o" || A == "-I") {
+      Out.push_back(ArgVector[I]);
+      if (const char *V = Next())
+        Out.push_back(V);
+      HasOutput |= A == "-o";
+    } else if (A == "--64") {
+      Out.push_back("-m64");
+    } else if (A == "--32") {
+      Out.push_back("-m32");
+    } else if (A == "--x32") {
+      Out.push_back("-mx32");
+    } else if (A == "-W" || A == "--no-warn") {
+      Out.push_back("-w");
+    } else if (A == "--fatal-warnings") {
+      Out.push_back("-Wa,--fatal-warnings");
+    } else if (A == "-g" || A == "--gen-debug" || A == "--gdwarf2") {
+      Out.push_back(A == "--gdwarf2" ? "-gdwarf-2" : "-g");
+    } else if (A.consume_front("--gdwarf-")) {
+      Out.push_back(Save("-gdwarf-" + A));
+    } else if (A == "--defsym") {
+      if (const char *V = Next())
+        Out.push_back(Save(Twine("-Wa,-defsym,") + V));
+    } else if (A.consume_front("--defsym=")) {
+      Out.push_back(Save("-Wa,-defsym," + A));
+    } else if (A == "-Qy" || A == "-Qn" || A == "-V" || A == "--noexecstack" ||
+               A == "--execstack" || A == "-K" || A == "-R" || A == "--warn" ||
+               A == "--keep-locals" || A == "-L" ||
+               A.starts_with("--hash-size=") || A.starts_with("-mmnemonic=") ||
+               A.starts_with("-msyntax=") ||
+               A.starts_with("-mx86-used-note=") ||
+               A.starts_with("--compress-debug-sections")) {
+      // No equivalent needed for COFF output with the integrated assembler.
+    } else if (A == "-" || !A.starts_with("-")) {
+      Out.push_back(ArgVector[I]);
+      HasInput = true;
+    } else {
+      Out.push_back(ArgVector[I]);
+    }
+  }
+  if (!HasInput)
+    Out.push_back("-");
+  if (!HasOutput)
+    Out.append({"-o", "a.out"});
+  ArgVector.assign(Out.begin(), Out.end());
+}
+
 static void getCLEnvVarOptions(std::string &EnvValue, llvm::StringSaver &Saver,
                                SmallVectorImpl<const char *> &Opts) {
   llvm::cl::TokenizeWindowsCommandLine(EnvValue, Saver, Opts);
@@ -370,6 +434,8 @@ int clang_main(int Argc, char **Argv, const llvm::ToolContext &ToolContext) {
     TheDriver.setPrependArg(ToolContext.PrependArg);
 
   insertTargetAndModeArgs(TargetAndMode, Args, SavedStrings);
+  if (TargetAndMode.ModeSuffix == "as" && !TargetAndMode.DriverMode)
+    translateGNUAsArgs(Args, SavedStrings);
 
   if (!SetBackdoorDriverOutputsFromEnvVars(TheDriver))
     return 1;
