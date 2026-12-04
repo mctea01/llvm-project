@@ -1,0 +1,83 @@
+# build_llvm_full.cmake
+# 執行方式（在 D:\source 下，使用既有的 clang-cl / lld-link 與 ninja）:
+#   cmake -B build -S llvm-project/llvm -G Ninja -C llvm-project/portable-toolchain/build_llvm_full.cmake
+#   ninja -C build install
+#   pwsh -File llvm-project/portable-toolchain/post-install.ps1 -Prefix D:/Toolchain
+
+set(CMAKE_INSTALL_PREFIX "D:/Toolchain" CACHE PATH "")
+set(CMAKE_BUILD_TYPE "Release" CACHE STRING "")
+
+# 宿主編譯器：用 clang-cl + lld-link 建置，ThinLTO 才能運作
+set(CMAKE_C_COMPILER "clang-cl" CACHE STRING "")
+set(CMAKE_CXX_COMPILER "clang-cl" CACHE STRING "")
+set(CMAKE_LINKER "lld-link" CACHE STRING "")
+set(LLVM_ENABLE_LLD ON CACHE BOOL "")
+
+# 1. 編譯器與工具
+set(LLVM_ENABLE_PROJECTS "clang;clang-tools-extra;lld;lldb;mlir;polly;flang" CACHE STRING "")
+
+# 2. 執行期函式庫
+# MSVC 目標的 libc++ 使用 vcruntime ABI，libcxxabi / libunwind 不支援 windows-msvc，故移除。
+# flang 需要 flang-rt 才能連結 Fortran 程式。
+set(LLVM_ENABLE_RUNTIMES "compiler-rt;libcxx;openmp;flang-rt" CACHE STRING "")
+
+# 3. 目標架構
+set(LLVM_TARGETS_TO_BUILD "X86;AArch64;ARM;RISCV;WebAssembly;NVPTX" CACHE STRING "")
+
+# 4. 動態 CRT (/MD)，bin\ 內附 Redist DLL
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "")
+
+# 5. 工具鏈預設行為
+# MSVC 目標的 lld-link / ld.lld 自動選擇由 patch 處理；這裡讓其他目標也預設 lld。
+set(CLANG_DEFAULT_LINKER "lld" CACHE STRING "")
+set(CLANG_DEFAULT_RTLIB "compiler-rt" CACHE STRING "")
+set(CLANG_DEFAULT_OBJCOPY "llvm-objcopy" CACHE STRING "")
+# CLANG_DEFAULT_CXX_STDLIB 只接受 ""、libstdc++、libc++；MSVC 目標本來就用 MSVC STL，保持空值。
+
+# clang 別名：as 與 <triple>-as 進入 GNU as 相容模式
+set(CLANG_LINKS_TO_CREATE "clang++;clang-cl;clang-cpp;as;x86_64-pc-windows-msvc-as" CACHE STRING "")
+# 安裝 windres、ar、nm、objcopy 等 binutils 名稱
+set(LLVM_INSTALL_BINUTILS_SYMLINKS ON CACHE BOOL "")
+set(LLVM_INSTALL_CCTOOLS_SYMLINKS OFF CACHE BOOL "")
+
+# 6. LTO 與記憶體
+set(LLVM_ENABLE_LTO "Thin" CACHE STRING "")
+set(LLVM_PARALLEL_LINK_JOBS "2" CACHE STRING "")
+
+# 7. 依賴庫
+set(DEP_DIR "D:/source/LLVM")
+
+set(LLVM_ENABLE_ZLIB "FORCE_ON" CACHE STRING "")
+set(ZLIB_INCLUDE_DIR "${DEP_DIR}/include" CACHE PATH "")
+set(ZLIB_LIBRARY "${DEP_DIR}/lib/zlibstatic.lib" CACHE FILEPATH "")
+
+set(LLVM_ENABLE_ZSTD "FORCE_ON" CACHE STRING "")
+set(LLVM_USE_STATIC_ZSTD ON CACHE BOOL "")
+set(zstd_INCLUDE_DIR "${DEP_DIR}/include" CACHE PATH "")
+set(zstd_STATIC_LIBRARY "${DEP_DIR}/lib/zstd_static.lib" CACHE FILEPATH "")
+set(zstd_LIBRARY "${DEP_DIR}/lib/zstd_static.lib" CACHE FILEPATH "")
+
+set(LLVM_ENABLE_LIBXML2 "FORCE_ON" CACHE STRING "")
+set(LIBXML2_INCLUDE_DIR "${DEP_DIR}/include/libxml2" CACHE PATH "")
+set(LIBXML2_LIBRARY "${DEP_DIR}/lib/libxml2s.lib" CACHE FILEPATH "")
+set(LIBXML2_LIBRARIES "${DEP_DIR}/lib/libxml2s.lib;${DEP_DIR}/lib/libiconvStatic.lib;ws2_32.lib;bcrypt.lib" CACHE STRING "")
+
+# 8. LLDB 腳本
+set(LLDB_ENABLE_PYTHON ON CACHE BOOL "")
+set(Python3_ROOT_DIR "${DEP_DIR}" CACHE PATH "")
+set(Python3_INCLUDE_DIR "${DEP_DIR}/include/python3.14" CACHE PATH "")
+set(Python3_LIBRARY "${DEP_DIR}/lib/python314.lib" CACHE FILEPATH "")
+set(Python3_EXECUTABLE "${DEP_DIR}/bin/python.exe" CACHE FILEPATH "")
+
+set(LLDB_ENABLE_LUA ON CACHE BOOL "")
+set(LUA_INCLUDE_DIR "${DEP_DIR}/include/lua55" CACHE PATH "")
+set(LUA_LIBRARIES "${DEP_DIR}/lib/liblua55.lib" CACHE FILEPATH "")
+
+# 9. 關閉測試與範例
+set(LLVM_INCLUDE_TESTS OFF CACHE BOOL "")
+set(LLVM_INCLUDE_EXAMPLES OFF CACHE BOOL "")
+set(LLVM_INCLUDE_BENCHMARKS OFF CACHE BOOL "")
+set(CLANG_INCLUDE_TESTS OFF CACHE BOOL "")
+set(LLDB_INCLUDE_TESTS OFF CACHE BOOL "")
+set(MLIR_INCLUDE_TESTS OFF CACHE BOOL "")
+set(FLANG_INCLUDE_TESTS OFF CACHE BOOL "")
