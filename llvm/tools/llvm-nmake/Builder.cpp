@@ -138,7 +138,7 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
 
     auto Emit = [&](const FileMacros &F) {
       std::string Text = MF.expand(Rest, &F);
-      std::vector<std::pair<std::string, std::string>> Inlines;
+      std::vector<JobCommand::InlineOut> Inlines;
       size_t Pos = 0;
       for (const InlineFile &IF : C.Inlines) {
         Pos = findInlineMarker(Text, Pos);
@@ -150,16 +150,24 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
                Text[E] != '|' && Text[E] != '&' && Text[E] != ')')
           ++E;
         std::string Path = Text.substr(Pos + 2, E - Pos - 2);
-        if (Path.empty())
+        std::string Ref = Path;
+        if (Path.empty()) {
           Path = tempFile("nm", "tmp");
+          // The generated name lives in TEMP, which may contain spaces.
+          Ref = Path.find_first_of(" \t") == std::string::npos
+                    ? Path
+                    : "\"" + Path + "\"";
+        }
         std::string Content;
         for (const std::string &L : IF.Lines)
           Content += MF.expand(L, &F) + "\n";
-        Inlines.push_back({Path, Content});
-        if (!IF.Keep)
+        // Absolute paths are known now; relative ones are recorded for
+        // deletion once runJob resolves them against the job's directory.
+        if (!IF.Keep && sys::path::is_absolute(Path))
           J.TempFiles.push_back(Path);
-        Text.replace(Pos, E - Pos, Path);
-        Pos += Path.size();
+        Inlines.push_back({Path, Content, !IF.Keep});
+        Text.replace(Pos, E - Pos, Ref);
+        Pos += Ref.size();
       }
       if (StringRef(Text).trim().empty())
         return;
@@ -229,6 +237,8 @@ void Builder::evaluate(int N) {
   bool AnyOOD = false;
 
   if (T && T->DoubleColon) {
+    if (!Opts.Question && !Opts.Touch && deferForBatches(N))
+      return;
     for (const Block &B : T->Blocks) {
       std::vector<int> Deps;
       for (const std::string &D : B.Deps)
@@ -272,6 +282,8 @@ void Builder::evaluate(int N) {
         Pools[Nd.Rule].push_back(N);
         return;
       }
+      if (deferForBatches(N))
+        return;
       FileMacros FM;
       FM.Target = Nodes[N].Name;
       for (int D : Nodes[N].Deps)
@@ -304,12 +316,19 @@ void Builder::evaluate(int N) {
     finish(N, true, true);
     return;
   }
-  // Serial builds keep NMAKE's order: pending batches run before any other
-  // command.
-  if (Opts.Jobs <= 1 && !Pools.empty())
-    flushBatches();
   Nodes[N].St = Node::Running;
   startJob(std::move(J));
+}
+
+// Serial builds keep NMAKE's order: pending batches run, and must succeed,
+// before any other command. Start them and evaluate N again once they are
+// done; if one fails the build stops and N never runs.
+bool Builder::deferForBatches(int N) {
+  if (Opts.Jobs > 1 || Pools.empty())
+    return false;
+  flushBatches();
+  Ready.push_front(N);
+  return true;
 }
 
 void Builder::finish(int N, bool Ok, bool Rebuilt) {
@@ -407,21 +426,30 @@ void Builder::runJob(Job &J) {
   for (const JobCommand &C : J.Commands) {
     if (C.Echo || Opts.DryRun)
       Print("\t" + C.Text + "\n", false);
-    for (const auto &IF : C.Inlines) {
+    for (const JobCommand::InlineOut &IF : C.Inlines) {
       if (Opts.DumpInline)
-        Print(IF.first + " :\n" + IF.second, false);
+        Print(IF.Path + " :\n" + IF.Content, false);
       if (Opts.DryRun)
         continue;
+      // A relative name refers to the job's directory after any cd.
+      std::string Path = IF.Path;
+      if (!sys::path::is_absolute(Path)) {
+        SmallString<256> Abs(Path);
+        sys::path::make_absolute(Dir, Abs);
+        Path = std::string(Abs);
+        if (IF.Temp)
+          J.TempFiles.push_back(Path);
+      }
       std::error_code EC;
-      raw_fd_ostream F(IF.first, EC, sys::fs::OF_Text);
+      raw_fd_ostream F(Path, EC, sys::fs::OF_Text);
       if (EC) {
         Print("NMAKE : fatal error U1007: cannot create inline file '" +
-                  IF.first + "' : " + EC.message() + "\n",
+                  IF.Path + "' : " + EC.message() + "\n",
               true);
         J.Ok = false;
         break;
       }
-      F << IF.second;
+      F << IF.Content;
     }
     if (!J.Ok)
       break;

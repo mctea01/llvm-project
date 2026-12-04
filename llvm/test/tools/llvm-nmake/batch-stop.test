@@ -1,0 +1,23 @@
+# UNSUPPORTED: system-windows
+## In a serial build a failing batch stops the build before any later command.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: not llvm-nmake /nologo /f s.mak > %t.out 2>&1
+# RUN: FileCheck %s --input-file=%t.out
+
+# CHECK:     U1077
+# CHECK-NOT: independent ran
+# CHECK:     Stop.
+
+#--- s.mak
+.SUFFIXES: .in .out
+
+all: a.out independent
+
+.in.out::
+    exit 7
+
+independent:
+    echo independent ran
+
+#--- a.in

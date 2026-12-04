@@ -187,9 +187,15 @@ struct JobCommand {
   bool Echo = true;
   bool IgnoreError = false;
   int MaxOk = -1; // -n: exit codes up to n are ignored
-  // Inline files (path, contents), written just before the command runs so
-  // commands that reuse a file name each see their own contents.
-  std::vector<std::pair<std::string, std::string>> Inlines;
+  // Inline files, written just before the command runs so commands that
+  // reuse a file name each see their own contents. A relative Path is
+  // resolved against the job's current directory at that point.
+  struct InlineOut {
+    std::string Path;
+    std::string Content;
+    bool Temp = false; // deleted when the job ends (no KEEP)
+  };
+  std::vector<InlineOut> Inlines;
 };
 
 struct Job {
@@ -225,6 +231,7 @@ private:
   int resolve(const std::string &Name, const std::string &From);
   void evaluate(int N);
   void finish(int N, bool Ok, bool Rebuilt);
+  bool deferForBatches(int N);
   bool outOfDate(Node &Nd, const std::vector<int> &Deps,
                  std::vector<std::string> &Newer);
   void addCommands(Job &J, const std::vector<Command> &Cmds, FileMacros &FM);
