@@ -12,6 +12,11 @@ set(CMAKE_C_COMPILER "clang-cl" CACHE STRING "")
 set(CMAKE_CXX_COMPILER "clang-cl" CACHE STRING "")
 set(CMAKE_LINKER "lld-link" CACHE STRING "")
 set(LLVM_ENABLE_LLD ON CACHE BOOL "")
+# 前三項為 CMake 對 clang-cl 的預設值。LLVM 的 PCH 會被定義了不同巨集
+# (LLVM_BUILD_STATIC 等) 的目標重用，clang-cl 會對此大量發出無害的
+# -Wclang-cl-pch 警告，這裡關掉。
+set(CMAKE_C_FLAGS "/DWIN32 /D_WINDOWS -Wno-clang-cl-pch" CACHE STRING "")
+set(CMAKE_CXX_FLAGS "/DWIN32 /D_WINDOWS /GR /EHsc -Wno-clang-cl-pch" CACHE STRING "")
 
 # 1. 編譯器與工具
 set(LLVM_ENABLE_PROJECTS "clang;clang-tools-extra;lld;lldb;mlir;polly;flang" CACHE STRING "")
@@ -67,6 +72,11 @@ set(LLDB_ENABLE_PYTHON ON CACHE BOOL "")
 set(Python3_ROOT_DIR "${DEP_DIR}" CACHE PATH "")
 set(Python3_INCLUDE_DIR "${DEP_DIR}/include/python3.14" CACHE PATH "")
 set(Python3_LIBRARY "${DEP_DIR}/lib/python314.lib" CACHE FILEPATH "")
+# 建置期間的腳本 (libc++ 的 generate_iwyu_mapping.py、OpenMP 的
+# message-converter.py 等) 會 import 與腳本同目錄的模組。若這個 python.exe
+# 旁有 python3XX._pth (embeddable 版的作法) 或設定了 PYTHONSAFEPATH，
+# 腳本目錄不會加入 sys.path 而失敗。這種情況請改用一般安裝的 Python 3.14：
+#   cmake ... -DPython3_EXECUTABLE=C:/Python314/python.exe
 set(Python3_EXECUTABLE "${DEP_DIR}/bin/python.exe" CACHE FILEPATH "")
 
 set(LLDB_ENABLE_LUA ON CACHE BOOL "")
