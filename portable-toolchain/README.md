@@ -19,12 +19,16 @@
    ```
    cmake -B build -S llvm-project/llvm -G Ninja -C llvm-project/portable-toolchain/build_llvm_full.cmake
    ninja -C build install
-   pwsh -File llvm-project/portable-toolchain/post-install.ps1 -Prefix D:\Toolchain
+   pwsh -File llvm-project/portable-toolchain/post-install.ps1 -Prefix D:\Toolchain -DepDir D:\source\LLVM
    ```
+   post-install 會把 `-DepDir` 的預編譯依賴庫（DLL、標頭、程式庫、Python 標準庫等）合併進 `bin`/`include`/`lib`/`share`，不覆蓋 LLVM 自身的檔案；加 `-SkipDeps` 可略過。
 2. 每位使用者自行取得 [xwin](https://github.com/Jake-Shadle/xwin/releases) 並接受 Microsoft 授權後建立 sysroot（工具鏈不散布 CRT/SDK）：
    ```
    pwsh -File llvm-project/portable-toolchain/setup-sysroot.ps1 -Prefix D:\Toolchain -AcceptLicense
+   pwsh -File llvm-project/portable-toolchain/setup-sysroot.ps1 -Prefix D:\Toolchain -AcceptLicense -Arch x64,x86,arm64
+   pwsh -File llvm-project/portable-toolchain/setup-sysroot.ps1 -Prefix D:\Toolchain -AcceptLicense -Arch all
    ```
+   `-Arch` 預設為主機架構，可接受 x86_64/x64、x86/i686、aarch64/arm64、aarch/arm 或 all；之後再加入其他架構時，會保留先前已安裝的架構。
 3. 驗證：
    ```
    pwsh -File verify-stage1.ps1 -Prefix D:\Toolchain

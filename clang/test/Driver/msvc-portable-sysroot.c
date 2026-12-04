@@ -42,8 +42,27 @@
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/um/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/lib"
+// LINK-SAME: "-defaultlib:kernel32" "-defaultlib:user32"
+// LINK-SAME: "-defaultlib:uuid"
 // LINK-SAME: "-lldignoreenv"
 // LINK-NOT: /bogus/lib
+
+// Explicit -L directories are searched before <prefix>/lib.
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -L%t/user -### %s 2>&1 | FileCheck --check-prefix=LORDER -DROOT=%t %s
+// LORDER: "-libpath:[[ROOT]]/user" "-libpath:[[ROOT]]/lib"
+
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -nodefaultlibs -### %s 2>&1 | FileCheck --check-prefix=NODEFLIBS %s
+// NODEFLIBS-NOT: "-defaultlib:user32"
+
+// LTO needs no -fuse-ld=lld: the portable default linker is lld-link.
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -flto=thin -### %s 2>&1 | FileCheck --check-prefix=LTO %s
+// RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -flto=thin -### -- %s 2>&1 | FileCheck --check-prefix=LTO %s
+// LTO-NOT: error:
+// LTO: lld-link{{(.exe)?}}"
 
 // Explicit choices win over the portable sysroot.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
@@ -130,6 +149,11 @@
 // RUN:   --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=EMPTY %s
 // EMPTY: warning: portable sysroot directory '{{.*}}sysroot/msvc' exists but does not contain an MSVC CRT and Windows SDK
+
+// Outside the portable layout, LTO still requires an LLD linker.
+// RUN: not %clang --target=x86_64-pc-windows-msvc -fuse-ld=link -flto \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=LTO-LINK %s
+// LTO-LINK: error: LTO requires -fuse-ld=lld
 
 // Outside the portable layout, -fuse-ld=lld still selects the style by flags.
 // RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -### %s 2>&1 \

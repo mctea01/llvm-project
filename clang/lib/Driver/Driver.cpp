@@ -4358,10 +4358,19 @@ void Driver::handleArguments(Compilation &C, DerivedArgList &Args,
         !C.getDefaultToolChain().getTriple().isSPIRV())
       Diag(clang::diag::err_drv_emit_llvm_link);
     if (C.getDefaultToolChain().getTriple().isWindowsMSVCEnvironment() &&
-        C.getDefaultToolChain().isUsingLTO(Args) &&
-        !Args.getLastArgValue(options::OPT_fuse_ld_EQ)
-             .starts_with_insensitive("lld"))
-      Diag(clang::diag::err_drv_lto_without_lld);
+        C.getDefaultToolChain().isUsingLTO(Args)) {
+      // The default linker counts too: CLANG_DEFAULT_LINKER=lld, or the
+      // portable MSVC sysroot, which defaults to lld-link.
+      StringRef UseLinker =
+          Args.getLastArgValue(options::OPT_fuse_ld_EQ, getPreferredLinker());
+      const ToolChain &TC = C.getDefaultToolChain();
+      bool Portable = UseLinker.empty() && TC.getTriple().isOSBinFormatCOFF() &&
+                      static_cast<const toolchains::MSVCToolChain &>(TC)
+                          .usingPortableSysroot();
+      if (!UseLinker.starts_with_insensitive("lld") &&
+          !UseLinker.equals_insensitive("ld.lld") && !Portable)
+        Diag(clang::diag::err_drv_lto_without_lld);
+    }
 
     // If -dumpdir is not specified, give a default prefix derived from the link
     // output filename. For example, `clang -g -gsplit-dwarf a.c -o x` passes

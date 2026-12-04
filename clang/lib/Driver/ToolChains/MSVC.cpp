@@ -309,16 +309,26 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
           Args.MakeArgString(std::string("-libpath:") + WindowsSdkLibPath));
   }
 
-  // Portable toolchain: third-party libraries in <prefix>/lib.
+  if (!C.getDriver().IsCLMode() && Args.hasArg(options::OPT_L))
+    for (const auto &LibPath : Args.getAllArgValues(options::OPT_L))
+      CmdArgs.push_back(Args.MakeArgString("-libpath:" + LibPath));
+
+  // Portable toolchain: third-party libraries in <prefix>/lib, searched after
+  // the explicit -L directories so that user-provided libraries win.
   if (TC.usingPortableSysroot() && !Args.hasArg(options::OPT_nostdlib)) {
     SmallString<128> GlobalLib(TC.getPortablePrefix());
     llvm::sys::path::append(GlobalLib, "lib");
     CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + GlobalLib));
-  }
 
-  if (!C.getDriver().IsCLMode() && Args.hasArg(options::OPT_L))
-    for (const auto &LibPath : Args.getAllArgValues(options::OPT_L))
-      CmdArgs.push_back(Args.MakeArgString("-libpath:" + LibPath));
+    // Common Windows import libraries, as Visual Studio projects and MinGW
+    // link them by default. -defaultlib only pulls a library in when it
+    // resolves an undefined symbol.
+    if (!Args.hasArg(options::OPT_nodefaultlibs))
+      for (const char *Lib :
+           {"kernel32", "user32", "gdi32", "winspool", "comdlg32", "advapi32",
+            "shell32", "ole32", "oleaut32", "uuid"})
+        CmdArgs.push_back(Args.MakeArgString(Twine("-defaultlib:") + Lib));
+  }
 
   if (C.getDriver().IsFlangMode() &&
       !Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs)) {
