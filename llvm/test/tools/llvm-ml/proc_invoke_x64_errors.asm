@@ -16,6 +16,13 @@ m proc
   ret
 m endp
 
+late proc
+; CHECK: :[[# @LINE + 1]]:30: error: an address difference that is not known until layout
+  mov eax, (finish - late) / 4
+finish:
+  ret
+late endp
+
 nf proc frame
 ; CHECK: :[[# @LINE + 1]]:3: error: 'invoke' in a FRAME procedure requires a frame pointer
   invoke sf, addr s

@@ -62,4 +62,16 @@ popcontext assumes
   mov eax, [ebx].x
   ret
 h endp
+
+; POPCONTEXT ASSUMES leaves the radix alone.
+; CHECK-LABEL: r:
+; CHECK: mov eax, 16
+r proc
+pushcontext assumes
+.radix 16
+popcontext assumes
+  mov eax, 10
+.radix 10
+  ret
+r endp
 end

@@ -23,6 +23,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -463,11 +464,32 @@ private:
 
     // MASM: "sym1 - sym2" is a difference of two addresses.
     MCContext *DiffCtx = nullptr;
+    const MCAssembler *DiffAsm = nullptr;
     bool SymDifference = false;
+    // A difference already known (labels in one fragment) is folded into
+    // the constant part; this holds the value to push for the subtrahend.
+    std::optional<int64_t> DiffFold;
+    // An operator other than + or - applied after an unresolved difference.
+    bool DiffArith = false;
+    void noteArith() {
+      if (SymDifference)
+        DiffArith = true;
+    }
 
     bool setSymRef(const MCExpr *Val, StringRef ID, StringRef &ErrMsg) {
+      DiffFold.reset();
       if (Sym && DiffCtx && State == IES_MINUS && !SymDifference) {
-        Sym = MCBinaryExpr::createSub(Sym, Val, *DiffCtx);
+        const MCExpr *Diff = MCBinaryExpr::createSub(Sym, Val, *DiffCtx);
+        int64_t V;
+        if (DiffAsm && Diff->evaluateAsAbsolute(V, *DiffAsm)) {
+          // "a - b" is pushed as 0 - (-V).
+          Sym = nullptr;
+          SymName = StringRef();
+          DiffFold = -V;
+          MemExpr = BracketUsed;
+          return false;
+        }
+        Sym = Diff;
         SymDifference = true;
         // The difference is a constant, not a memory reference.
         MemExpr = BracketUsed;
@@ -485,7 +507,11 @@ private:
   public:
     IntelExprStateMachine() = default;
 
-    void enableSymbolDifferences(MCContext &Ctx) { DiffCtx = &Ctx; }
+    void enableSymbolDifferences(MCContext &Ctx, const MCAssembler *Asm) {
+      DiffCtx = &Ctx;
+      DiffAsm = Asm;
+    }
+    bool hasArithOnDifference() const { return DiffArith; }
 
     void addImm(int64_t imm) { Imm += imm; }
     short getBracCount() const { return BracCount; }
@@ -535,6 +561,7 @@ private:
     }
 
     void onOr() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -550,6 +577,7 @@ private:
       PrevState = CurrState;
     }
     void onXor() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -565,6 +593,7 @@ private:
       PrevState = CurrState;
     }
     void onAnd() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -580,6 +609,7 @@ private:
       PrevState = CurrState;
     }
     void onEq() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -595,6 +625,7 @@ private:
       PrevState = CurrState;
     }
     void onNE() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -610,6 +641,7 @@ private:
       PrevState = CurrState;
     }
     void onLT() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -625,6 +657,7 @@ private:
       PrevState = CurrState;
     }
     void onLE() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -640,6 +673,7 @@ private:
       PrevState = CurrState;
     }
     void onGT() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -655,6 +689,7 @@ private:
       PrevState = CurrState;
     }
     void onGE() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -670,6 +705,7 @@ private:
       PrevState = CurrState;
     }
     void onLShift() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -685,6 +721,7 @@ private:
       PrevState = CurrState;
     }
     void onRShift() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -887,10 +924,10 @@ private:
       case IES_LPAREN:
         if (setSymRef(SymRef, SymRefName, ErrMsg))
           return true;
-        if (!SymDifference)
+        if (!SymDifference && !DiffFold)
           MemExpr = true;
         State = IES_INTEGER;
-        IC.pushOperand(IC_IMM);
+        IC.pushOperand(IC_IMM, DiffFold.value_or(0));
         if (ParsingMSInlineAsm)
           Info = IDInfo;
         setTypeInfo(Type);
@@ -948,6 +985,7 @@ private:
       return false;
     }
     void onStar() {
+      noteArith();
       PrevState = State;
       switch (State) {
       default:
@@ -962,6 +1000,7 @@ private:
       }
     }
     void onDivide() {
+      noteArith();
       PrevState = State;
       switch (State) {
       default:
@@ -975,6 +1014,7 @@ private:
       }
     }
     void onMod() {
+      noteArith();
       PrevState = State;
       switch (State) {
       default:
@@ -1141,12 +1181,13 @@ private:
       case IES_LBRAC:
         if (setSymRef(Val, ID, ErrMsg))
           return true;
-        OffsetOperator = true;
+        // A difference folded to a constant leaves no offset to resolve.
+        OffsetOperator = !DiffFold;
         OffsetOperatorLoc = OffsetLoc;
         State = IES_OFFSET;
         // As we cannot yet resolve the actual value (offset), we retain
         // the requested semantics by pushing a '0' to the operands stack
-        IC.pushOperand(IC_IMM);
+        IC.pushOperand(IC_IMM, DiffFold.value_or(0));
         if (ParsingMSInlineAsm) {
           Info = IDInfo;
         }
@@ -2308,6 +2349,10 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End) {
 
     PrevTK = TK;
   }
+  if (SM.hasArithOnDifference())
+    return Error(End, "an address difference that is not known until layout "
+                      "can only be added to or subtracted from; define it "
+                      "with EQU after both labels");
   return false;
 }
 
@@ -2661,7 +2706,8 @@ bool X86AsmParser::ParseMasmOperator(unsigned OpKind, int64_t &Val) {
   if (!Val) {
     IntelExprStateMachine SM;
     if (Parser.isParsingMasm() && !isParsingMSInlineAsm())
-      SM.enableSymbolDifferences(getContext());
+      SM.enableSymbolDifferences(getContext(),
+                                 getParser().getStreamer().getAssemblerPtr());
     SMLoc End, Start = Parser.getTok().getLoc();
     if (ParseIntelExpression(SM, End))
       return true;
@@ -2839,7 +2885,8 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   // Immediates and Memory
   IntelExprStateMachine SM;
   if (Parser.isParsingMasm() && !isParsingMSInlineAsm())
-    SM.enableSymbolDifferences(getContext());
+    SM.enableSymbolDifferences(getContext(),
+                                 getParser().getStreamer().getAssemblerPtr());
   if (ParseIntelExpression(SM, End))
     return true;
 

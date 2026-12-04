@@ -6,12 +6,14 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmMacro.h"
 #include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParserExtension.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
@@ -240,6 +242,16 @@ class COFFMasmParser : public MCAsmParserExtension {
   // Open SEGMENTs, and whether a previous section was saved for each.
   SmallVector<std::pair<std::string, bool>, 1> OpenSegments;
 
+  /// AT segments: a discarded placeholder section whose labels become
+  /// absolute symbols (offsets within the segment) at ENDS.
+  struct AtSegment {
+    MCSection *Section;
+    MCSymbol *Start;
+  };
+  StringMap<AtSegment> AtSegments;
+  bool parseAtSegment(StringRef SegmentName, SMLoc Loc);
+  bool finishAtSegment(AtSegment &Seg, SMLoc Loc);
+
 public:
   COFFMasmParser() = default;
 };
@@ -364,7 +376,7 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
                      .Default(false)) {
         // Combine types and segment sizes have no effect in COFF.
       } else if (Keyword.equals_insensitive("at")) {
-        return Error(KeywordLoc, "AT segments are not supported in COFF");
+        return parseAtSegment(SegmentName, KeywordLoc);
       } else {
         unsigned Characteristic =
             StringSwitch<unsigned>(Keyword)
@@ -426,6 +438,80 @@ bool COFFMasmParser::parseDirectiveSegment(StringRef Directive, SMLoc Loc) {
   return false;
 }
 
+/// parseAtSegment
+///  ::= name SEGMENT [options] AT expression
+/// COFF has no absolute segments. The segment name becomes an absolute
+/// symbol holding the paragraph address, and every label inside the segment
+/// becomes an absolute symbol holding its offset from the segment start.
+/// Only labels, uninitialized data and ORG are allowed inside.
+bool COFFMasmParser::parseAtSegment(StringRef SegmentName, SMLoc Loc) {
+  if (getContext().getTargetTriple().isArch64Bit())
+    return Error(Loc, "AT segments are not supported in 64-bit mode");
+  int64_t Address;
+  if (getParser().parseAbsoluteExpression(Address))
+    return true;
+  if (getLexer().isNot(AsmToken::EndOfStatement))
+    return TokError("unexpected token in SEGMENT AT directive");
+  std::string Key = SegmentName.lower();
+  auto It = AtSegments.find(Key);
+  if (It == AtSegments.end()) {
+    MCSymbol *SegSym = getContext().getOrCreateSymbol(SegmentName);
+    if (SegSym->isDefined() || SegSym->isVariable())
+      return Error(Loc, "symbol '" + SegmentName + "' is already defined");
+    getStreamer().emitAssignment(
+        SegSym, MCConstantExpr::create(Address, getContext()));
+    MCSection *Section = getContext().getCOFFSection(
+        (".masm_at$" + SegmentName).str(),
+        COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA | COFF::IMAGE_SCN_LNK_REMOVE |
+            COFF::IMAGE_SCN_MEM_READ,
+        "", (COFF::COMDATType)0);
+    Section->setAlignment(Align(1));
+    It = AtSegments.insert({Key, {Section, nullptr}}).first;
+  }
+  bool Saved = getStreamer().getCurrentSection().first != nullptr;
+  if (Saved)
+    getStreamer().pushSection();
+  getStreamer().switchSection(It->second.Section);
+  if (!It->second.Start) {
+    It->second.Start = getContext().createTempSymbol("at_start");
+    getStreamer().emitLabel(It->second.Start);
+  }
+  OpenSegments.emplace_back(Key, Saved);
+  return false;
+}
+
+bool COFFMasmParser::finishAtSegment(AtSegment &Seg, SMLoc Loc) {
+  // Only reserved space may appear in an AT segment.
+  for (const MCFragment &F : *Seg.Section) {
+    bool Bad = F.hasInstructions() || !F.getFixups().empty();
+    if (F.getKind() == MCFragment::FT_Data ||
+        F.getKind() == MCFragment::FT_Relaxable)
+      for (char C : F.getContents())
+        Bad |= C != 0;
+    if (Bad)
+      return Error(Loc, "an AT segment may contain only labels, "
+                        "uninitialized data and ORG");
+  }
+  // Turn the labels into absolute offsets from the segment start.
+  SmallVector<MCSymbol *, 16> Labels;
+  for (const auto &Entry : getContext().getSymbols()) {
+    MCSymbol *Sym = Entry.second.Symbol;
+    if (!Sym || Sym == Seg.Start || Sym->isVariable() || !Sym->isInSection())
+      continue;
+    if (&Sym->getSection() == Seg.Section)
+      Labels.push_back(Sym);
+  }
+  for (MCSymbol *Sym : Labels) {
+    MCSymbol *Pos = getContext().createTempSymbol("at_pos");
+    Pos->setFragment(Sym->getFragment());
+    Pos->setOffset(Sym->getOffset());
+    Sym->setVariableValue(MCBinaryExpr::createSub(
+        MCSymbolRefExpr::create(Pos, getContext()),
+        MCSymbolRefExpr::create(Seg.Start, getContext()), getContext()));
+  }
+  return false;
+}
+
 /// parseDirectiveSegmentEnd
 ///  ::= identifier "ends"
 bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
@@ -434,6 +520,12 @@ bool COFFMasmParser::parseDirectiveSegmentEnd(StringRef Directive, SMLoc Loc) {
     return TokError("expected identifier in directive");
   SegmentName = getTok().getIdentifier();
   Lex();
+
+  auto At = AtSegments.find(SegmentName.lower());
+  if (At != AtSegments.end() && !OpenSegments.empty() &&
+      OpenSegments.back().first == SegmentName.lower() &&
+      finishAtSegment(At->second, Loc))
+    return true;
 
   // Return to the section that was active before the matching SEGMENT.
   if (!OpenSegments.empty() &&
