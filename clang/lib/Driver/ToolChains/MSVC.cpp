@@ -462,6 +462,9 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     Linker = "lld-link";
 
   if (Linker == "lld-link" || GNUStyle) {
+    // Portable toolchain: never fall back to %LIB% from a host environment.
+    if (TC.usingPortableSysroot())
+      CmdArgs.push_back("-lldignoreenv");
     for (Arg *A : Args.filtered(options::OPT_vfsoverlay))
       CmdArgs.push_back(
           Args.MakeArgString(std::string("/vfsoverlay:") + A->getValue()));
