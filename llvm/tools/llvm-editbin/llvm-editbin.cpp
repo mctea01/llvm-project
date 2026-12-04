@@ -317,12 +317,12 @@ bool editFile(const std::string &Path) {
   }
   // An object built with /bigobj has a 56-byte header with a 32-bit section
   // count and no characteristics field.
-  bool BigObj = !Image && D.size() >= sizeof(COFF::BigObjHeader) &&
-                read16le(D.data()) == COFF::IMAGE_FILE_MACHINE_UNKNOWN &&
-                read16le(D.data() + 2) == 0xFFFF &&
-                read16le(D.data() + 4) >= COFF::BigObjHeader::MinBigObjectVersion &&
-                memcmp(D.data() + 12, COFF::BigObjMagic,
-                       sizeof(COFF::BigObjMagic)) == 0;
+  bool BigObj =
+      !Image && D.size() >= sizeof(COFF::BigObjHeader) &&
+      read16le(D.data()) == COFF::IMAGE_FILE_MACHINE_UNKNOWN &&
+      read16le(D.data() + 2) == 0xFFFF &&
+      read16le(D.data() + 4) >= COFF::BigObjHeader::MinBigObjectVersion &&
+      memcmp(D.data() + 12, COFF::BigObjMagic, sizeof(COFF::BigObjMagic)) == 0;
   uint8_t *Coff = D.data() + CoffOff;
   uint32_t NumSections = BigObj ? read32le(Coff + 44) : read16le(Coff + 2);
   uint16_t OptSize = BigObj ? 0 : read16le(Coff + 16);
@@ -343,7 +343,8 @@ bool editFile(const std::string &Path) {
 
   if (BigObj) {
     if (Opt.FileSet || Opt.FileClear)
-      warn("'" + Path + "' is a bigobj object, which has no characteristics "
+      warn("'" + Path +
+           "' is a bigobj object, which has no characteristics "
            "field; file header options ignored");
   } else {
     uint16_t Ch = read16le(Coff + 18);
