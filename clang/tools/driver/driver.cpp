@@ -129,8 +129,15 @@ static void translateGNUAsArgs(SmallVectorImpl<const char *> &ArgVector,
   Out.push_back(ArgVector[0]);
   Out.append({"-c", "-x", "assembler"});
   bool HasInput = false, HasOutput = false;
+  SmallVector<const char *, 4> Tail;
   for (size_t I = 1, E = ArgVector.size(); I < E; ++I) {
     StringRef A = ArgVector[I];
+    if (A == "--") {
+      // Everything after the end-of-options marker is an input file.
+      Tail.append(ArgVector.begin() + I, ArgVector.end());
+      HasInput |= I + 1 < E;
+      break;
+    }
     auto Next = [&]() -> const char * {
       return I + 1 < E ? ArgVector[++I] : nullptr;
     };
@@ -190,6 +197,7 @@ static void translateGNUAsArgs(SmallVectorImpl<const char *> &ArgVector,
     Out.push_back("-");
   if (!HasOutput)
     Out.append({"-o", "a.out"});
+  Out.append(Tail.begin(), Tail.end());
   ArgVector.assign(Out.begin(), Out.end());
 }
 

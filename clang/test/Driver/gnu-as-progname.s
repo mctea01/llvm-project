@@ -28,6 +28,14 @@
 // DEF-SAME: "-o" "a.out"
 // DEF-SAME: "-"
 
+// Defaults go before the end-of-options marker; later arguments are inputs.
+// RUN: cp %s %t/-dash.s
+// RUN: cd %t && %t/x86_64-pc-windows-msvc-as -### -- -dash.s 2>&1 \
+// RUN:   | FileCheck --check-prefix=DASHDASH %s
+// DASHDASH: "-cc1as"
+// DASHDASH-SAME: "-o" "a.out"
+// DASHDASH-SAME: "-dash.s"
+
 // Joined -o is honored and no default a.out is added.
 // RUN: %t/x86_64-pc-windows-msvc-as -o%t/joined.obj %s -### 2>&1 \
 // RUN:   | FileCheck --check-prefix=JOINED %s

@@ -54,6 +54,11 @@ u2:     ret
         .section .bss.u,"bw",unique,3
         .zero   4
 
+        .section .data.shared,"ds"
+        .long   1
+        .section .rodata.coff,"dr"
+        .long   2
+
         .p2align 4
         .ident  "GCC: (GNU) 14"
         .version "01.01"
@@ -92,6 +97,11 @@ u2:     ret
 // CHECK:        IMAGE_SCN_CNT_CODE
 // CHECK:      Name: .bss.u
 // CHECK:        IMAGE_SCN_CNT_UNINITIALIZED_DATA
+// CHECK:      Name: .data.shared
+// CHECK:        IMAGE_SCN_MEM_SHARED
+// CHECK:        IMAGE_SCN_MEM_WRITE
+// CHECK:      Name: .rodata.coff
+// CHECK:        IMAGE_SCN_CNT_INITIALIZED_DATA
 // CHECK-NOT:  Name: .note
 // CHECK:      Name: func
 
