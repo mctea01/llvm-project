@@ -1,0 +1,60 @@
+--msvc-coff: GNU ld options, MSVC ABI link (no MinGW mode).
+
+RUN: ld.lld -### -m i386pep --msvc-coff foo.obj 2>&1 | FileCheck -check-prefix=BASE %s
+BASE:     lld-link
+BASE-NOT: -lldmingw
+BASE-NOT: -auto-import
+BASE-NOT: -runtime-pseudo-reloc
+BASE-NOT: -debug:dwarf
+BASE-NOT: -build-id
+BASE:     -out:a.exe
+BASE-SAME: -machine:x64
+BASE-SAME: foo.obj
+
+Without --msvc-coff the MinGW defaults are unchanged.
+RUN: ld.lld -### -m i386pep foo.obj 2>&1 | FileCheck -check-prefix=MINGW %s
+MINGW: -lldmingw
+MINGW-SAME: -debug:dwarf
+MINGW-SAME: -build-id
+MINGW-SAME: -auto-import
+MINGW-SAME: -runtime-pseudo-reloc
+
+Explicit requests are still honored.
+RUN: ld.lld -### -m i386pep --msvc-coff --enable-auto-import --build-id --pdb=out.pdb foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=EXPLICIT %s
+EXPLICIT: -debug -pdb:out.pdb
+EXPLICIT-SAME: -build-id
+EXPLICIT-SAME: -auto-import
+
+-shared creates an import library next to the DLL by default.
+RUN: ld.lld -### -m i386pep --msvc-coff -shared -o out/foo.dll foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=SHARED %s
+SHARED: -implib:out{{/|\\}}foo.lib
+SHARED-SAME: -out:out/foo.dll
+SHARED-SAME: -dll
+RUN: ld.lld -### -m i386pep --msvc-coff -shared --out-implib=x.lib -o foo.dll foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=IMPLIB %s
+IMPLIB: -implib:x.lib
+IMPLIB-NOT: -implib:foo.lib
+
+Library search order: foo.lib, libfoo.lib, libfoo.a; unknown libraries are
+left to the COFF linker's /libpath search.
+RUN: rm -rf %t && mkdir -p %t/a %t/b %t/c
+RUN: touch %t/a/libfoo.a %t/b/libfoo.lib %t/b/foo.lib %t/c/libbar.a
+RUN: ld.lld -### -m i386pep --msvc-coff -lfoo -L%t/b 2>&1 | FileCheck -check-prefix=LIB1 %s
+LIB1: {{[/\\]}}b{{[/\\]}}foo.lib
+RUN: rm %t/b/foo.lib
+RUN: ld.lld -### -m i386pep --msvc-coff -lfoo -L%t/b 2>&1 | FileCheck -check-prefix=LIB2 %s
+LIB2: {{[/\\]}}b{{[/\\]}}libfoo.lib
+RUN: ld.lld -### -m i386pep --msvc-coff -lfoo -lbar -L%t/a -L%t/c 2>&1 | FileCheck -check-prefix=LIB3 %s
+LIB3: {{[/\\]}}a{{[/\\]}}libfoo.a {{.*}}{{[/\\]}}c{{[/\\]}}libbar.a
+RUN: ld.lld -### -m i386pep --msvc-coff -lkernel32 -lws2_32.lib 2>&1 | FileCheck -check-prefix=LIB4 %s
+LIB4: kernel32.lib ws2_32.lib
+
+GNU options without a PE/COFF meaning are ignored with a warning.
+RUN: ld.lld -### -m i386pep --msvc-coff --version-script=foo.map -soname foo.dll foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=IGN %s
+IGN: warning: parameter --version-script=foo.map has no effect on PE/COFF targets
+RUN: not ld.lld -### -m i386pep --version-script=foo.map foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=IGN-MINGW %s
+IGN-MINGW: error: unknown argument: --version-script=foo.map

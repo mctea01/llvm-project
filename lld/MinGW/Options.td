@@ -103,6 +103,9 @@ defm insert_timestamp: B<"insert-timestamp",
     "Include PE header timestamp",
     "Don't include PE header timestamp">;
 def kill_at: F<"kill-at">, HelpText<"Remove @n from exported symbols">;
+def msvc_coff: FF<"msvc-coff">,
+  HelpText<"Link MSVC ABI objects: no MinGW auto-import, pseudo relocations "
+  "or implicit export of all symbols; -lfoo searches foo.lib first">;
 def l: JoinedOrSeparate<["-"], "l">, MetaVarName<"<libName>">,
   HelpText<"Root name of library to use">;
 def m: JoinedOrSeparate<["-"], "m">, HelpText<"Set target emulation">;
@@ -268,6 +271,11 @@ def: F<"start-group">;
 
 // Ignored options, that produce warnings
 defm rpath: EqNoHelp<"rpath">;
+// Accepted only with --msvc-coff (ignored with a warning there); an error
+// otherwise, as before.
+defm soname: EqNoHelp<"soname">;
+def alias_soname_h: JoinedOrSeparate<["-"], "h">, Alias<soname>;
+defm version_script: EqNoHelp<"version-script">;
 
 // Ignore GCC collect2 LTO plugin related options. Note that we don't support
 // GCC LTO, but GCC collect2 passes these options even in non-LTO mode.
