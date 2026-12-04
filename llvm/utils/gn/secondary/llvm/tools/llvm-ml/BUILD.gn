@@ -30,6 +30,7 @@ driver_executable("llvm-ml") {
   ]
   sources = [
     "Disassembler.cpp",
+    "MLOutput.cpp",
     "llvm-ml.cpp",
   ]
 }

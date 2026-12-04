@@ -1,0 +1,76 @@
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-ml -c /Fllist.lst /Fo list.obj -timestamp=0 -utc main.asm
+# RUN: FileCheck %s < list.lst
+# RUN: llvm-ml -c /Fl /Sa /Sn /Ss MySub /Fo list.obj -timestamp=0 -utc main.asm
+# RUN: FileCheck %s --check-prefix=ALL < main.lst
+# RUN: llvm-ml -c /Fl /Sp 12 /Sl 45 /Fo list.obj -timestamp=0 -utc main.asm
+# RUN: FileCheck %s --check-prefix=PAGE < main.lst
+
+# CHECK:      LLVM MASM-compatible assembler listing    01/01/70 00:00:00    Page 1
+# CHECK-NEXT: Sample listing
+# CHECK:      include defs.inc
+# CHECK-NEXT: C ext proto
+# CHECK-NEXT: C VAL equ 4
+# CHECK-NEXT: ; a comment line
+# CHECK:      00000000  68 65 6C 6C 6F 00           msg db "hello", 0
+# CHECK-NEXT: .data?
+# CHECK-NEXT: 00000000  [ 16 bytes ]                buf dd 4 dup(?)
+# CHECK:      00000000  B8 05 00 00 00            1 mov eax, 5
+# CHECK-NEXT: 00000005  83 C0 05                  1   add eax, 5
+# CHECK-NEXT: 00000008  83 F8 03 75 01                .if eax == 3
+# CHECK-NEXT: 0000000D  40                              inc eax
+# CHECK:      if 0
+# CHECK-NEXT: endif
+# CHECK-NEXT: 0000000E  E8 00 00 00 00 E              call ext
+# CHECK-NEXT: 00000013  C3                            ret
+# CHECK:      Segments and Groups:
+# CHECK:      .text                           00000014  16      CODE
+# CHECK:      Symbols:
+# CHECK:      _ext@0                          External  00000000  External
+# CHECK:      start                           Proc      00000000  .text
+# CHECK:      0 Errors
+
+# ALL:      Sample listing
+# ALL-NEXT: MySub
+# ALL:      00000008  83 F8 03                  * cmp eax, 3t
+# ALL-NEXT: 0000000B  75 01                     * jne @C0001
+# ALL:      if 0
+# ALL-NEXT:   nop
+# ALL-NEXT: endif
+# ALL-NOT:  Segments and Groups:
+
+# PAGE:     Page 1
+# PAGE:     Page 2
+# PAGE:     {{^}}00000008  83 F8 03 75 01                .if e{{$}}
+
+#--- main.asm
+title Sample listing
+.386
+.model flat, stdcall
+option casemap:none
+include defs.inc
+; a comment line
+mymac macro x
+  mov eax, x
+  add eax, x
+endm
+.data
+msg db "hello", 0
+.data?
+buf dd 4 dup(?)
+.code
+start proc
+  mymac 5
+  .if eax == 3
+    inc eax
+  .endif
+if 0
+  nop
+endif
+  call ext
+  ret
+start endp
+end start
+#--- defs.inc
+ext proto
+VAL equ 4

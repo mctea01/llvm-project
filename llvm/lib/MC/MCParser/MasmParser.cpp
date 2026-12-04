@@ -1042,6 +1042,8 @@ private:
   // Listing (/Fl) and preprocessed output (/EP).
   bool ListingEnabled = false;
   bool PreprocessEnabled = false;
+  bool TinyModel = false;   // /AT
+  bool FPEmulation = false; // /FPi
   std::vector<MasmListingRecord> Listing;
   int ListingMarkers = 0;
   DenseSet<const char *> ListedLocs;
@@ -1405,6 +1407,14 @@ bool MasmParser::addCommandLineOption(StringRef Option) {
     PreprocessEnabled = true;
     return false;
   }
+  if (Option.equals_insensitive("tiny")) {
+    TinyModel = true;
+    return false;
+  }
+  if (Option.equals_insensitive("fpi")) {
+    FPEmulation = true;
+    return false;
+  }
   if (Option.equals_insensitive("codeview-lines") ||
       Option.equals_insensitive("codeview")) {
     CVLevel = std::max(CVLevel,
@@ -1448,7 +1458,10 @@ std::string MasmParser::expandTextMacrosInLine(StringRef Line) const {
           ++J;
         StringRef Id = StringRef(Cur).slice(I, J);
         auto It = Variables.find(Id.lower());
-        if (It != Variables.end() && It->second.IsText) {
+        // Decorated procedure names are an assembler detail, not text
+        // macros of the source.
+        if (It != Variables.end() && It->second.IsText &&
+            !DecoratedNames.count(Id.lower())) {
           Next += It->second.TextValue;
           Changed = true;
         } else {
@@ -1498,6 +1511,10 @@ void MasmParser::recordListing() {
   StringRef Second = Rest.take_until([](char C) { return isSpace(C); });
   std::string W = First.lower();
   std::string W2 = Second.lower();
+  // The end of an expansion and internal directives are not source lines.
+  if (!ActiveMacros.empty() &&
+      (W == "endm" || StringRef(W).starts_with(".masm_")))
+    return;
   static const char *const CondWords[] = {
       "if",      "ife",     "ifdef",      "ifndef",     "ifb",
       "ifnb",    "ifidn",   "ifidni",     "ifdif",      "ifdifi",
@@ -1547,7 +1564,7 @@ void MasmParser::recordListing() {
   R.ListMacro = ListMacroMode;
 
   if (ListingEnabled && !R.Ignored &&
-      getStreamer().getCurrentSectionOnly()) {
+      getStreamer().getCurrentSection().first) {
     MCSymbol *Marker = getContext().getOrCreateSymbol(
         "$$lst$" + Twine(ListingMarkers));
     getStreamer().emitLabel(Marker);
@@ -1561,7 +1578,8 @@ void MasmParser::recordListing() {
                                           "goto",    "echo",  "%out"};
     static const char *const PPSecond[] = {"macro",  "textequ", "catstr",
                                            "substr", "instr",   "sizestr"};
-    bool Keep = !Stmt.starts_with("%") && !Stmt.starts_with(":");
+    bool Keep = !Stmt.starts_with("%") && !Stmt.starts_with(":") &&
+                W != "endm";
     for (const char *Word : PPWords)
       Keep &= W != Word;
     for (const char *Word : PPSecond)
