@@ -147,6 +147,19 @@ zext_args proc
   ret
 zext_args endp
 
+; A VARARG procedure homes every remaining register argument.
+; CHECK-LABEL: varproc:
+; CHECK: mov qword ptr [rsp + 8], rcx
+; CHECK-NEXT: mov qword ptr [rsp + 16], rdx
+; CHECK-NEXT: mov qword ptr [rsp + 24], r8
+; CHECK-NEXT: mov qword ptr [rsp + 32], r9
+; CHECK-NEXT: push rbp
+; CHECK: mov rax, qword ptr [rbp + 24]
+varproc proc count:qword, args:vararg
+  mov rax, args
+  ret
+varproc endp
+
 ; UNWIND-LABEL: StartAddress: callee
 ; UNWIND: FrameRegister: RBP
 ; UNWIND: ALLOC_SMALL size=40

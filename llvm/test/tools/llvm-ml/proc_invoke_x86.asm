@@ -100,6 +100,19 @@ start:
 ; CHECK: push dword ptr [esp + 12]
 ; CHECK: call _qfun
   invoke qfun, qword ptr [esp+8]
+; A narrower source is extended to the qword parameter, never read past.
+; CHECK: movsx eax, word ptr [w16]
+; CHECK-NEXT: push eax
+; CHECK-NEXT: push eax
+; CHECK-NEXT: sar dword ptr [esp + 4], 31
+; CHECK-NEXT: call _qfun
+  invoke qfun, w16
+; CHECK: mov eax, ecx
+; CHECK-NEXT: push eax
+; CHECK-NEXT: push eax
+; CHECK-NEXT: mov dword ptr [esp + 4], 0
+; CHECK-NEXT: call _qfun
+  invoke qfun, ecx
 ; CHECK: push 0
 ; CHECK: call _ExitProcess@4
   invoke ExitProcess, 0

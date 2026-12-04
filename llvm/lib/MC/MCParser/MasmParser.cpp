@@ -9488,8 +9488,15 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
       static const char *const HomeRegs[] = {"rcx", "rdx", "r8", "r9"};
       for (size_t I = 0; I < std::min<size_t>(4, P.Params.size()); ++I) {
         const ProcParam &Param = P.Params[I];
-        if (Param.Vararg)
+        if (Param.Vararg) {
+          // Variable arguments arrive in the integer registers (reals are
+          // duplicated there); home them all so they are contiguous with
+          // the stack arguments.
+          for (size_t J = I; J < 4; ++J)
+            Text += "mov qword ptr [rsp+" + std::to_string(8 + 8 * J) + "t], " +
+                    HomeRegs[J] + "\n";
           break;
+        }
         std::string Slot = "[rsp+" + std::to_string(8 + 8 * I) + "t]";
         if (Param.Type.Real)
           Text += std::string(Param.Type.Size == 4 ? "movss dword ptr "
@@ -10034,6 +10041,9 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
     return A.IsReg && RegFamily(A.Text) == "sp";
   };
 
+  auto SizeName = [](unsigned S) -> std::string {
+    return S == 1 ? "byte" : S == 2 ? "word" : S == 4 ? "dword" : "qword";
+  };
   std::string Text;
   if (!Is64) {
     bool Reverse =
@@ -10095,6 +10105,26 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
         Pushed += 8;
         continue;
       }
+      // A dword or narrower source widened to a qword: extend it in EAX,
+      // push it twice and then fix the high half in place.
+      if (Size == 8 && ((A.IsReg && A.RegSize <= 4) ||
+                        (A.IsMem && A.MemSize && A.MemSize <= 4))) {
+        unsigned SrcSize = A.IsReg ? A.RegSize : A.MemSize;
+        if (SrcSize < 4)
+          Text += std::string(Signed ? "movsx" : "movzx") + " eax, " +
+                  (A.IsReg ? A.Text : SizeName(SrcSize) + " ptr " + A.Mem) +
+                  "\n";
+        else if (A.IsMem)
+          Text += "mov eax, dword ptr " + A.Mem + "\n";
+        else if (!StringRef(A.Text).equals_insensitive("eax"))
+          Text += "mov eax, " + A.Text + "\n";
+        Text += "push eax\npush eax\n";
+        Text += Signed ? "sar dword ptr [esp+4], 31t\n"
+                       : "mov dword ptr [esp+4], 0\n";
+        EaxUsed = true;
+        Pushed += 8;
+        continue;
+      }
       if (A.IsMem) {
         // Each push moves ESP; keep ESP-relative operands pointing at the
         // original location.
@@ -10140,9 +10170,6 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
   }
   unsigned Stack = alignTo(std::max<size_t>(4, NumArgs) * 8, 16) + Pad;
   Text += "sub rsp, " + std::to_string(Stack) + "t\n";
-  auto SizeName = [](unsigned S) -> std::string {
-    return S == 1 ? "byte" : S == 2 ? "word" : S == 4 ? "dword" : "qword";
-  };
   // Stack arguments first; they may use RAX as scratch.
   bool RaxUsed = false;
   for (size_t I = 0; I < NumArgs; ++I) {
