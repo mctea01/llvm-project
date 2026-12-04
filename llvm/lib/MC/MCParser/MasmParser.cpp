@@ -25,6 +25,8 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/BinaryFormat/COFF.h"
+#include "llvm/DebugInfo/CodeView/CodeView.h"
+#include "llvm/DebugInfo/CodeView/TypeIndex.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCCodeView.h"
 #include "llvm/MC/MCContext.h"
@@ -33,6 +35,7 @@
 #include "llvm/MC/MCInstPrinter.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
 #include "llvm/MC/MCParser/AsmCond.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
@@ -53,6 +56,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/SMLoc.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/StringSaver.h"
@@ -995,6 +999,25 @@ private:
   unsigned OptionProcAlign = 0;
   bool AllPublic = false;
   std::vector<std::string> CommandLineOptions;
+
+  // /Zd (line numbers) and /Zi (line numbers and symbols) in CodeView.
+  unsigned CVLevel = 0;
+  struct CVFunction {
+    unsigned Id;
+    MCSymbol *Begin;
+    MCSymbol *End = nullptr;
+    MCSection *Section;
+    std::string ProcName; // empty for code outside procedures
+  };
+  std::vector<CVFunction> CVFunctions;
+  int CVImplicit = -1; // open function for code outside procedures
+  MCSymbol *CVLastEnd = nullptr;
+  DenseMap<unsigned, unsigned> CVFileOfBuffer;
+  void cvBeforeInstruction(SMLoc Loc);
+  void cvAfterInstruction();
+  void cvCloseImplicit();
+  void cvEndProc(int Func);
+  void cvFinish();
   bool OptionScoped = true;
   bool OptionProcPrivate = false;
   bool OptionProcExport = false;
@@ -1061,6 +1084,7 @@ private:
     // hidden locals by the prologue: (register, parameter name).
     std::vector<std::pair<std::string, std::string>> RegParams;
     bool PrologueDone = false;
+    int CVFunc = -1;
     bool HasFrame = false;
     std::string PrologueArg;
     StringMap<MCSymbol *> Labels;
@@ -1348,6 +1372,12 @@ void MasmParser::setCaseMap(CaseMapKind K) {
 bool MasmParser::addCommandLineOption(StringRef Option) {
   if (Option.equals_insensitive("allpublic")) {
     AllPublic = true;
+    return false;
+  }
+  if (Option.equals_insensitive("codeview-lines") ||
+      Option.equals_insensitive("codeview")) {
+    CVLevel = std::max(CVLevel,
+                       Option.equals_insensitive("codeview-lines") ? 1u : 2u);
     return false;
   }
   CommandLineOptions.push_back(Option.str());
@@ -3084,11 +3114,15 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // If parsing succeeded, match the instruction.
   if (!ParseHadError) {
+    if (CVLevel && !ParsingMSInlineAsm)
+      cvBeforeInstruction(IDLoc);
     uint64_t ErrorInfo;
     if (getTargetParser().matchAndEmitInstruction(
             IDLoc, Info.Opcode, Info.ParsedOperands, Out, ErrorInfo,
             getTargetParser().isParsingMSInlineAsm()))
       return true;
+    if (CVLevel && !ParsingMSInlineAsm)
+      cvAfterInstruction();
   }
   return false;
 }
@@ -8892,6 +8926,8 @@ void MasmParser::finalizeMasmSymbols() {
     getStreamer().emitSymbolAttribute(Alias, MCSA_Global);
   }
   PublicRequests.clear();
+  if (CVLevel)
+    cvFinish();
 }
 
 /// parseDirectiveOption
@@ -9824,6 +9860,8 @@ bool MasmParser::parseDirectiveEndp(StringRef Name, SMLoc NameLoc,
     }
   }
   std::string Text = ".masm_endp " + P.Name + "\n";
+  if (P.CVFunc >= 0)
+    cvEndProc(P.CVFunc);
   ProcStack.pop_back();
   return emitHLLText(NameLoc, Text);
 }
@@ -10610,6 +10648,245 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
   Text += "call " + Rebase(Target, Stack) + "\nadd rsp, " +
           std::to_string(Stack) + "t\n";
   return emitHLLText(Loc, Text);
+}
+
+//===----------------------------------------------------------------------===//
+// CodeView line numbers and symbols (/Zd, /Zi).
+//===----------------------------------------------------------------------===//
+
+void MasmParser::cvCloseImplicit() {
+  if (CVImplicit < 0)
+    return;
+  CVFunctions[CVImplicit].End = CVLastEnd;
+  CVImplicit = -1;
+}
+
+void MasmParser::cvEndProc(int Func) {
+  MCSymbol *End = getContext().createTempSymbol();
+  getStreamer().emitLabel(End);
+  CVFunctions[Func].End = End;
+}
+
+void MasmParser::cvBeforeInstruction(SMLoc Loc) {
+  MCSection *Sec = getStreamer().getCurrentSectionOnly();
+  if (!Sec || !Sec->isText())
+    return;
+  MCContext &Ctx = getContext();
+
+  // Find the source line: generated text reports the line it came from.
+  unsigned Buf = SrcMgr.FindBufferContainingLoc(Loc);
+  auto IsFile = [&](unsigned B) {
+    return B &&
+           !SrcMgr.getMemoryBuffer(B)->getBufferIdentifier().starts_with("<");
+  };
+  if (!IsFile(Buf)) {
+    for (const MacroInstantiation *MI : llvm::reverse(ActiveMacros)) {
+      unsigned B = SrcMgr.FindBufferContainingLoc(MI->InstantiationLoc);
+      if (IsFile(B)) {
+        Loc = MI->InstantiationLoc;
+        Buf = B;
+        break;
+      }
+    }
+    if (!IsFile(Buf))
+      return;
+  }
+  unsigned Line = SrcMgr.getLineAndColumn(Loc, Buf).first;
+
+  auto [FIt, NewFile] = CVFileOfBuffer.try_emplace(Buf, 0);
+  if (NewFile) {
+    FIt->second = CVFileOfBuffer.size();
+    const MemoryBuffer *MB = SrcMgr.getMemoryBuffer(Buf);
+    SmallString<256> Path(MB->getBufferIdentifier());
+    sys::fs::make_absolute(Path);
+    std::array<uint8_t, 32> Hash =
+        SHA256::hash(arrayRefFromStringRef(MB->getBuffer()));
+    uint8_t *Bytes = static_cast<uint8_t *>(Ctx.allocate(Hash.size(), 1));
+    std::copy(Hash.begin(), Hash.end(), Bytes);
+    getStreamer().emitCVFileDirective(
+        FIt->second, Path, ArrayRef<uint8_t>(Bytes, Hash.size()),
+        uint8_t(codeview::FileChecksumKind::SHA256));
+  }
+
+  // The function this instruction belongs to.
+  int Func;
+  if (!ProcStack.empty()) {
+    cvCloseImplicit();
+    ProcInfo &P = ProcStack.back();
+    if (P.CVFunc < 0) {
+      // The line table starts at the procedure's own symbol, which keeps
+      // the tables of different procedures apart.
+      MCSymbol *Begin = Ctx.lookupSymbol(P.Name);
+      bool OwnLabel =
+          !Begin || !Begin->isInSection() || &Begin->getSection() != Sec;
+      if (OwnLabel)
+        Begin = Ctx.createTempSymbol();
+      CVFunction F{unsigned(CVFunctions.size()), Begin, nullptr, Sec, P.Name};
+      getStreamer().emitCVFuncIdDirective(F.Id);
+      if (OwnLabel)
+        getStreamer().emitLabel(F.Begin);
+      P.CVFunc = F.Id;
+      CVFunctions.push_back(F);
+    }
+    Func = P.CVFunc;
+  } else {
+    if (CVImplicit >= 0 && CVFunctions[CVImplicit].Section != Sec)
+      cvCloseImplicit();
+    if (CVImplicit < 0) {
+      CVFunction F{unsigned(CVFunctions.size()), Ctx.createTempSymbol(),
+                   nullptr, Sec, ""};
+      getStreamer().emitCVFuncIdDirective(F.Id);
+      getStreamer().emitLabel(F.Begin);
+      CVImplicit = F.Id;
+      CVFunctions.push_back(F);
+    }
+    Func = CVImplicit;
+  }
+  getStreamer().emitCVLocDirective(
+      Func, FIt->second, Line, 0,
+      /*PrologueEnd=*/false, /*IsStmt=*/true,
+      SrcMgr.getMemoryBuffer(Buf)->getBufferIdentifier(), Loc);
+}
+
+void MasmParser::cvAfterInstruction() {
+  if (CVImplicit < 0 || !ProcStack.empty())
+    return;
+  CVLastEnd = getContext().createTempSymbol();
+  getStreamer().emitLabel(CVLastEnd);
+}
+
+void MasmParser::cvFinish() {
+  cvCloseImplicit();
+  for (const auto &P : ProcStack)
+    if (P.CVFunc >= 0 && !CVFunctions[P.CVFunc].End)
+      return; // Unterminated procedure; already diagnosed.
+  if (CVFunctions.empty() && CVLevel < 2)
+    return;
+  MCStreamer &OS = getStreamer();
+  MCContext &Ctx = getContext();
+  OS.switchSection(Ctx.getObjectFileInfo()->getCOFFDebugSymbolsSection());
+  OS.emitValueToAlignment(Align(4));
+  OS.emitInt32(COFF::DEBUG_SECTION_MAGIC);
+
+  if (CVLevel >= 2) {
+    MCSymbol *SubBegin = Ctx.createTempSymbol(),
+             *SubEnd = Ctx.createTempSymbol();
+    OS.emitInt32(uint32_t(codeview::DebugSubsectionKind::Symbols));
+    OS.emitAbsoluteSymbolDiff(SubEnd, SubBegin, 4);
+    OS.emitLabel(SubBegin);
+    auto BeginRecord = [&](codeview::SymbolKind Kind) {
+      MCSymbol *B = Ctx.createTempSymbol(), *E = Ctx.createTempSymbol();
+      OS.emitAbsoluteSymbolDiff(E, B, 2);
+      OS.emitLabel(B);
+      OS.emitInt16(uint16_t(Kind));
+      return E;
+    };
+    auto EndRecord = [&](MCSymbol *E) {
+      OS.emitValueToAlignment(Align(4));
+      OS.emitLabel(E);
+    };
+    auto EmitName = [&](StringRef Name) {
+      OS.emitBytes(Name);
+      OS.emitInt8(0);
+    };
+
+    // S_OBJNAME and S_COMPILE3.
+    SmallString<256> ObjName(Ctx.getMainFileName());
+    sys::fs::make_absolute(ObjName);
+    sys::path::replace_extension(ObjName, "obj");
+    MCSymbol *E = BeginRecord(codeview::SymbolKind::S_OBJNAME);
+    OS.emitInt32(0);
+    EmitName(ObjName);
+    EndRecord(E);
+    E = BeginRecord(codeview::SymbolKind::S_COMPILE3);
+    OS.emitInt32(uint32_t(codeview::SourceLanguage::Masm));
+    OS.emitInt16(uint16_t(is64Bit() ? codeview::CPUType::X64
+                                    : codeview::CPUType::Pentium3));
+    for (int I = 0; I < 8; ++I)
+      OS.emitInt16(0); // front end and back end versions
+    EmitName("LLVM MASM");
+    EndRecord(E);
+
+    // Procedures.
+    for (const CVFunction &F : CVFunctions) {
+      if (F.ProcName.empty() || !F.End)
+        continue;
+      MCSymbol *Sym = Ctx.lookupSymbol(F.ProcName);
+      if (!Sym)
+        continue;
+      E = BeginRecord(static_cast<MCSymbolCOFF *>(Sym)->isExternal()
+                          ? codeview::SymbolKind::S_GPROC32
+                          : codeview::SymbolKind::S_LPROC32);
+      OS.emitInt32(0); // parent
+      OS.emitInt32(0); // end
+      OS.emitInt32(0); // next
+      OS.emitAbsoluteSymbolDiff(F.End, Sym, 4);
+      OS.emitInt32(0); // debug start
+      OS.emitAbsoluteSymbolDiff(F.End, Sym, 4);
+      OS.emitInt32(0); // type
+      OS.emitCOFFSecRel32(Sym, 0);
+      OS.emitCOFFSectionIndex(Sym);
+      OS.emitInt8(0); // flags
+      EmitName(F.ProcName);
+      EndRecord(E);
+      E = BeginRecord(codeview::SymbolKind::S_END);
+      EndRecord(E);
+    }
+
+    // Data defined with a scalar type.
+    auto TypeIndexFor = [](StringRef TypeName) -> uint32_t {
+      using codeview::SimpleTypeKind;
+      return uint32_t(StringSwitch<SimpleTypeKind>(TypeName.lower())
+                          .Case("byte", SimpleTypeKind::UnsignedCharacter)
+                          .Case("sbyte", SimpleTypeKind::SignedCharacter)
+                          .Case("word", SimpleTypeKind::UInt16Short)
+                          .Case("sword", SimpleTypeKind::Int16Short)
+                          .Case("dword", SimpleTypeKind::UInt32Long)
+                          .Case("sdword", SimpleTypeKind::Int32Long)
+                          .Case("qword", SimpleTypeKind::UInt64Quad)
+                          .Case("sqword", SimpleTypeKind::Int64Quad)
+                          .Case("real4", SimpleTypeKind::Float32)
+                          .Case("real8", SimpleTypeKind::Float64)
+                          .Case("real10", SimpleTypeKind::Float80)
+                          .Default(SimpleTypeKind::None));
+    };
+    std::vector<std::pair<std::string, MCSymbol *>> Data;
+    for (const auto &Entry : Ctx.getSymbols()) {
+      MCSymbol *Sym = Entry.second.Symbol;
+      if (!Sym || Sym->isTemporary() || Sym->isVariable() ||
+          !Sym->isInSection() || Sym->getSection().isText())
+        continue;
+      auto TIt = KnownType.find(Entry.first().lower());
+      if (TIt == KnownType.end())
+        continue;
+      Data.push_back({Entry.first().str(), Sym});
+    }
+    llvm::sort(Data);
+    for (const auto &[Name, Sym] : Data) {
+      E = BeginRecord(static_cast<MCSymbolCOFF *>(Sym)->isExternal()
+                          ? codeview::SymbolKind::S_GDATA32
+                          : codeview::SymbolKind::S_LDATA32);
+      OS.emitInt32(
+          TypeIndexFor(KnownType.find(StringRef(Name).lower())->second.Name));
+      OS.emitCOFFSecRel32(Sym, 0);
+      OS.emitCOFFSectionIndex(Sym);
+      EmitName(Name);
+      EndRecord(E);
+    }
+    OS.emitLabel(SubEnd);
+    OS.emitValueToAlignment(Align(4));
+  }
+
+  for (const CVFunction &F : CVFunctions) {
+    if (!F.End)
+      continue;
+    OS.emitCVLinetableDirective(F.Id, F.Begin, F.End);
+    OS.emitValueToAlignment(Align(4));
+  }
+  OS.emitCVFileChecksumsDirective();
+  OS.emitValueToAlignment(Align(4));
+  OS.emitCVStringTableDirective();
+  OS.emitValueToAlignment(Align(4));
 }
 
 /// Create an MCAsmParser instance.

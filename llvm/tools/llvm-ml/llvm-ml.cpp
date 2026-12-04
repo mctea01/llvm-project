@@ -220,6 +220,10 @@ static int AssembleInput(StringRef ProgName, const Target *TheTarget,
   }
   if (InputArgs.hasArg(OPT_export_all_symbols))
     Options.push_back("allpublic");
+  if (InputArgs.hasArg(OPT_codeview_info))
+    Options.push_back("codeview");
+  else if (InputArgs.hasArg(OPT_line_number_info))
+    Options.push_back("codeview-lines");
   for (const std::string &O : Options) {
     if (Parser->addCommandLineOption(O)) {
       WithColor::error(errs(), ProgName)

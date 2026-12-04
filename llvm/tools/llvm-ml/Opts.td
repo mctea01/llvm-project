@@ -134,6 +134,11 @@ def alternate_linker : MLJoined<"Bl">,
 def link : Option<["/", "-"], "link", KIND_REMAINING_ARGS>, Group<ml_Group>,
            HelpText<"Link, passing the remaining arguments to the linker">;
 
+def line_number_info : MLFlag<"Zd">,
+                       HelpText<"Generate CodeView line-number information">;
+def codeview_info : MLFlag<"Zi">,
+                    HelpText<"Generate CodeView line numbers and symbols">;
+
 def tiny_model_support : UnsupportedFlag<"AT">, HelpText<"">;
 def output_preprocessed : UnsupportedFlag<"EP">, HelpText<"">;
 def errorreport : UnsupportedJoined<"ERRORREPORT">, HelpText<"">;
@@ -151,5 +156,3 @@ def listing_page_length : UnsupportedSeparate<"Sp">, HelpText<"">;
 def listing_subtitle : UnsupportedSeparate<"Ss">, HelpText<"">;
 def listing_title : UnsupportedSeparate<"St">, HelpText<"">;
 def listing_false_conditionals : UnsupportedFlag<"Sx">, HelpText<"">;
-def line_number_info : UnsupportedFlag<"Zd">, HelpText<"">;
-def codeview_info : UnsupportedFlag<"Zi">, HelpText<"">;
