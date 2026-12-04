@@ -623,6 +623,16 @@ private:
   /// either the EndOfStatement or EOF.
   StringRef parseStringToEndOfStatement() override;
 
+  /// Collect the rest of the statement as text, following text macro
+  /// expansions into their buffers (which parseStringToEndOfStatement stops
+  /// at). Tokens are joined with single spaces where the source had any.
+  std::string parseExpandedText();
+
+  /// Evaluate Text as a constant if it only uses integer literals, numeric
+  /// EQU constants and arithmetic operators. Never creates symbols or
+  /// reports errors; returns false when Text is not such a constant.
+  bool tryEvaluateConstant(StringRef Text, int64_t &Value);
+
   bool parseTextItem(std::string &Data);
 
   unsigned getBinOpPrecedence(AsmToken::TokenKind K,
@@ -639,6 +649,22 @@ private:
     DK_ASSIGN,
     DK_EQU,
     DK_TEXTEQU,
+    DK_CATSTR,
+    DK_SUBSTR,
+    DK_INSTR,
+    DK_SIZESTR,
+    DK_HLL_IF,
+    DK_HLL_ELSEIF,
+    DK_HLL_ELSE,
+    DK_HLL_ENDIF,
+    DK_HLL_WHILE,
+    DK_HLL_ENDW,
+    DK_HLL_REPEAT,
+    DK_HLL_UNTIL,
+    DK_HLL_UNTILCXZ,
+    DK_HLL_BREAK,
+    DK_HLL_CONTINUE,
+    DK_ASSUME,
     DK_ASCII,
     DK_ASCIZ,
     DK_STRING,
@@ -766,6 +792,9 @@ private:
   enum BuiltinFunction {
     BI_NO_FUNCTION, // Placeholder
     BI_CATSTR,
+    BI_SUBSTR,
+    BI_INSTR,
+    BI_SIZESTR,
   };
 
   /// Maps builtin name --> BuiltinFunction enum, for builtins handled by this
@@ -774,6 +803,41 @@ private:
 
   bool evaluateBuiltinMacroFunction(BuiltinFunction Function, StringRef Name,
                                     std::string &Res);
+
+  // Consume a ',' between text items without expanding the next token.
+  bool parseTextListComma() {
+    if (getTok().isNot(AsmToken::Comma))
+      return false;
+    Lex(DoNotExpandMacros);
+    return true;
+  }
+  // SUBSTR, INSTR and SIZESTR arguments (directive or @function form).
+  bool parseStringFunctionArgs(BuiltinFunction Function, StringRef Name,
+                               std::string &Res);
+  // "name catstr|substr|instr|sizestr ..."
+  bool parseDirectiveStringFunction(StringRef IDVal, StringRef Name,
+                                    DirectiveKind DirKind, SMLoc NameLoc);
+
+  // High level language directives (.if, .while, .repeat, ...), expanded to
+  // compares, conditional jumps and generated @C labels.
+  struct HLLBlock {
+    DirectiveKind Kind;
+    SMLoc Loc;
+    std::string Next;     // .if: label of the next .elseif/.else/.endif test
+    std::string Exit;     // label after the block (.break target)
+    std::string Continue; // loops: label of the condition test
+    std::string Top;      // loops: label of the first body statement
+    std::string Cond;     // .while: lowered condition test, emitted at .endw
+    unsigned Radix = 10;  // .while: radix in effect at the directive
+  };
+  SmallVector<HLLBlock, 4> HLLStack;
+  unsigned HLLLabelCounter = 0;
+  std::string newHLLLabel();
+  bool emitHLLCondJump(StringRef Cond, bool JumpIfTrue, StringRef Target,
+                       SMLoc Loc, raw_ostream &OS);
+  bool emitHLLText(SMLoc DirectiveLoc, StringRef Text);
+  bool parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
+                         SMLoc DirectiveLoc);
 
   // ".ascii", ".asciz", ".string"
   bool parseDirectiveAscii(StringRef IDVal, bool ZeroTerminated);
@@ -1079,6 +1143,8 @@ bool MasmParser::expandMacros() {
   }
 
   std::optional<std::string> ExpandedValue;
+  // Where lexing resumes after the expansion.
+  SMLoc ResumeLoc = Tok.getEndLoc();
 
   if (auto BuiltinIt = BuiltinSymbolMap.find(IDLower);
       BuiltinIt != BuiltinSymbolMap.end()) {
@@ -1095,6 +1161,8 @@ bool MasmParser::expandMacros() {
       return true;
     }
     ExpandedValue = Res;
+    // The arguments were consumed; resume at the token after ')'.
+    ResumeLoc = getTok().getLoc();
   } else if (auto VarIt = Variables.find(IDLower);
              VarIt != Variables.end() && VarIt->getValue().IsText) {
     ExpandedValue = VarIt->getValue().TextValue;
@@ -1106,8 +1174,7 @@ bool MasmParser::expandMacros() {
       MemoryBuffer::getMemBufferCopy(*ExpandedValue, "<instantiation>");
 
   // Jump to the macro instantiation and prime the lexer.
-  CurBuffer =
-      SrcMgr.AddNewSourceBuffer(std::move(Instantiation), Tok.getEndLoc());
+  CurBuffer = SrcMgr.AddNewSourceBuffer(std::move(Instantiation), ResumeLoc);
   Lexer.setBuffer(SrcMgr.getMemoryBuffer(CurBuffer)->getBuffer(), nullptr,
                   /*EndStatementAtEOF=*/false);
   EndStatementAtEOFStack.push_back(false);
@@ -1138,7 +1205,11 @@ const AsmToken &MasmParser::Lex(ExpandKind ExpandNextToken) {
       size_t ReadCount = Lexer.peekTokens(Buf);
       if (ReadCount && NextTok.is(AsmToken::Identifier) &&
           (NextTok.getString().equals_insensitive("equ") ||
-           NextTok.getString().equals_insensitive("textequ"))) {
+           NextTok.getString().equals_insensitive("textequ") ||
+           NextTok.getString().equals_insensitive("catstr") ||
+           NextTok.getString().equals_insensitive("substr") ||
+           NextTok.getString().equals_insensitive("instr") ||
+           NextTok.getString().equals_insensitive("sizestr"))) {
         // This looks like an EQU or TEXTEQU directive; don't expand the
         // identifier, allowing for redefinitions.
         break;
@@ -1246,6 +1317,11 @@ bool MasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   if (TheCondState.TheCond != StartingCondState.TheCond ||
       TheCondState.Ignore != StartingCondState.Ignore)
     printError(getTok().getLoc(), "unmatched .ifs or .elses");
+  for (const HLLBlock &B : HLLStack)
+    printError(B.Loc, B.Kind == DK_HLL_IF ? "unterminated '.if' block"
+                      : B.Kind == DK_HLL_WHILE
+                          ? "unterminated '.while' block"
+                          : "unterminated '.repeat' block");
 
   // Check to see that all assembler local symbols were actually defined.
   // Targets that don't do subsections via symbols may not want this, though,
@@ -1334,6 +1410,172 @@ std::string MasmParser::parseStringTo(AsmToken::TokenKind EndTok) {
     Str.append(S.str());
   }
   return Str;
+}
+
+bool MasmParser::tryEvaluateConstant(StringRef Text, int64_t &Value) {
+  AsmLexer L(MAI);
+  L.setLexMasmIntegers(true);
+  L.useMasmDefaultRadix(true);
+  L.setMasmDefaultRadix(getLexer().getMasmDefaultRadix());
+  L.setLexMasmHexFloats(true);
+  L.setLexMasmStrings(true);
+  L.setBuffer(Text);
+  SmallVector<AsmToken, 16> Toks;
+  for (L.Lex(); L.isNot(AsmToken::EndOfStatement) && L.isNot(AsmToken::Eof);
+       L.Lex()) {
+    if (L.is(AsmToken::Error))
+      return false;
+    Toks.push_back(L.getTok());
+  }
+  if (Toks.empty())
+    return false;
+
+  size_t Pos = 0;
+  auto Peek = [&]() -> const AsmToken * {
+    return Pos < Toks.size() ? &Toks[Pos] : nullptr;
+  };
+  auto IsWord = [&](StringRef W) {
+    const AsmToken *T = Peek();
+    return T && T->is(AsmToken::Identifier) &&
+           T->getString().equals_insensitive(W);
+  };
+  // Precedence climbing over MASM operators (lowest first).
+  std::function<bool(unsigned, int64_t &)> Parse;
+  std::function<bool(int64_t &)> Primary = [&](int64_t &V) -> bool {
+    const AsmToken *T = Peek();
+    if (!T)
+      return false;
+    if (T->is(AsmToken::Integer)) {
+      V = T->getIntVal();
+      ++Pos;
+      return true;
+    }
+    if (T->is(AsmToken::LParen)) {
+      ++Pos;
+      if (!Parse(0, V) || !Peek() || Peek()->isNot(AsmToken::RParen))
+        return false;
+      ++Pos;
+      return true;
+    }
+    if (T->is(AsmToken::Minus) || T->is(AsmToken::Plus) ||
+        T->is(AsmToken::Tilde) || IsWord("not")) {
+      bool Neg = T->is(AsmToken::Minus);
+      bool Not = T->is(AsmToken::Tilde) || T->is(AsmToken::Identifier);
+      ++Pos;
+      if (!Primary(V))
+        return false;
+      V = Neg ? -V : Not ? ~V : V;
+      return true;
+    }
+    if (T->is(AsmToken::Identifier)) {
+      // Variables are case-insensitive; use the canonical spelling.
+      StringRef SymName = T->getString();
+      auto VIt = Variables.find(SymName.lower());
+      if (VIt != Variables.end()) {
+        if (VIt->second.IsText)
+          return false;
+        SymName = VIt->second.Name;
+      }
+      MCSymbol *Sym = getContext().lookupSymbol(SymName);
+      if (!Sym || !Sym->isVariable())
+        return false;
+      if (!Sym->getVariableValue()->evaluateAsAbsolute(V))
+        return false;
+      ++Pos;
+      return true;
+    }
+    return false;
+  };
+  // Levels: 0 or/xor, 1 and, 2 shl/shr, 3 +/-, 4 * / mod.
+  Parse = [&](unsigned Level, int64_t &V) -> bool {
+    if (Level > 4)
+      return Primary(V);
+    if (!Parse(Level + 1, V))
+      return false;
+    while (const AsmToken *T = Peek()) {
+      int Op = 0;
+      if (Level == 0 && (IsWord("or") || T->is(AsmToken::Pipe)))
+        Op = '|';
+      else if (Level == 0 && (IsWord("xor") || T->is(AsmToken::Caret)))
+        Op = '^';
+      else if (Level == 1 && (IsWord("and") || T->is(AsmToken::Amp)))
+        Op = '&';
+      else if (Level == 2 && IsWord("shl"))
+        Op = '<';
+      else if (Level == 2 && IsWord("shr"))
+        Op = '>';
+      else if (Level == 3 && T->is(AsmToken::Plus))
+        Op = '+';
+      else if (Level == 3 && T->is(AsmToken::Minus))
+        Op = '-';
+      else if (Level == 4 && T->is(AsmToken::Star))
+        Op = '*';
+      else if (Level == 4 && T->is(AsmToken::Slash))
+        Op = '/';
+      else if (Level == 4 && IsWord("mod"))
+        Op = '%';
+      if (!Op)
+        break;
+      ++Pos;
+      int64_t R;
+      if (!Parse(Level + 1, R))
+        return false;
+      switch (Op) {
+      case '|':
+        V |= R;
+        break;
+      case '^':
+        V ^= R;
+        break;
+      case '&':
+        V &= R;
+        break;
+      case '<':
+        V = R >= 64 ? 0 : int64_t(uint64_t(V) << R);
+        break;
+      case '>':
+        V = R >= 64 ? 0 : int64_t(uint64_t(V) >> R);
+        break;
+      case '+':
+        V += R;
+        break;
+      case '-':
+        V -= R;
+        break;
+      case '*':
+        V *= R;
+        break;
+      case '/':
+      case '%':
+        if (R == 0)
+          return false;
+        V = Op == '/' ? V / R : V % R;
+        break;
+      }
+    }
+    return true;
+  };
+  int64_t V;
+  if (!Parse(0, V) || Pos != Toks.size())
+    return false;
+  Value = V;
+  return true;
+}
+
+std::string MasmParser::parseExpandedText() {
+  std::string Text;
+  const char *PrevEnd = nullptr;
+  while (getTok().isNot(AsmToken::EndOfStatement) &&
+         getTok().isNot(AsmToken::Eof)) {
+    const AsmToken &Tok = getTok();
+    StringRef Str = Tok.getString();
+    if (!Text.empty() && Tok.getLoc().getPointer() != PrevEnd)
+      Text += ' ';
+    Text += Str;
+    PrevEnd = Str.data() + Str.size();
+    Lex();
+  }
+  return Text;
 }
 
 StringRef MasmParser::parseStringToEndOfStatement() {
@@ -2140,6 +2382,18 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
       return parseDirectiveRadix(IDLoc);
     case DK_ECHO:
       return parseDirectiveEcho(IDLoc);
+    case DK_HLL_IF:
+    case DK_HLL_ELSEIF:
+    case DK_HLL_ELSE:
+    case DK_HLL_ENDIF:
+    case DK_HLL_WHILE:
+    case DK_HLL_ENDW:
+    case DK_HLL_REPEAT:
+    case DK_HLL_UNTIL:
+    case DK_HLL_UNTILCXZ:
+    case DK_HLL_BREAK:
+    case DK_HLL_CONTINUE:
+      return parseDirectiveHLL(DirKind, IDVal, IDLoc);
     }
 
     return Error(IDLoc, "unknown directive");
@@ -2197,9 +2451,19 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
     break;
   case DK_ASSIGN:
   case DK_EQU:
-  case DK_TEXTEQU:
     Lex();
     return parseDirectiveEquate(nextVal, IDVal, DirKind, IDLoc);
+  case DK_TEXTEQU:
+    // Text items expand text macros themselves; lexical expansion would
+    // turn a macro function or text macro into plain tokens.
+    Lex(DoNotExpandMacros);
+    return parseDirectiveEquate(nextVal, IDVal, DirKind, IDLoc);
+  case DK_CATSTR:
+  case DK_SUBSTR:
+  case DK_INSTR:
+  case DK_SIZESTR:
+    Lex(DoNotExpandMacros);
+    return parseDirectiveStringFunction(nextVal, IDVal, DirKind, IDLoc);
   case DK_BYTE:
     if (afterNextTok.is(AsmToken::Identifier) &&
         afterNextTok.getString().equals_insensitive("ptr")) {
@@ -2941,8 +3205,9 @@ bool MasmParser::parseDirectiveEquate(StringRef IDVal, StringRef Name,
         Value += TextItem;
         return false;
       };
-      if (parseOptionalToken(AsmToken::Comma) && parseMany(parseItem))
-        return addErrorSuffix(" in '" + Twine(IDVal) + "' directive");
+      while (parseTextListComma())
+        if (parseItem())
+          return addErrorSuffix(" in '" + Twine(IDVal) + "' directive");
 
       if (!Var.IsText || Var.TextValue != Value) {
         switch (Var.Redefinable) {
@@ -5199,6 +5464,23 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap["="] = DK_ASSIGN;
   DirectiveKindMap["equ"] = DK_EQU;
   DirectiveKindMap["textequ"] = DK_TEXTEQU;
+  DirectiveKindMap["catstr"] = DK_CATSTR;
+  DirectiveKindMap["substr"] = DK_SUBSTR;
+  DirectiveKindMap["instr"] = DK_INSTR;
+  DirectiveKindMap["sizestr"] = DK_SIZESTR;
+  DirectiveKindMap[".if"] = DK_HLL_IF;
+  DirectiveKindMap[".elseif"] = DK_HLL_ELSEIF;
+  DirectiveKindMap[".else"] = DK_HLL_ELSE;
+  DirectiveKindMap[".endif"] = DK_HLL_ENDIF;
+  DirectiveKindMap[".while"] = DK_HLL_WHILE;
+  DirectiveKindMap[".endw"] = DK_HLL_ENDW;
+  DirectiveKindMap[".repeat"] = DK_HLL_REPEAT;
+  DirectiveKindMap[".until"] = DK_HLL_UNTIL;
+  DirectiveKindMap[".untilcxz"] = DK_HLL_UNTILCXZ;
+  DirectiveKindMap[".break"] = DK_HLL_BREAK;
+  DirectiveKindMap[".continue"] = DK_HLL_CONTINUE;
+  // "assume" is handled by the target parser (register types).
+  DirectiveKindMap["assume"] = DK_ASSUME;
   // DirectiveKindMap[".ascii"] = DK_ASCII;
   // DirectiveKindMap[".asciz"] = DK_ASCIZ;
   // DirectiveKindMap[".string"] = DK_STRING;
@@ -6158,6 +6440,9 @@ void MasmParser::initializeBuiltinSymbolMaps() {
 
   // Function built-ins (supported in all versions)
   BuiltinFunctionMap["@catstr"] = BI_CATSTR;
+  BuiltinFunctionMap["@substr"] = BI_SUBSTR;
+  BuiltinFunctionMap["@instr"] = BI_INSTR;
+  BuiltinFunctionMap["@sizestr"] = BI_SIZESTR;
 
   // Some built-ins exist only for MASM32 (32-bit x86)
   if (getContext().getSubtargetInfo()->getTargetTriple().getArch() ==
@@ -6238,43 +6523,695 @@ MasmParser::evaluateBuiltinTextMacro(BuiltinSymbol Symbol, SMLoc StartLoc) {
 bool MasmParser::evaluateBuiltinMacroFunction(BuiltinFunction Function,
                                               StringRef Name,
                                               std::string &Res) {
-  if (parseToken(AsmToken::LParen, "invoking macro function '" + Name +
-                                       "' requires arguments in parentheses")) {
-    return true;
-  }
+  // Arguments are text items, which expand text macros themselves, so the
+  // tokens after '(' and ',' are not expanded lexically.
+  if (getTok().isNot(AsmToken::LParen))
+    return TokError("invoking macro function '" + Name +
+                    "' requires arguments in parentheses");
+  Lex(DoNotExpandMacros);
 
-  MCAsmMacroParameters P;
   switch (Function) {
   default:
     return true;
   case BI_CATSTR:
-    break;
-  }
-  MCAsmMacro M(Name, "", P, {}, true);
-
-  MCAsmMacroArguments A;
-  if (parseMacroArguments(&M, A, AsmToken::RParen) || parseRParen()) {
-    return true;
-  }
-
-  switch (Function) {
-  default:
-    llvm_unreachable("unhandled built-in function");
-  case BI_CATSTR: {
-    for (const MCAsmMacroArgument &Arg : A) {
-      for (const AsmToken &Tok : Arg) {
-        if (Tok.is(AsmToken::String)) {
-          Res.append(Tok.getStringContents());
-        } else {
-          Res.append(Tok.getString());
+    // @CatStr(text [, text]*): a text item, or the raw tokens of an
+    // unbracketed argument.
+    while (getTok().isNot(AsmToken::RParen)) {
+      std::string Item;
+      if (!parseTextItem(Item)) {
+        Res += Item;
+      } else {
+        int Depth = 0;
+        while (!getTok().is(AsmToken::EndOfStatement) &&
+               !getTok().is(AsmToken::Eof) &&
+               !(Depth == 0 && (getTok().is(AsmToken::Comma) ||
+                                getTok().is(AsmToken::RParen)))) {
+          if (getTok().is(AsmToken::LParen))
+            ++Depth;
+          else if (getTok().is(AsmToken::RParen))
+            --Depth;
+          Res += getTok().is(AsmToken::String)
+                     ? getTok().getStringContents().str()
+                     : getTok().getString().str();
+          Lex(DoNotExpandMacros);
         }
       }
+      if (!parseTextListComma())
+        break;
     }
+    break;
+  case BI_SUBSTR:
+  case BI_INSTR:
+  case BI_SIZESTR:
+    if (parseStringFunctionArgs(Function, Name, Res))
+      return true;
+    // The numeric results are re-lexed under the current radix; mark them
+    // as decimal when that radix is not 10.
+    if (Function != BI_SUBSTR && getLexer().getMasmDefaultRadix() != 10)
+      Res += "t";
+    break;
+  }
+  if (getTok().isNot(AsmToken::RParen))
+    return TokError("expected ')' in '" + Name + "'");
+  Lex(DoNotExpandMacros);
+  return false;
+}
+
+bool MasmParser::parseStringFunctionArgs(BuiltinFunction Function,
+                                         StringRef Name, std::string &Res) {
+  auto parseText = [&](std::string &T) -> bool {
+    if (parseTextItem(T))
+      return TokError("expected text item in '" + Name + "'");
+    return false;
+  };
+  auto parseTextComma = [&]() -> bool {
+    if (!parseTextListComma())
+      return TokError("expected ',' in '" + Name + "'");
+    return false;
+  };
+  switch (Function) {
+  default:
+    llvm_unreachable("not a string function");
+  case BI_SUBSTR: {
+    // SUBSTR text, start [, length]
+    std::string Text;
+    int64_t Start, Length = -1;
+    SMLoc StartLoc;
+    if (parseText(Text) ||
+        parseToken(AsmToken::Comma, "expected ',' in '" + Name + "'"))
+      return true;
+    StartLoc = getTok().getLoc();
+    if (parseAbsoluteExpression(Start))
+      return true;
+    if (parseOptionalToken(AsmToken::Comma) && parseAbsoluteExpression(Length))
+      return true;
+    if (Start < 1 || static_cast<uint64_t>(Start) > Text.size() + 1)
+      return Error(StartLoc, "start position out of range in '" + Name + "'");
+    uint64_t Avail = Text.size() - (Start - 1);
+    if (Length < 0)
+      Length = Avail;
+    if (static_cast<uint64_t>(Length) > Avail)
+      return Error(StartLoc, "length out of range in '" + Name + "'");
+    Res = Text.substr(Start - 1, Length);
+    return false;
+  }
+  case BI_INSTR: {
+    // INSTR [start,] text1, text2
+    int64_t Start = 1;
+    std::string Text, Find;
+    SMLoc StartLoc = getTok().getLoc();
+    if (parseTextItem(Text)) {
+      if (parseAbsoluteExpression(Start) || parseTextComma() || parseText(Text))
+        return true;
+    }
+    if (parseTextComma() || parseText(Find))
+      return true;
+    if (Start < 1 || static_cast<uint64_t>(Start) > Text.size() + 1)
+      return Error(StartLoc, "start position out of range in '" + Name + "'");
+    size_t Pos = StringRef(Text).find(Find, Start - 1);
+    Res = std::to_string(Pos == StringRef::npos ? 0 : Pos + 1);
+    return false;
+  }
+  case BI_SIZESTR: {
+    std::string Text;
+    if (parseText(Text))
+      return true;
+    Res = std::to_string(Text.size());
     return false;
   }
   }
-  llvm_unreachable("unhandled built-in function");
-  return true;
+}
+
+/// parseDirectiveStringFunction
+///  ::= name "catstr" text-item [, text-item]*
+///    | name "substr" text-item, start [, length]
+///    | name "instr" [start,] text-item, text-item
+///    | name "sizestr" text-item
+bool MasmParser::parseDirectiveStringFunction(StringRef IDVal, StringRef Name,
+                                              DirectiveKind DirKind,
+                                              SMLoc NameLoc) {
+  if (BuiltinSymbolMap.count(Name.lower()))
+    return Error(NameLoc, "cannot redefine a built-in symbol");
+
+  std::string Value;
+  bool IsNumber = false;
+  switch (DirKind) {
+  default:
+    llvm_unreachable("not a string directive");
+  case DK_CATSTR: {
+    std::string Item;
+    auto parseItem = [&]() -> bool {
+      if (parseTextItem(Item))
+        return TokError("expected text item");
+      Value += Item;
+      return false;
+    };
+    if (getTok().isNot(AsmToken::EndOfStatement)) {
+      do {
+        if (parseItem())
+          return addErrorSuffix(" in '" + Twine(IDVal) + "' directive");
+      } while (parseTextListComma());
+    }
+    break;
+  }
+  case DK_SUBSTR:
+    if (parseStringFunctionArgs(BI_SUBSTR, IDVal, Value))
+      return true;
+    break;
+  case DK_INSTR:
+    IsNumber = true;
+    if (parseStringFunctionArgs(BI_INSTR, IDVal, Value))
+      return true;
+    break;
+  case DK_SIZESTR:
+    IsNumber = true;
+    if (parseStringFunctionArgs(BI_SIZESTR, IDVal, Value))
+      return true;
+    break;
+  }
+  if (parseEOL())
+    return true;
+
+  Variable &Var = Variables[Name.lower()];
+  if (Var.Name.empty())
+    Var.Name = Name;
+  if (Var.Redefinable == Variable::NOT_REDEFINABLE)
+    return Error(NameLoc, "invalid variable redefinition");
+  Var.Redefinable = Variable::REDEFINABLE;
+  if (!IsNumber) {
+    Var.IsText = true;
+    Var.TextValue = Value;
+    return false;
+  }
+  int64_t N = 0;
+  StringRef(Value).getAsInteger(10, N);
+  Var.IsText = false;
+  Var.TextValue.clear();
+  auto *Sym = static_cast<MCSymbolCOFF *>(getContext().parseSymbol(Var.Name));
+  Sym->setRedefinable(true);
+  Sym->setVariableValue(MCConstantExpr::create(N, getContext()));
+  Sym->setExternal(false);
+  return false;
+}
+
+std::string MasmParser::newHLLLabel() {
+  std::string Label;
+  raw_string_ostream(Label) << "@C"
+                            << format_hex_no_prefix(++HLLLabelCounter, 4,
+                                                    /*Upper=*/true);
+  return Label;
+}
+
+namespace {
+// Position of the first depth-0 occurrence of Op in S, skipping quoted
+// strings and parenthesized or bracketed subexpressions.
+size_t findTopLevel(StringRef S, StringRef Op, size_t From = 0) {
+  int Depth = 0;
+  for (size_t I = From; I < S.size(); ++I) {
+    char C = S[I];
+    if (C == '\'' || C == '"') {
+      size_t End = S.find(C, I + 1);
+      if (End == StringRef::npos)
+        return StringRef::npos;
+      I = End;
+      continue;
+    }
+    if (C == '(' || C == '[') {
+      ++Depth;
+      continue;
+    }
+    if (C == ')' || C == ']') {
+      --Depth;
+      continue;
+    }
+    if (Depth == 0 && S.substr(I).starts_with(Op))
+      return I;
+  }
+  return StringRef::npos;
+}
+
+SmallVector<StringRef, 4> splitTopLevel(StringRef S, StringRef Op) {
+  SmallVector<StringRef, 4> Parts;
+  size_t Start = 0;
+  for (size_t Pos = findTopLevel(S, Op); Pos != StringRef::npos;
+       Pos = findTopLevel(S, Op, Start)) {
+    Parts.push_back(S.slice(Start, Pos).trim());
+    Start = Pos + Op.size();
+  }
+  Parts.push_back(S.substr(Start).trim());
+  return Parts;
+}
+
+// "(...)" where the parentheses enclose the whole condition.
+bool isFullyParenthesized(StringRef S) {
+  if (!S.starts_with("(") || !S.ends_with(")"))
+    return false;
+  int Depth = 0;
+  for (size_t I = 0; I < S.size(); ++I) {
+    if (S[I] == '(')
+      ++Depth;
+    else if (S[I] == ')' && --Depth == 0)
+      return I == S.size() - 1;
+  }
+  return false;
+}
+
+StringRef invertCondCode(StringRef CC) {
+  return StringSwitch<StringRef>(CC)
+      .Case("e", "ne")
+      .Case("ne", "e")
+      .Case("b", "ae")
+      .Case("ae", "b")
+      .Case("be", "a")
+      .Case("a", "be")
+      .Case("l", "ge")
+      .Case("ge", "l")
+      .Case("le", "g")
+      .Case("g", "le")
+      .Case("c", "nc")
+      .Case("nc", "c")
+      .Case("z", "nz")
+      .Case("nz", "z")
+      .Case("s", "ns")
+      .Case("ns", "s")
+      .Case("o", "no")
+      .Case("no", "o")
+      .Case("p", "np")
+      .Case("np", "p")
+      .Default("");
+}
+} // namespace
+
+/// Emit code that jumps to Target when Cond is true (JumpIfTrue) or false.
+///   cond ::= cond || cond | cond && cond | ! cond | ( cond )
+///          | operand relop operand | operand & operand | operand
+///          | CARRY? | ZERO? | SIGN? | OVERFLOW? | PARITY?
+/// relop compares unsigned unless an operand has a signed type (SBYTE, SWORD,
+/// SDWORD, SQWORD), either by declaration or through "sdword ptr" etc.
+bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
+                                 StringRef Target, SMLoc Loc, raw_ostream &OS) {
+  Cond = Cond.trim();
+  if (Cond.empty())
+    return Error(Loc, "expected condition");
+
+  SmallVector<StringRef, 4> Parts = splitTopLevel(Cond, "||");
+  if (Parts.size() > 1) {
+    if (JumpIfTrue) {
+      for (StringRef P : Parts)
+        if (emitHLLCondJump(P, true, Target, Loc, OS))
+          return true;
+      return false;
+    }
+    std::string Skip = newHLLLabel();
+    for (StringRef P : ArrayRef(Parts).drop_back())
+      if (emitHLLCondJump(P, true, Skip, Loc, OS))
+        return true;
+    if (emitHLLCondJump(Parts.back(), false, Target, Loc, OS))
+      return true;
+    OS << Skip << ":\n";
+    return false;
+  }
+  Parts = splitTopLevel(Cond, "&&");
+  if (Parts.size() > 1) {
+    if (!JumpIfTrue) {
+      for (StringRef P : Parts)
+        if (emitHLLCondJump(P, false, Target, Loc, OS))
+          return true;
+      return false;
+    }
+    std::string Skip = newHLLLabel();
+    for (StringRef P : ArrayRef(Parts).drop_back())
+      if (emitHLLCondJump(P, false, Skip, Loc, OS))
+        return true;
+    if (emitHLLCondJump(Parts.back(), true, Target, Loc, OS))
+      return true;
+    OS << Skip << ":\n";
+    return false;
+  }
+  if (Cond.starts_with("!") && !Cond.starts_with("!="))
+    return emitHLLCondJump(Cond.drop_front(), !JumpIfTrue, Target, Loc, OS);
+  if (isFullyParenthesized(Cond))
+    return emitHLLCondJump(Cond.drop_front().drop_back(), JumpIfTrue, Target,
+                           Loc, OS);
+
+  // Split an operand into identifier tokens (offset, length), so that
+  // brackets and other punctuation never hide or split a name.
+  auto Identifiers = [](StringRef Operand) {
+    SmallVector<std::pair<size_t, size_t>, 8> Ids;
+    auto IsIdChar = [](char C) {
+      return isAlnum(C) || C == '_' || C == '@' || C == '?' || C == '$';
+    };
+    for (size_t I = 0, E = Operand.size(); I < E;) {
+      if (!IsIdChar(Operand[I])) {
+        ++I;
+        continue;
+      }
+      size_t B = I;
+      while (I < E && IsIdChar(Operand[I]))
+        ++I;
+      if (!isDigit(Operand[B]))
+        Ids.push_back({B, I - B});
+    }
+    return Ids;
+  };
+  auto IsSignedType = [](StringRef Name) {
+    std::string L = Name.lower();
+    return L == "sbyte" || L == "sword" || L == "sdword" || L == "sqword";
+  };
+  // An explicit "type PTR" decides the signedness; otherwise the declared
+  // type of a referenced variable does.
+  auto IsSigned = [&](StringRef Operand) {
+    auto Ids = Identifiers(Operand);
+    for (size_t I = 0; I + 1 < Ids.size(); ++I)
+      if (Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
+              .equals_insensitive("ptr"))
+        return IsSignedType(Operand.substr(Ids[I].first, Ids[I].second));
+    for (auto [B, N] : Ids) {
+      StringRef Id = Operand.substr(B, N);
+      if (IsSignedType(Id))
+        return true;
+      auto It = KnownType.find(Id.lower());
+      if (It != KnownType.end() && IsSignedType(It->second.Name))
+        return true;
+    }
+    return false;
+  };
+  // The instruction parser only knows the unsigned PTR sizes: rewrite a
+  // signed type name only where it is a size qualifier ("sdword ptr").
+  auto Unsign = [&](StringRef Operand) {
+    std::string Text = Operand.str();
+    auto Ids = Identifiers(Operand);
+    SmallVector<size_t, 2> Erase;
+    for (size_t I = 0; I + 1 < Ids.size(); ++I)
+      if (IsSignedType(Operand.substr(Ids[I].first, Ids[I].second)) &&
+          Operand.substr(Ids[I + 1].first, Ids[I + 1].second)
+              .equals_insensitive("ptr"))
+        Erase.push_back(Ids[I].first);
+    for (size_t Pos : llvm::reverse(Erase))
+      Text.erase(Pos, 1);
+    return Text;
+  };
+
+  // Primary condition.
+  StringRef CC;
+  size_t OpPos = StringRef::npos;
+  StringRef Op;
+  for (StringRef Candidate : {"==", "!=", "<=", ">=", "<", ">", "&"}) {
+    size_t Pos = findTopLevel(Cond, Candidate);
+    if (Pos != StringRef::npos && (OpPos == StringRef::npos || Pos < OpPos ||
+                                   (Pos == OpPos && Candidate.size() > 1))) {
+      OpPos = Pos;
+      Op = Candidate;
+    }
+  }
+  if (OpPos != StringRef::npos) {
+    StringRef LHS = Cond.substr(0, OpPos).trim();
+    StringRef RHS = Cond.substr(OpPos + Op.size()).trim();
+    if (LHS.empty() || RHS.empty())
+      return Error(Loc, "invalid condition '" + Cond + "'");
+
+    bool Signed = IsSigned(LHS) || IsSigned(RHS);
+    std::string LHSText = Unsign(LHS), RHSText = Unsign(RHS);
+    LHS = LHSText;
+    RHS = RHSText;
+
+    if (Op == "&") {
+      int64_t LV, RV;
+      bool LConst = tryEvaluateConstant(LHS, LV);
+      bool RConst = tryEvaluateConstant(RHS, RV);
+      if (LConst && RConst) {
+        if (((LV & RV) != 0) == JumpIfTrue)
+          OS << "jmp " << Target << "\n";
+        return false;
+      }
+      // TEST is commutative; the immediate goes on the right.
+      if (LConst) {
+        LHSText = RHS.str();
+        RHSText = std::to_string(LV) + "t";
+        LHS = LHSText;
+        RHS = RHSText;
+      } else if (RConst) {
+        RHSText = std::to_string(RV) + "t";
+        RHS = RHSText;
+      }
+      OS << "test " << LHS << ", " << RHS << "\n";
+      CC = "nz";
+    } else {
+      int64_t LV, RV;
+      bool LConst = tryEvaluateConstant(LHS, LV);
+      bool RConst = tryEvaluateConstant(RHS, RV);
+      if (LConst && RConst) {
+        // Both sides are constants: fold the comparison.
+        bool Result;
+        if (Op == "==")
+          Result = LV == RV;
+        else if (Op == "!=")
+          Result = LV != RV;
+        else if (Signed)
+          Result = Op == "<"    ? LV < RV
+                   : Op == "<=" ? LV <= RV
+                   : Op == ">"  ? LV > RV
+                                : LV >= RV;
+        else
+          Result = Op == "<"    ? uint64_t(LV) < uint64_t(RV)
+                   : Op == "<=" ? uint64_t(LV) <= uint64_t(RV)
+                   : Op == ">"  ? uint64_t(LV) > uint64_t(RV)
+                                : uint64_t(LV) >= uint64_t(RV);
+        if (Result == JumpIfTrue)
+          OS << "jmp " << Target << "\n";
+        return false;
+      }
+      // Spell folded constants as decimal literals for the instruction.
+      if (LConst) {
+        LHSText = std::to_string(LV) + "t";
+        LHS = LHSText;
+      }
+      if (RConst) {
+        RHSText = std::to_string(RV) + "t";
+        RHS = RHSText;
+      }
+      if (LConst && !RConst) {
+        // cmp needs the immediate on the right: mirror the relation.
+        std::swap(LHS, RHS);
+        Op = StringSwitch<StringRef>(Op)
+                 .Case("<", ">")
+                 .Case(">", "<")
+                 .Case("<=", ">=")
+                 .Case(">=", "<=")
+                 .Default(Op);
+      }
+      OS << "cmp " << LHS << ", " << RHS << "\n";
+      CC = StringSwitch<StringRef>(Op)
+               .Case("==", "e")
+               .Case("!=", "ne")
+               .Case("<", Signed ? "l" : "b")
+               .Case("<=", Signed ? "le" : "be")
+               .Case(">", Signed ? "g" : "a")
+               .Case(">=", Signed ? "ge" : "ae");
+    }
+  } else {
+    std::string Lower = Cond.lower();
+    CC = StringSwitch<StringRef>(Lower)
+             .Case("carry?", "c")
+             .Case("zero?", "z")
+             .Case("sign?", "s")
+             .Case("overflow?", "o")
+             .Case("parity?", "p")
+             .Default("");
+    if (CC.empty()) {
+      int64_t CV;
+      if (tryEvaluateConstant(Cond, CV)) {
+        // Constant condition: an unconditional jump or nothing.
+        bool Zero = CV == 0;
+        if (Zero != JumpIfTrue)
+          OS << "jmp " << Target << "\n";
+        return false;
+      }
+      OS << "cmp " << Unsign(Cond) << ", 0\n";
+      CC = "ne";
+    }
+  }
+  OS << "j" << (JumpIfTrue ? CC : invertCondCode(CC)) << " " << Target << "\n";
+  return false;
+}
+
+bool MasmParser::emitHLLText(SMLoc DirectiveLoc, StringRef Text) {
+  if (Text.empty())
+    return false;
+  SmallString<256> Buf;
+  raw_svector_ostream OS(Buf);
+  OS << Text;
+  instantiateMacroLikeBody(/*M=*/nullptr, DirectiveLoc, OS);
+  return false;
+}
+
+/// parseDirectiveHLL
+///   ::= ".if" cond | ".elseif" cond | ".else" | ".endif"
+///     | ".while" cond | ".endw"
+///     | ".repeat" | ".until" cond | ".untilcxz" [cond]
+///     | (".break" | ".continue") [".if" cond]
+bool MasmParser::parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
+                                   SMLoc DirectiveLoc) {
+  std::string Cond;
+  bool HasIf = false;
+  switch (DirKind) {
+  case DK_HLL_BREAK:
+  case DK_HLL_CONTINUE:
+    if (getTok().is(AsmToken::Identifier) &&
+        getTok().getIdentifier().equals_insensitive(".if")) {
+      Lex();
+      HasIf = true;
+      Cond = StringRef(parseExpandedText()).trim().str();
+      if (Cond.empty())
+        return TokError("expected condition after '.if'");
+    }
+    break;
+  case DK_HLL_IF:
+  case DK_HLL_ELSEIF:
+  case DK_HLL_WHILE:
+  case DK_HLL_UNTIL:
+    Cond = StringRef(parseExpandedText()).trim().str();
+    if (Cond.empty())
+      return TokError("expected condition in '" + IDVal + "' directive");
+    break;
+  case DK_HLL_UNTILCXZ:
+    Cond = StringRef(parseExpandedText()).trim().str();
+    break;
+  default:
+    break;
+  }
+  if (parseEOL())
+    return true;
+
+  SmallString<256> Buf;
+  raw_svector_ostream OS(Buf);
+  auto findLoop = [&]() -> HLLBlock * {
+    for (HLLBlock &B : llvm::reverse(HLLStack))
+      if (B.Kind == DK_HLL_WHILE || B.Kind == DK_HLL_REPEAT)
+        return &B;
+    return nullptr;
+  };
+  auto expectTop = [&](DirectiveKind Open, StringRef OpenName) -> bool {
+    if (HLLStack.empty() || HLLStack.back().Kind != Open)
+      return Error(DirectiveLoc,
+                   "'" + IDVal + "' without matching '" + OpenName + "'");
+    return false;
+  };
+
+  switch (DirKind) {
+  default:
+    llvm_unreachable("not an HLL directive");
+  case DK_HLL_IF: {
+    HLLBlock B{DK_HLL_IF, DirectiveLoc, newHLLLabel(), newHLLLabel(), "", "",
+               ""};
+    if (emitHLLCondJump(Cond, /*JumpIfTrue=*/false, B.Next, DirectiveLoc, OS))
+      return true;
+    HLLStack.push_back(B);
+    break;
+  }
+  case DK_HLL_ELSEIF:
+  case DK_HLL_ELSE: {
+    if (expectTop(DK_HLL_IF, ".if"))
+      return true;
+    HLLBlock &B = HLLStack.back();
+    if (B.Next.empty())
+      return Error(DirectiveLoc, "'" + IDVal + "' after '.else'");
+    OS << "jmp " << B.Exit << "\n" << B.Next << ":\n";
+    if (DirKind == DK_HLL_ELSE) {
+      B.Next.clear();
+    } else {
+      B.Next = newHLLLabel();
+      if (emitHLLCondJump(Cond, false, B.Next, DirectiveLoc, OS))
+        return true;
+    }
+    break;
+  }
+  case DK_HLL_ENDIF: {
+    if (expectTop(DK_HLL_IF, ".if"))
+      return true;
+    HLLBlock B = HLLStack.pop_back_val();
+    if (!B.Next.empty())
+      OS << B.Next << ":\n";
+    OS << B.Exit << ":\n";
+    break;
+  }
+  case DK_HLL_WHILE: {
+    HLLBlock B{DK_HLL_WHILE,  DirectiveLoc,  "", newHLLLabel(),
+               newHLLLabel(), newHLLLabel(), ""};
+    // Lower the test now, so constants and the radix in effect here apply.
+    raw_string_ostream CondOS(B.Cond);
+    if (emitHLLCondJump(Cond, true, B.Top, DirectiveLoc, CondOS))
+      return true;
+    B.Radix = getLexer().getMasmDefaultRadix();
+    OS << "jmp " << B.Continue << "\n" << B.Top << ":\n";
+    HLLStack.push_back(B);
+    break;
+  }
+  case DK_HLL_ENDW: {
+    if (expectTop(DK_HLL_WHILE, ".while"))
+      return true;
+    HLLBlock B = HLLStack.pop_back_val();
+    // The test is re-read here; read it with the radix of the .while.
+    unsigned Radix = getLexer().getMasmDefaultRadix();
+    OS << B.Continue << ":\n";
+    if (Radix != B.Radix)
+      OS << ".radix " << B.Radix << "\n"
+         << B.Cond << ".radix " << Radix << "\n";
+    else
+      OS << B.Cond;
+    OS << B.Exit << ":\n";
+    break;
+  }
+  case DK_HLL_REPEAT: {
+    HLLBlock B{DK_HLL_REPEAT, DirectiveLoc,  "", newHLLLabel(),
+               newHLLLabel(), newHLLLabel(), ""};
+    OS << B.Top << ":\n";
+    HLLStack.push_back(B);
+    break;
+  }
+  case DK_HLL_UNTIL:
+  case DK_HLL_UNTILCXZ: {
+    if (expectTop(DK_HLL_REPEAT, ".repeat"))
+      return true;
+    HLLBlock B = HLLStack.pop_back_val();
+    OS << B.Continue << ":\n";
+    if (DirKind == DK_HLL_UNTIL) {
+      if (emitHLLCondJump(Cond, false, B.Top, DirectiveLoc, OS))
+        return true;
+    } else if (Cond.empty()) {
+      OS << "loop " << B.Top << "\n";
+    } else {
+      // Only a single == or != comparison maps onto loope/loopne.
+      StringRef C(Cond);
+      size_t Eq = findTopLevel(C, "=="), Ne = findTopLevel(C, "!=");
+      if ((Eq == StringRef::npos) == (Ne == StringRef::npos) ||
+          findTopLevel(C, "&&") != StringRef::npos ||
+          findTopLevel(C, "||") != StringRef::npos)
+        return Error(DirectiveLoc,
+                     "'.untilcxz' supports a single '==' or '!=' condition");
+      size_t Pos = Eq != StringRef::npos ? Eq : Ne;
+      OS << "cmp " << C.substr(0, Pos).trim() << ", "
+         << C.substr(Pos + 2).trim() << "\n";
+      // Repeat while the condition is false.
+      OS << (Eq != StringRef::npos ? "loopne " : "loope ") << B.Top << "\n";
+    }
+    OS << B.Exit << ":\n";
+    break;
+  }
+  case DK_HLL_BREAK:
+  case DK_HLL_CONTINUE: {
+    HLLBlock *Loop = findLoop();
+    if (!Loop)
+      return Error(DirectiveLoc, "'" + IDVal + "' outside of a loop");
+    StringRef Target = DirKind == DK_HLL_BREAK ? Loop->Exit : Loop->Continue;
+    if (!HasIf)
+      OS << "jmp " << Target << "\n";
+    else if (emitHLLCondJump(Cond, true, Target, DirectiveLoc, OS))
+      return true;
+    break;
+  }
+  }
+  return emitHLLText(DirectiveLoc, OS.str());
 }
 
 /// Create an MCAsmParser instance.
