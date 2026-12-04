@@ -1179,6 +1179,11 @@ private:
   bool ParseIntelOffsetOperator(const MCExpr *&Val, StringRef &ID,
                                 InlineAsmIdentifierInfo &Info, SMLoc &End);
   bool ParseIntelDotOperator(IntelExprStateMachine &SM, SMLoc &End);
+
+  /// MASM "assume reg:ptr type": the type of the data a general purpose
+  /// register points to, used for "[reg].field" and to size "[reg]".
+  DenseMap<unsigned, std::string> MasmAssumedTypes;
+  bool parseDirectiveMasmAssume(SMLoc Loc);
   unsigned IdentifyIntelInlineAsmOperator(StringRef Name);
   unsigned ParseIntelInlineAsmOperator(unsigned OpKind);
   unsigned IdentifyMasmOperator(StringRef Name);
@@ -2457,9 +2462,16 @@ bool X86AsmParser::ParseIntelDotOperator(IntelExprStateMachine &SM,
     TrailingDot = DotDispStr.consume_back(".");
     const std::pair<StringRef, StringRef> BaseMember = DotDispStr.split('.');
     const StringRef Base = BaseMember.first, Member = BaseMember.second;
+    auto LookUpAssumed = [&]() {
+      if (!getParser().isParsingMasm() || !SM.getBaseReg())
+        return true;
+      auto It = MasmAssumedTypes.find(SM.getBaseReg().id());
+      return It == MasmAssumedTypes.end() ||
+             getParser().lookUpField(It->second, DotDispStr, Info);
+    };
     if (getParser().lookUpField(SM.getType(), DotDispStr, Info) &&
         getParser().lookUpField(SM.getSymName(), DotDispStr, Info) &&
-        getParser().lookUpField(DotDispStr, Info) &&
+        getParser().lookUpField(DotDispStr, Info) && LookUpAssumed() &&
         (!SemaCallback ||
          SemaCallback->LookupInlineAsmField(Base, Member, Info.Offset)))
       return Error(Tok.getLoc(), "Unable to lookup field reference!");
@@ -2755,6 +2767,17 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   unsigned Scale = SM.getScale();
   if (!PtrInOperand)
     Size = SM.getElementSize() << 3;
+  // MASM: "assume reg:ptr type" gives "[reg]" the size of a scalar type.
+  if (!PtrInOperand && Size == 0 && Parser.isParsingMasm() && BaseReg &&
+      !IndexReg) {
+    auto It = MasmAssumedTypes.find(BaseReg.id());
+    AsmTypeInfo TypeInfo;
+    if (It != MasmAssumedTypes.end() &&
+        !getParser().lookUpType(It->second, TypeInfo) &&
+        TypeInfo.Size == TypeInfo.ElementSize &&
+        is_contained({1u, 2u, 4u, 8u, 10u, 16u, 32u, 64u}, TypeInfo.Size))
+      Size = TypeInfo.Size << 3;
+  }
 
   if (Scale == 0 && BaseReg != X86::ESP && BaseReg != X86::RSP &&
       (IndexReg == X86::ESP || IndexReg == X86::RSP))
@@ -4852,6 +4875,8 @@ bool X86AsmParser::ParseDirective(AsmToken DirectiveID) {
   else if (IDVal == ".seh_pushframe")
     return parseDirectiveSEHPushFrame(DirectiveID.getLoc());
   else if (Parser.isParsingMasm()) {
+    if (IDVal.equals_insensitive("assume"))
+      return parseDirectiveMasmAssume(DirectiveID.getLoc());
     // MASM prolog directives.
     if (IDVal.equals_insensitive(".pushreg")) {
       return ensureMasmPrologContext(DirectiveID.getLoc()) ||
@@ -4958,6 +4983,56 @@ bool X86AsmParser::parseDirectiveEven(SMLoc L) {
 
 /// ParseDirectiveCode
 ///  ::= .code16 | .code32 | .code64
+/// parseDirectiveMasmAssume
+///  ::= "assume" "nothing"
+///    | "assume" assumption ("," assumption)*
+///  assumption ::= segreg ":" (name | "nothing" | "error")
+///               | reg ":" ["ptr"] type | reg ":" ("nothing" | "error")
+bool X86AsmParser::parseDirectiveMasmAssume(SMLoc Loc) {
+  MCAsmParser &Parser = getParser();
+  if (getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("nothing")) {
+    Parser.Lex();
+    MasmAssumedTypes.clear();
+    return parseEOL();
+  }
+  auto parseAssumption = [&]() -> bool {
+    MCRegister Reg;
+    SMLoc RegLoc = getTok().getLoc(), RegEnd;
+    if (getTok().isNot(AsmToken::Identifier) ||
+        parseRegister(Reg, RegLoc, RegEnd))
+      return Error(RegLoc, "expected register in 'assume' directive");
+    if (Parser.parseToken(AsmToken::Colon,
+                          "expected ':' in 'assume' directive"))
+      return true;
+    bool IsSegment =
+        getX86MCRegisterClass(X86::SEGMENT_REGRegClassID).contains(Reg);
+    SMLoc TypeLoc = getTok().getLoc();
+    StringRef Type;
+    if (Parser.parseIdentifier(Type))
+      return Error(TypeLoc, "expected type in 'assume' directive");
+    if (Type.equals_insensitive("nothing") ||
+        Type.equals_insensitive("error")) {
+      MasmAssumedTypes.erase(Reg.id());
+      return false;
+    }
+    if (IsSegment)
+      return false; // Segment assumptions do not affect flat COFF output.
+    if (Type.equals_insensitive("ptr")) {
+      TypeLoc = getTok().getLoc();
+      if (Parser.parseIdentifier(Type))
+        return Error(TypeLoc, "expected type in 'assume' directive");
+    }
+    AsmTypeInfo Info;
+    if (Parser.lookUpType(Type, Info))
+      return Error(TypeLoc,
+                   "unknown type '" + Type + "' in 'assume' directive");
+    MasmAssumedTypes[Reg.id()] = Type.str();
+    return false;
+  };
+  return Parser.parseMany(parseAssumption);
+}
+
 bool X86AsmParser::ParseDirectiveCode(StringRef IDVal, SMLoc L) {
   MCAsmParser &Parser = getParser();
   Code16GCC = false;

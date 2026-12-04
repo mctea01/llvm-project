@@ -654,6 +654,7 @@ private:
     DK_HLL_UNTILCXZ,
     DK_HLL_BREAK,
     DK_HLL_CONTINUE,
+    DK_ASSUME,
     DK_ASCII,
     DK_ASCIZ,
     DK_STRING,
@@ -5301,6 +5302,8 @@ void MasmParser::initializeDirectiveKindMap() {
   DirectiveKindMap[".untilcxz"] = DK_HLL_UNTILCXZ;
   DirectiveKindMap[".break"] = DK_HLL_BREAK;
   DirectiveKindMap[".continue"] = DK_HLL_CONTINUE;
+  // "assume" is handled by the target parser (register types).
+  DirectiveKindMap["assume"] = DK_ASSUME;
   // DirectiveKindMap[".ascii"] = DK_ASCII;
   // DirectiveKindMap[".asciz"] = DK_ASCIZ;
   // DirectiveKindMap[".string"] = DK_STRING;
