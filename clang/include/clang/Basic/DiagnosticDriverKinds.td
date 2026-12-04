@@ -746,6 +746,11 @@ def warn_drv_msvc_not_found : Warning<
   "unable to find a Visual Studio installation; "
   "try running Clang from a developer command prompt">,
   InGroup<DiagGroup<"msvc-not-found">>;
+def warn_drv_portable_msvc_sysroot_incomplete : Warning<
+  "portable sysroot directory '%0' exists but does not contain an MSVC CRT "
+  "and Windows SDK; populate it with 'xwin splat --use-winsysroot-style "
+  "--output %0'">,
+  InGroup<DiagGroup<"portable-msvc-sysroot">>;
 
 def warn_drv_fuse_ld_path : Warning<
   "'-fuse-ld=' taking a path is deprecated; use '--ld-path=' instead">,
