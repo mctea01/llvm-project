@@ -827,7 +827,8 @@ private:
     std::string Exit;     // label after the block (.break target)
     std::string Continue; // loops: label of the condition test
     std::string Top;      // loops: label of the first body statement
-    std::string Cond;     // .while: condition text, tested at .endw
+    std::string Cond;     // .while: lowered condition test, emitted at .endw
+    unsigned Radix = 10;  // .while: radix in effect at the directive
   };
   SmallVector<HLLBlock, 4> HLLStack;
   unsigned HLLLabelCounter = 0;
@@ -1467,7 +1468,15 @@ bool MasmParser::tryEvaluateConstant(StringRef Text, int64_t &Value) {
       return true;
     }
     if (T->is(AsmToken::Identifier)) {
-      MCSymbol *Sym = getContext().lookupSymbol(T->getString());
+      // Variables are case-insensitive; use the canonical spelling.
+      StringRef SymName = T->getString();
+      auto VIt = Variables.find(SymName.lower());
+      if (VIt != Variables.end()) {
+        if (VIt->second.IsText)
+          return false;
+        SymName = VIt->second.Name;
+      }
+      MCSymbol *Sym = getContext().lookupSymbol(SymName);
       if (!Sym || !Sym->isVariable())
         return false;
       if (!Sym->getVariableValue()->evaluateAsAbsolute(V))
@@ -6801,7 +6810,6 @@ StringRef invertCondCode(StringRef CC) {
 /// SDWORD, SQWORD), either by declaration or through "sdword ptr" etc.
 bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
                                  StringRef Target, SMLoc Loc, raw_ostream &OS) {
-  const unsigned Radix = getLexer().getMasmDefaultRadix();
   Cond = Cond.trim();
   if (Cond.empty())
     return Error(Loc, "expected condition");
@@ -6920,6 +6928,24 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
     RHS = RHSText;
 
     if (Op == "&") {
+      int64_t LV, RV;
+      bool LConst = tryEvaluateConstant(LHS, LV);
+      bool RConst = tryEvaluateConstant(RHS, RV);
+      if (LConst && RConst) {
+        if (((LV & RV) != 0) == JumpIfTrue)
+          OS << "jmp " << Target << "\n";
+        return false;
+      }
+      // TEST is commutative; the immediate goes on the right.
+      if (LConst) {
+        LHSText = RHS.str();
+        RHSText = std::to_string(LV) + "t";
+        LHS = LHSText;
+        RHS = RHSText;
+      } else if (RConst) {
+        RHSText = std::to_string(RV) + "t";
+        RHS = RHSText;
+      }
       OS << "test " << LHS << ", " << RHS << "\n";
       CC = "nz";
     } else {
@@ -6949,11 +6975,11 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
       }
       // Spell folded constants as decimal literals for the instruction.
       if (LConst) {
-        LHSText = std::to_string(LV) + (Radix != 10 ? "t" : "");
+        LHSText = std::to_string(LV) + "t";
         LHS = LHSText;
       }
       if (RConst) {
-        RHSText = std::to_string(RV) + (Radix != 10 ? "t" : "");
+        RHSText = std::to_string(RV) + "t";
         RHS = RHSText;
       }
       if (LConst && !RConst) {
@@ -7102,8 +7128,13 @@ bool MasmParser::parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
     break;
   }
   case DK_HLL_WHILE: {
-    HLLBlock B{DK_HLL_WHILE,  DirectiveLoc,  "",  newHLLLabel(),
-               newHLLLabel(), newHLLLabel(), Cond};
+    HLLBlock B{DK_HLL_WHILE,  DirectiveLoc,  "", newHLLLabel(),
+               newHLLLabel(), newHLLLabel(), ""};
+    // Lower the test now, so constants and the radix in effect here apply.
+    raw_string_ostream CondOS(B.Cond);
+    if (emitHLLCondJump(Cond, true, B.Top, DirectiveLoc, CondOS))
+      return true;
+    B.Radix = getLexer().getMasmDefaultRadix();
     OS << "jmp " << B.Continue << "\n" << B.Top << ":\n";
     HLLStack.push_back(B);
     break;
@@ -7112,9 +7143,14 @@ bool MasmParser::parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
     if (expectTop(DK_HLL_WHILE, ".while"))
       return true;
     HLLBlock B = HLLStack.pop_back_val();
+    // The test is re-read here; read it with the radix of the .while.
+    unsigned Radix = getLexer().getMasmDefaultRadix();
     OS << B.Continue << ":\n";
-    if (emitHLLCondJump(B.Cond, true, B.Top, B.Loc, OS))
-      return true;
+    if (Radix != B.Radix)
+      OS << ".radix " << B.Radix << "\n"
+         << B.Cond << ".radix " << Radix << "\n";
+    else
+      OS << B.Cond;
     OS << B.Exit << ":\n";
     break;
   }

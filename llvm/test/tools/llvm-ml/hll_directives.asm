@@ -219,4 +219,33 @@ const_test PROC
   ret
 const_test ENDP
 
+; Variables are case-insensitive; TEST puts the immediate on the right;
+; a .while test uses the radix in effect at the .while.
+; CHECK-LABEL: misc_test:
+; CHECK: cmp eax, 5
+; CHECK: test eax, 1
+; CHECK: jmp [[SKIP:@C[0-9A-F]+]]
+; CHECK-NEXT: int3
+; CHECK-NEXT: [[SKIP]]:
+; CHECK: cmp dword ptr [rbx + 10], 10
+; CHECK: mov eax, 16
+misc_test PROC
+  .if limit_c < eax
+    nop
+  .endif
+  .if 1 & eax
+    nop
+  .endif
+  .if 3 & 4
+    int3
+  .endif
+  .while dword ptr [rbx+10] < 10
+.radix 16
+    inc eax
+  .endw
+  mov eax, 10
+.radix 10
+  ret
+misc_test ENDP
+
 end
