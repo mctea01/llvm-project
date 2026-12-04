@@ -99,6 +99,51 @@ static bool isMSVCSlashOption(StringRef V) {
           llvm::all_of(Name, [](char C) { return llvm::isAlnum(C); }));
 }
 
+// "-name:value" or "-name" style lld-link option that the GNU ld front end
+// of LLD does not accept and must receive through -Xlink=. Only names known
+// to lld-link are matched so that GNU options such as -l:foo.a or -LC:/lib
+// keep their GNU meaning.
+static bool isMSVCDashOption(StringRef V) {
+  if (!V.starts_with("-") || V.starts_with("--"))
+    return false;
+  auto [Name, Value] = V.drop_front().split(':');
+  bool HasValue = Name.size() + 1 < V.size();
+  std::string Lower = Name.lower();
+  // Options that take a value; their colon form never clashes with GNU ld.
+  bool ValueOpt = llvm::StringSwitch<bool>(Lower)
+                      .Cases({"align", "aligncomm", "alternatename", "base",
+                              "debug", "debugtype", "def", "defaultlib",
+                              "delayload", "dependentloadflag", "entry"},
+                             true)
+                      .Cases({"export", "filealign", "force", "functionpadmin",
+                              "guard", "heap", "ignore", "implib", "include",
+                              "incremental", "libpath", "lldmap", "machine"},
+                             true)
+                      .Cases({"manifest", "manifestdependency", "manifestfile",
+                              "manifestinput", "manifestuac", "map", "merge",
+                              "natvis", "nodefaultlib", "opt", "order", "out",
+                              "pdb", "pdbaltpath", "section"},
+                             true)
+                      .Cases({"stack", "stub", "subsystem", "timestamp",
+                              "version", "wholearchive", "winmd",
+                              "largeaddressaware", "dynamicbase", "nxcompat",
+                              "highentropyva", "tsaware", "appcontainer"},
+                             true)
+                      .Default(false);
+  if (HasValue)
+    return ValueOpt;
+  // Flags the GNU front end does not define under the same name.
+  return llvm::StringSwitch<bool>(Lower)
+      .Cases({"debug", "nologo", "release", "fixed", "noentry", "wx",
+              "brepro", "driver", "profile", "lldignoreenv"},
+             true)
+      .Cases({"integritycheck", "safeseh", "largeaddressaware",
+              "highentropyva", "incremental", "manifest", "cetcompat",
+              "lldmap", "wholearchive"},
+             true)
+      .Default(false);
+}
+
 static const char *getGNUEmulation(const ToolChain &TC, const ArgList &Args) {
   if (Args.hasArg(options::OPT_marm64x))
     return "arm64xpe";
@@ -493,11 +538,12 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
             (Lib.ends_with_insensitive(".lib") ? "-l:" : "-l") + Lib));
         continue;
       }
-      // Pass GNU options through; wrap MSVC "/opt" values for lld-link.
+      // Pass GNU options through; wrap MSVC "/opt" and "-opt:" values for
+      // lld-link.
       ArgStringList Rendered;
       A.renderAsInput(Args, Rendered);
       for (const char *V : Rendered)
-        CmdArgs.push_back(isMSVCSlashOption(V)
+        CmdArgs.push_back(isMSVCSlashOption(V) || isMSVCDashOption(V)
                               ? Args.MakeArgString(Twine("-Xlink=") + V)
                               : V);
       continue;
