@@ -72,7 +72,10 @@ foreach ($t in $msvc) {
 
     Step "$t builtins" {
         Need (Join-Path $rt "clang_rt.builtins.lib")
-        if ($LASTEXITCODE -eq 0) {
+        if ($LASTEXITCODE -eq 0 -and $t -match "^arm64ec") {
+            # No ARM64EC CRT in the xwin sysroot: compile only.
+            clang --target=$t -O2 -c hello.c -o "b_$tag.obj"
+        } elseif ($LASTEXITCODE -eq 0) {
             clang --target=$t -rtlib=compiler-rt -O2 hello.c -o "b_$tag.exe"
             if ($? -and $run) { & ".\b_$tag.exe" }
         }
