@@ -534,6 +534,11 @@ public:
 
   // For any checks or cleanups at the end of parsing.
   virtual void onEndOfFile() {}
+
+  /// Save or restore the target state that MASM PUSHCONTEXT ASSUMES and
+  /// POPCONTEXT ASSUMES cover.
+  virtual void pushMasmAssumptions() {}
+  virtual void popMasmAssumptions() {}
 };
 
 } // end namespace llvm

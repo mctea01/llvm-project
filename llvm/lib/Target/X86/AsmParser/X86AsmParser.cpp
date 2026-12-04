@@ -1204,7 +1204,17 @@ private:
   /// MASM "assume reg:ptr type": the type of the data a general purpose
   /// register points to, used for "[reg].field" and to size "[reg]".
   DenseMap<unsigned, std::string> MasmAssumedTypes;
+  SmallVector<DenseMap<unsigned, std::string>, 2> MasmAssumeStack;
   bool parseDirectiveMasmAssume(SMLoc Loc);
+  void pushMasmAssumptions() override {
+    MasmAssumeStack.push_back(MasmAssumedTypes);
+  }
+  void popMasmAssumptions() override {
+    if (MasmAssumeStack.empty())
+      return;
+    MasmAssumedTypes = std::move(MasmAssumeStack.back());
+    MasmAssumeStack.pop_back();
+  }
   unsigned IdentifyIntelInlineAsmOperator(StringRef Name);
   unsigned ParseIntelInlineAsmOperator(unsigned OpKind);
   unsigned IdentifyMasmOperator(StringRef Name);
