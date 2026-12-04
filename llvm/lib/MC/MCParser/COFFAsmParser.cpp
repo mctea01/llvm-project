@@ -511,12 +511,11 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
     // ELF form: .section name, "flags", @type [, entsize] [, group, comdat]
     // A name mapped from ELF always uses ELF flag semantics.
     bool ELFForm =
-        GNUCompat &&
-        (!MappedName.empty() ||
-         FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
-         (getLexer().is(AsmToken::Comma) &&
-          (getLexer().peekTok().is(AsmToken::At) ||
-           getLexer().peekTok().is(AsmToken::Percent))));
+        GNUCompat && (!MappedName.empty() ||
+                      FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
+                      (getLexer().is(AsmToken::Comma) &&
+                       (getLexer().peekTok().is(AsmToken::At) ||
+                        getLexer().peekTok().is(AsmToken::Percent))));
     if (ELFForm) {
       // Without an explicit @type, keep the storage class implied by the
       // name (e.g. .bss.* is zero-fill).
