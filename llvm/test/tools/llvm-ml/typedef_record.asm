@@ -5,6 +5,8 @@ PBYTE typedef ptr byte
 SBYTE_T typedef sbyte
 
 COLOR record red:3, green:3=5, blue:2
+FLAGS record fa:1=1, fb:7
+FLAGS_T typedef FLAGS
 
 .data
 ; CHECK-LABEL: t1:
@@ -22,6 +24,10 @@ c1 COLOR <1, 2, 3>
 ; CHECK-LABEL: c2:
 ; CHECK-NEXT: .byte 20
 c2 COLOR <>
+; A TYPEDEF of a record uses that record, not another of the same size.
+; CHECK-LABEL: f1:
+; CHECK-NEXT: .byte 128
+f1 FLAGS_T <>
 ; CHECK-LABEL: tb:
 ; CHECK-NEXT: .quad 1
 ; CHECK-NEXT: .zero 2
