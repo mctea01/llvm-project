@@ -8338,12 +8338,15 @@ bool MasmParser::parseMasmOperator(StringRef Op, SMLoc OpLoc,
   if (L == "offset" || L == "short") {
     return parsePrimaryExpr(Res, EndLoc, nullptr);
   }
-  if (L == "imagerel" || L == "sectionrel") {
+  if (L == "imagerel" || L == "sectionrel" || L == "seg") {
     const MCExpr *E;
     if (parsePrimaryExpr(E, EndLoc, nullptr))
       return true;
+    // SEG: COFF has no segments; the index of the symbol's section stands in.
     std::optional<uint32_t> Spec =
-        MAI.getSpecifierForName(L == "imagerel" ? "IMGREL" : "SECREL32");
+        MAI.getSpecifierForName(L == "imagerel" ? "IMGREL"
+                                : L == "seg"    ? "SECIDX"
+                                                : "SECREL32");
     if (!Spec)
       return Error(OpLoc, "'" + Op + "' is not supported on this target");
     const MCExpr *Addend = nullptr;
@@ -8358,7 +8361,7 @@ bool MasmParser::parseMasmOperator(StringRef Op, SMLoc OpLoc,
     if (!SRE)
       return Error(OpLoc, "'" + Op + "' requires a symbol operand");
     Res = MCSymbolRefExpr::create(&SRE->getSymbol(), *Spec, Ctx, OpLoc);
-    if (Addend)
+    if (Addend && L != "seg")
       Res = MCBinaryExpr::createAdd(Res, Addend, Ctx);
     return false;
   }

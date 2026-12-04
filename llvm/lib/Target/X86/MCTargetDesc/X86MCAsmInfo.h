@@ -80,6 +80,7 @@ using Specifier = uint16_t;
 enum {
   S_None,
   S_COFF_SECREL,
+  S_COFF_SECIDX,
 
   S_ABS8 = MCSymbolRefExpr::FirstTargetSpecifier,
   S_DTPOFF,

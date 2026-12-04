@@ -87,6 +87,12 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       return COFF::IMAGE_REL_AMD64_ADDR32;
     case FK_Data_8:
       return COFF::IMAGE_REL_AMD64_ADDR64;
+    case FK_Data_2:
+      if (Spec != X86::S_COFF_SECIDX) {
+        Ctx.reportError(Fixup.getLoc(), "unsupported relocation type");
+        return COFF::IMAGE_REL_AMD64_ADDR32;
+      }
+      [[fallthrough]];
     case FK_SecRel_2:
       return COFF::IMAGE_REL_AMD64_SECTION;
     case FK_SecRel_4:
@@ -111,6 +117,12 @@ unsigned X86WinCOFFObjectWriter::getRelocType(MCContext &Ctx,
       if (Spec == X86::S_COFF_SECREL)
         return COFF::IMAGE_REL_I386_SECREL;
       return COFF::IMAGE_REL_I386_DIR32;
+    case FK_Data_2:
+      if (Spec != X86::S_COFF_SECIDX) {
+        Ctx.reportError(Fixup.getLoc(), "unsupported relocation type");
+        return COFF::IMAGE_REL_I386_DIR32;
+      }
+      [[fallthrough]];
     case FK_SecRel_2:
       return COFF::IMAGE_REL_I386_SECTION;
     case FK_SecRel_4:

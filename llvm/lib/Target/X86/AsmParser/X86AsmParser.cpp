@@ -461,7 +461,18 @@ private:
     SMLoc OffsetOperatorLoc;
     AsmTypeInfo CurType;
 
+    // MASM: "sym1 - sym2" is a difference of two addresses.
+    MCContext *DiffCtx = nullptr;
+    bool SymDifference = false;
+
     bool setSymRef(const MCExpr *Val, StringRef ID, StringRef &ErrMsg) {
+      if (Sym && DiffCtx && State == IES_MINUS && !SymDifference) {
+        Sym = MCBinaryExpr::createSub(Sym, Val, *DiffCtx);
+        SymDifference = true;
+        // The difference is a constant, not a memory reference.
+        MemExpr = BracketUsed;
+        return false;
+      }
       if (Sym) {
         ErrMsg = "cannot use more than one symbol in memory operand";
         return true;
@@ -473,6 +484,8 @@ private:
 
   public:
     IntelExprStateMachine() = default;
+
+    void enableSymbolDifferences(MCContext &Ctx) { DiffCtx = &Ctx; }
 
     void addImm(int64_t imm) { Imm += imm; }
     short getBracCount() const { return BracCount; }
@@ -874,7 +887,8 @@ private:
       case IES_LPAREN:
         if (setSymRef(SymRef, SymRefName, ErrMsg))
           return true;
-        MemExpr = true;
+        if (!SymDifference)
+          MemExpr = true;
         State = IES_INTEGER;
         IC.pushOperand(IC_IMM);
         if (ParsingMSInlineAsm)
@@ -1116,6 +1130,12 @@ private:
       default:
         ErrMsg = "unexpected offset operator expression";
         return true;
+      case IES_MINUS:
+        if (!DiffCtx || !OffsetOperator) {
+          ErrMsg = "unexpected offset operator expression";
+          return true;
+        }
+        [[fallthrough]];
       case IES_PLUS:
       case IES_INIT:
       case IES_LBRAC:
@@ -1140,6 +1160,7 @@ private:
       default:
         State = IES_ERROR;
         break;
+      case IES_INIT:
       case IES_LPAREN:
         setTypeInfo(Info);
         State = IES_CAST;
@@ -1905,9 +1926,11 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
       return Error(SMLoc::getFromPointer(Name.data()), ErrMsg);
   } else if (getParser().isParsingMasm() &&
              (Name.equals_insensitive("imagerel") ||
-              Name.equals_insensitive("sectionrel"))) {
+              Name.equals_insensitive("sectionrel") ||
+              Name.equals_insensitive("seg"))) {
     // MASM IMAGEREL/SECTIONREL: an immediate relocated relative to the image
-    // base or to the containing section, like OFFSET.
+    // base or to the containing section, like OFFSET. SEG yields the index
+    // of the section holding the symbol, which COFF calls its segment.
     SMLoc OffsetLoc = getTok().getLoc();
     const MCExpr *Val = nullptr;
     StringRef ID;
@@ -1920,6 +1943,8 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
         Val = MCSymbolRefExpr::create(&SRE->getSymbol(),
                                       Name.equals_insensitive("imagerel")
                                           ? MCSymbolRefExpr::VK_COFF_IMGREL32
+                                      : Name.equals_insensitive("seg")
+                                          ? uint16_t(X86::S_COFF_SECIDX)
                                           : uint16_t(X86::S_COFF_SECREL),
                                       getContext());
     }
@@ -2625,6 +2650,8 @@ bool X86AsmParser::ParseMasmOperator(unsigned OpKind, int64_t &Val) {
 
   if (!Val) {
     IntelExprStateMachine SM;
+    if (Parser.isParsingMasm() && !isParsingMSInlineAsm())
+      SM.enableSymbolDifferences(getContext());
     SMLoc End, Start = Parser.getTok().getLoc();
     if (ParseIntelExpression(SM, End))
       return true;
@@ -2670,8 +2697,12 @@ bool X86AsmParser::ParseIntelMemoryOperandSize(unsigned &Size,
                .Case("zmmword", 512)
                .Default(0);
     if (!Size) {
+      // A structure type is a cast handled by the expression parser, so
+      // that "S PTR [reg].field" can find the field.
       AsmTypeInfo Info;
-      if (!getParser().lookUpType(getTok().getString(), Info))
+      AsmFieldInfo FI;
+      if (!getParser().lookUpType(getTok().getString(), Info) &&
+          getParser().lookUpField(Info.Name, FI))
         switch (Info.Size) {
         case 1:
         case 2:
@@ -2797,6 +2828,8 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
 
   // Immediates and Memory
   IntelExprStateMachine SM;
+  if (Parser.isParsingMasm() && !isParsingMSInlineAsm())
+    SM.enableSymbolDifferences(getContext());
   if (ParseIntelExpression(SM, End))
     return true;
 
