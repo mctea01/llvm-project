@@ -9575,8 +9575,8 @@ bool MasmParser::parseDirectiveExit(SMLoc Loc) {
   }
   if (!Value.empty())
     Text += "mov eax, " + Value.str() + "\n";
+  // Inside a procedure, the RET gets the procedure's epilogue.
   Text += "ret\n";
-  ++RawRetCount;
   return emitHLLText(Loc, Text);
 }
 
@@ -10892,8 +10892,8 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
   static const char *const R8[] = {"cl", "dl", "r8b", "r9b"};
   size_t NumArgs = Args.size();
   // Keep RSP 16-byte aligned at the CALL. Inside a procedure, RSP is
-  // 8 mod 16 at entry; a generated frame realigns it, otherwise each pushed
-  // USES register moves it by 8.
+  // 8 mod 16 at entry; a generated frame realigns it, otherwise the pushed
+  // USES registers move it by their width.
   unsigned Pad = 0;
   if (!ProcStack.empty()) {
     const ProcInfo &P = ProcStack.back();
@@ -10903,7 +10903,7 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
       return Error(Loc, "'invoke' in a FRAME procedure requires a frame "
                         "pointer; give the procedure a parameter or a LOCAL");
     if (!P.HasFrame)
-      Pad = (8 + (OptionPrologue == "none" ? 0 : usesBytes(P))) % 16;
+      Pad = (24 - (OptionPrologue == "none" ? 0 : usesBytes(P)) % 16) % 16;
   }
   unsigned Stack = alignTo(std::max<size_t>(4, NumArgs) * 8, 16) + Pad;
   Text += "sub rsp, " + std::to_string(Stack) + "t\n";

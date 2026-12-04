@@ -37,4 +37,29 @@ main proc
   invoke f, bytes[1]
   ret
 main endp
+
+g proto
+; A 2-byte USES push leaves RSP at 6 mod 16, so the call needs 38 bytes.
+; CHECK-LABEL: w16:
+; CHECK: push bx
+; CHECK-NEXT: sub rsp, 38
+; CHECK-NEXT: call g
+; CHECK-NEXT: add rsp, 38
+w16 proc uses bx
+  invoke g
+  ret
+w16 endp
+
+; .EXIT inside a procedure returns through the epilogue.
+; CHECK-LABEL: ex:
+; CHECK: sub rsp, 16
+; CHECK: mov eax, 0
+; CHECK-NEXT: mov rsp, rbp
+; CHECK-NEXT: pop rbp
+; CHECK-NEXT: ret
+ex proc
+  local x:qword
+  mov x, rax
+  .exit 0
+ex endp
 end
