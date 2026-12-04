@@ -16,6 +16,12 @@ m proc
   ret
 m endp
 
+nf proc frame
+; CHECK: :[[# @LINE + 1]]:3: error: 'invoke' in a FRAME procedure requires a frame pointer
+  invoke sf, addr s
+  ret
+nf endp
+
 ; CHECK: :[[# @LINE + 1]]:13: error: register 'eax' cannot be saved by USES
 p proc uses eax
 end

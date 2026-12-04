@@ -10558,8 +10558,13 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
   unsigned Pad = 0;
   if (!ProcStack.empty()) {
     const ProcInfo &P = ProcStack.back();
+    // The unwind data of a FRAME procedure describes only its prologue; a
+    // body-time RSP adjustment is unwindable only relative to RBP.
+    if (P.Framed && !P.HasFrame && OptionPrologue.empty())
+      return Error(Loc, "'invoke' in a FRAME procedure requires a frame "
+                        "pointer; give the procedure a parameter or a LOCAL");
     if (!P.HasFrame)
-      Pad = (8 + (OptionPrologue == "none" ? 0 : 8 * P.Uses.size())) % 16;
+      Pad = (8 + (OptionPrologue == "none" ? 0 : usesBytes(P))) % 16;
   }
   unsigned Stack = alignTo(std::max<size_t>(4, NumArgs) * 8, 16) + Pad;
   Text += "sub rsp, " + std::to_string(Stack) + "t\n";
