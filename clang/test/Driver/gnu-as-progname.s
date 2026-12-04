@@ -22,6 +22,13 @@
 // DEF-SAME: "-o" "a.out"
 // DEF-SAME: "-"
 
+// Joined -o is honored and no default a.out is added.
+// RUN: %t/x86_64-pc-windows-msvc-as -o%t/joined.obj %s -### 2>&1 \
+// RUN:   | FileCheck --check-prefix=JOINED %s
+// JOINED: "-cc1as"
+// JOINED-SAME: "-o" "{{.*}}joined.obj"
+// JOINED-NOT: a.out
+
 // --defsym and debug options are mapped.
 // RUN: %t/x86_64-pc-windows-msvc-as --defsym FOO=1 --gdwarf-5 -o %t/out.obj %s -### 2>&1 \
 // RUN:   | FileCheck --check-prefix=MAP %s
