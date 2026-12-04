@@ -33,4 +33,15 @@ string_test ENDP
 % echo t1 t2 t3 t4 t5 t6
 ; ECHO: bcd def xybcd ell qell xbcd7raw
 
+; Numeric results stay decimal under another radix.
+.code
+.radix 16
+; CHECK-LABEL: radix_fn:
+; CHECK-NEXT: mov eax, 10
+; CHECK-NEXT: mov eax, 12
+radix_fn:
+  mov eax, @SizeStr(<abcdefghij>)
+  mov eax, @InStr(1, <abcdefghijkl>, <l>)
+.radix 10
+
 end

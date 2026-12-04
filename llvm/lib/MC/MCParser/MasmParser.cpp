@@ -623,6 +623,11 @@ private:
   /// either the EndOfStatement or EOF.
   StringRef parseStringToEndOfStatement() override;
 
+  /// Collect the rest of the statement as text, following text macro
+  /// expansions into their buffers (which parseStringToEndOfStatement stops
+  /// at). Tokens are joined with single spaces where the source had any.
+  std::string parseExpandedText();
+
   bool parseTextItem(std::string &Data);
 
   unsigned getBinOpPrecedence(AsmToken::TokenKind K,
@@ -1399,6 +1404,22 @@ std::string MasmParser::parseStringTo(AsmToken::TokenKind EndTok) {
     Str.append(S.str());
   }
   return Str;
+}
+
+std::string MasmParser::parseExpandedText() {
+  std::string Text;
+  const char *PrevEnd = nullptr;
+  while (getTok().isNot(AsmToken::EndOfStatement) &&
+         getTok().isNot(AsmToken::Eof)) {
+    const AsmToken &Tok = getTok();
+    StringRef Str = Tok.getString();
+    if (!Text.empty() && Tok.getLoc().getPointer() != PrevEnd)
+      Text += ' ';
+    Text += Str;
+    PrevEnd = Str.data() + Str.size();
+    Lex();
+  }
+  return Text;
 }
 
 StringRef MasmParser::parseStringToEndOfStatement() {
@@ -6388,6 +6409,10 @@ bool MasmParser::evaluateBuiltinMacroFunction(BuiltinFunction Function,
   case BI_SIZESTR:
     if (parseStringFunctionArgs(Function, Name, Res))
       return true;
+    // The numeric results are re-lexed under the current radix; mark them
+    // as decimal when that radix is not 10.
+    if (Function != BI_SUBSTR && getLexer().getMasmDefaultRadix() != 10)
+      Res += "t";
     break;
   }
   if (getTok().isNot(AsmToken::RParen))
@@ -6595,12 +6620,16 @@ bool isFullyParenthesized(StringRef S) {
   return false;
 }
 
-// Integer literal such as 0, 42, 0FFh, 101b. Sets IsZero.
-bool isIntegerLiteral(StringRef S, bool &IsZero) {
+// Integer literal such as 0, 42, 0FFh, 101b. Sets IsZero. Radix is the
+// current default radix: above 10, 'b' and 'd' are digits, not suffixes.
+bool isIntegerLiteral(StringRef S, bool &IsZero, unsigned Radix) {
   if (S.empty() || !isDigit(S.front()) || !llvm::all_of(S, isAlnum))
     return false;
   StringRef Digits = S;
-  if (isAlpha(Digits.back()))
+  char Last = toLower(Digits.back());
+  bool IsSuffix = Last == 'h' || Last == 'o' || Last == 'q' || Last == 'y' ||
+                  Last == 't' || (Radix <= 10 && (Last == 'b' || Last == 'd'));
+  if (IsSuffix)
     Digits = Digits.drop_back();
   IsZero = llvm::all_of(Digits, [](char C) { return C == '0'; });
   return true;
@@ -6640,6 +6669,7 @@ StringRef invertCondCode(StringRef CC) {
 /// SDWORD, SQWORD), either by declaration or through "sdword ptr" etc.
 bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
                                  StringRef Target, SMLoc Loc, raw_ostream &OS) {
+  const unsigned Radix = getLexer().getMasmDefaultRadix();
   Cond = Cond.trim();
   if (Cond.empty())
     return Error(Loc, "expected condition");
@@ -6762,7 +6792,8 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
       CC = "nz";
     } else {
       bool Zero;
-      if (isIntegerLiteral(LHS, Zero) && !isIntegerLiteral(RHS, Zero)) {
+      if (isIntegerLiteral(LHS, Zero, Radix) &&
+          !isIntegerLiteral(RHS, Zero, Radix)) {
         // cmp needs the immediate on the right: mirror the relation.
         std::swap(LHS, RHS);
         Op = StringSwitch<StringRef>(Op)
@@ -6792,7 +6823,7 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
              .Default("");
     if (CC.empty()) {
       bool Zero;
-      if (isIntegerLiteral(Cond, Zero)) {
+      if (isIntegerLiteral(Cond, Zero, Radix)) {
         // Constant condition: an unconditional jump or nothing.
         if (Zero != JumpIfTrue)
           OS << "jmp " << Target << "\n";
@@ -6832,7 +6863,7 @@ bool MasmParser::parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
         getTok().getIdentifier().equals_insensitive(".if")) {
       Lex();
       HasIf = true;
-      Cond = parseStringToEndOfStatement().trim().str();
+      Cond = StringRef(parseExpandedText()).trim().str();
       if (Cond.empty())
         return TokError("expected condition after '.if'");
     }
@@ -6841,12 +6872,12 @@ bool MasmParser::parseDirectiveHLL(DirectiveKind DirKind, StringRef IDVal,
   case DK_HLL_ELSEIF:
   case DK_HLL_WHILE:
   case DK_HLL_UNTIL:
-    Cond = parseStringToEndOfStatement().trim().str();
+    Cond = StringRef(parseExpandedText()).trim().str();
     if (Cond.empty())
       return TokError("expected condition in '" + IDVal + "' directive");
     break;
   case DK_HLL_UNTILCXZ:
-    Cond = parseStringToEndOfStatement().trim().str();
+    Cond = StringRef(parseExpandedText()).trim().str();
     break;
   default:
     break;

@@ -161,4 +161,29 @@ names_test PROC
   ret
 names_test ENDP
 
+; A text macro as the leading operand of a condition.
+reg_tm textequ <eax>
+; CHECK-LABEL: textmacro_test:
+; CHECK: cmp eax, 1
+; CHECK-NEXT: jne
+textmacro_test PROC
+  .if reg_tm == 1
+    nop
+  .endif
+  ret
+textmacro_test ENDP
+
+; Under .radix 16, 0A is a nonzero constant: the body is always executed.
+.radix 16
+; CHECK-LABEL: radix_test:
+; CHECK-NOT: jmp
+; CHECK: int3
+radix_test PROC
+  .if 0A
+    int3
+  .endif
+  ret
+radix_test ENDP
+.radix 10
+
 end
