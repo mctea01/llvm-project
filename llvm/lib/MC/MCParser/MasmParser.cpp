@@ -628,6 +628,11 @@ private:
   /// at). Tokens are joined with single spaces where the source had any.
   std::string parseExpandedText();
 
+  /// Evaluate Text as a constant if it only uses integer literals, numeric
+  /// EQU constants and arithmetic operators. Never creates symbols or
+  /// reports errors; returns false when Text is not such a constant.
+  bool tryEvaluateConstant(StringRef Text, int64_t &Value);
+
   bool parseTextItem(std::string &Data);
 
   unsigned getBinOpPrecedence(AsmToken::TokenKind K,
@@ -1404,6 +1409,148 @@ std::string MasmParser::parseStringTo(AsmToken::TokenKind EndTok) {
     Str.append(S.str());
   }
   return Str;
+}
+
+bool MasmParser::tryEvaluateConstant(StringRef Text, int64_t &Value) {
+  AsmLexer L(MAI);
+  L.setLexMasmIntegers(true);
+  L.useMasmDefaultRadix(true);
+  L.setMasmDefaultRadix(getLexer().getMasmDefaultRadix());
+  L.setLexMasmHexFloats(true);
+  L.setLexMasmStrings(true);
+  L.setBuffer(Text);
+  SmallVector<AsmToken, 16> Toks;
+  for (L.Lex(); L.isNot(AsmToken::EndOfStatement) && L.isNot(AsmToken::Eof);
+       L.Lex()) {
+    if (L.is(AsmToken::Error))
+      return false;
+    Toks.push_back(L.getTok());
+  }
+  if (Toks.empty())
+    return false;
+
+  size_t Pos = 0;
+  auto Peek = [&]() -> const AsmToken * {
+    return Pos < Toks.size() ? &Toks[Pos] : nullptr;
+  };
+  auto IsWord = [&](StringRef W) {
+    const AsmToken *T = Peek();
+    return T && T->is(AsmToken::Identifier) &&
+           T->getString().equals_insensitive(W);
+  };
+  // Precedence climbing over MASM operators (lowest first).
+  std::function<bool(unsigned, int64_t &)> Parse;
+  std::function<bool(int64_t &)> Primary = [&](int64_t &V) -> bool {
+    const AsmToken *T = Peek();
+    if (!T)
+      return false;
+    if (T->is(AsmToken::Integer)) {
+      V = T->getIntVal();
+      ++Pos;
+      return true;
+    }
+    if (T->is(AsmToken::LParen)) {
+      ++Pos;
+      if (!Parse(0, V) || !Peek() || Peek()->isNot(AsmToken::RParen))
+        return false;
+      ++Pos;
+      return true;
+    }
+    if (T->is(AsmToken::Minus) || T->is(AsmToken::Plus) ||
+        T->is(AsmToken::Tilde) || IsWord("not")) {
+      bool Neg = T->is(AsmToken::Minus);
+      bool Not = T->is(AsmToken::Tilde) || T->is(AsmToken::Identifier);
+      ++Pos;
+      if (!Primary(V))
+        return false;
+      V = Neg ? -V : Not ? ~V : V;
+      return true;
+    }
+    if (T->is(AsmToken::Identifier)) {
+      MCSymbol *Sym = getContext().lookupSymbol(T->getString());
+      if (!Sym || !Sym->isVariable())
+        return false;
+      if (!Sym->getVariableValue()->evaluateAsAbsolute(V))
+        return false;
+      ++Pos;
+      return true;
+    }
+    return false;
+  };
+  // Levels: 0 or/xor, 1 and, 2 shl/shr, 3 +/-, 4 * / mod.
+  Parse = [&](unsigned Level, int64_t &V) -> bool {
+    if (Level > 4)
+      return Primary(V);
+    if (!Parse(Level + 1, V))
+      return false;
+    while (const AsmToken *T = Peek()) {
+      int Op = 0;
+      if (Level == 0 && (IsWord("or") || T->is(AsmToken::Pipe)))
+        Op = '|';
+      else if (Level == 0 && (IsWord("xor") || T->is(AsmToken::Caret)))
+        Op = '^';
+      else if (Level == 1 && (IsWord("and") || T->is(AsmToken::Amp)))
+        Op = '&';
+      else if (Level == 2 && IsWord("shl"))
+        Op = '<';
+      else if (Level == 2 && IsWord("shr"))
+        Op = '>';
+      else if (Level == 3 && T->is(AsmToken::Plus))
+        Op = '+';
+      else if (Level == 3 && T->is(AsmToken::Minus))
+        Op = '-';
+      else if (Level == 4 && T->is(AsmToken::Star))
+        Op = '*';
+      else if (Level == 4 && T->is(AsmToken::Slash))
+        Op = '/';
+      else if (Level == 4 && IsWord("mod"))
+        Op = '%';
+      if (!Op)
+        break;
+      ++Pos;
+      int64_t R;
+      if (!Parse(Level + 1, R))
+        return false;
+      switch (Op) {
+      case '|':
+        V |= R;
+        break;
+      case '^':
+        V ^= R;
+        break;
+      case '&':
+        V &= R;
+        break;
+      case '<':
+        V = R >= 64 ? 0 : int64_t(uint64_t(V) << R);
+        break;
+      case '>':
+        V = R >= 64 ? 0 : int64_t(uint64_t(V) >> R);
+        break;
+      case '+':
+        V += R;
+        break;
+      case '-':
+        V -= R;
+        break;
+      case '*':
+        V *= R;
+        break;
+      case '/':
+      case '%':
+        if (R == 0)
+          return false;
+        V = Op == '/' ? V / R : V % R;
+        break;
+      }
+    }
+    return true;
+  };
+  int64_t V;
+  if (!Parse(0, V) || Pos != Toks.size())
+    return false;
+  Value = V;
+  return true;
 }
 
 std::string MasmParser::parseExpandedText() {
@@ -6620,21 +6767,6 @@ bool isFullyParenthesized(StringRef S) {
   return false;
 }
 
-// Integer literal such as 0, 42, 0FFh, 101b. Sets IsZero. Radix is the
-// current default radix: above 10, 'b' and 'd' are digits, not suffixes.
-bool isIntegerLiteral(StringRef S, bool &IsZero, unsigned Radix) {
-  if (S.empty() || !isDigit(S.front()) || !llvm::all_of(S, isAlnum))
-    return false;
-  StringRef Digits = S;
-  char Last = toLower(Digits.back());
-  bool IsSuffix = Last == 'h' || Last == 'o' || Last == 'q' || Last == 'y' ||
-                  Last == 't' || (Radix <= 10 && (Last == 'b' || Last == 'd'));
-  if (IsSuffix)
-    Digits = Digits.drop_back();
-  IsZero = llvm::all_of(Digits, [](char C) { return C == '0'; });
-  return true;
-}
-
 StringRef invertCondCode(StringRef CC) {
   return StringSwitch<StringRef>(CC)
       .Case("e", "ne")
@@ -6791,9 +6923,40 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
       OS << "test " << LHS << ", " << RHS << "\n";
       CC = "nz";
     } else {
-      bool Zero;
-      if (isIntegerLiteral(LHS, Zero, Radix) &&
-          !isIntegerLiteral(RHS, Zero, Radix)) {
+      int64_t LV, RV;
+      bool LConst = tryEvaluateConstant(LHS, LV);
+      bool RConst = tryEvaluateConstant(RHS, RV);
+      if (LConst && RConst) {
+        // Both sides are constants: fold the comparison.
+        bool Result;
+        if (Op == "==")
+          Result = LV == RV;
+        else if (Op == "!=")
+          Result = LV != RV;
+        else if (Signed)
+          Result = Op == "<"    ? LV < RV
+                   : Op == "<=" ? LV <= RV
+                   : Op == ">"  ? LV > RV
+                                : LV >= RV;
+        else
+          Result = Op == "<"    ? uint64_t(LV) < uint64_t(RV)
+                   : Op == "<=" ? uint64_t(LV) <= uint64_t(RV)
+                   : Op == ">"  ? uint64_t(LV) > uint64_t(RV)
+                                : uint64_t(LV) >= uint64_t(RV);
+        if (Result == JumpIfTrue)
+          OS << "jmp " << Target << "\n";
+        return false;
+      }
+      // Spell folded constants as decimal literals for the instruction.
+      if (LConst) {
+        LHSText = std::to_string(LV) + (Radix != 10 ? "t" : "");
+        LHS = LHSText;
+      }
+      if (RConst) {
+        RHSText = std::to_string(RV) + (Radix != 10 ? "t" : "");
+        RHS = RHSText;
+      }
+      if (LConst && !RConst) {
         // cmp needs the immediate on the right: mirror the relation.
         std::swap(LHS, RHS);
         Op = StringSwitch<StringRef>(Op)
@@ -6822,9 +6985,10 @@ bool MasmParser::emitHLLCondJump(StringRef Cond, bool JumpIfTrue,
              .Case("parity?", "p")
              .Default("");
     if (CC.empty()) {
-      bool Zero;
-      if (isIntegerLiteral(Cond, Zero, Radix)) {
+      int64_t CV;
+      if (tryEvaluateConstant(Cond, CV)) {
         // Constant condition: an unconditional jump or nothing.
+        bool Zero = CV == 0;
         if (Zero != JumpIfTrue)
           OS << "jmp " << Target << "\n";
         return false;
