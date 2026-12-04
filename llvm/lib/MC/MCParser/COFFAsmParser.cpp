@@ -440,12 +440,12 @@ static bool mapELFSectionName(StringRef Name, std::string &Out,
 
 // ELF section flags: a (alloc), w (write), x (exec) plus ELF-only letters.
 static unsigned convertELFSectionFlags(StringRef FlagsStr, bool NoBits) {
-  if (FlagsStr.contains('x'))
-    return COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
-           COFF::IMAGE_SCN_MEM_READ;
   unsigned F = COFF::IMAGE_SCN_MEM_READ;
-  F |= NoBits ? COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA
-              : COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
+  if (FlagsStr.contains('x'))
+    F |= COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE;
+  else
+    F |= NoBits ? COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA
+                : COFF::IMAGE_SCN_CNT_INITIALIZED_DATA;
   if (FlagsStr.contains('w') || NoBits)
     F |= COFF::IMAGE_SCN_MEM_WRITE;
   return F;
