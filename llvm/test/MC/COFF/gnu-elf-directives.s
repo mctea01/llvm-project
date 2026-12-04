@@ -34,6 +34,12 @@ zero:   .zero   8
         .section .data.rel.ro,"aw",@progbits
 relro:  .quad   func
 
+        .section .rodata.plain,"a"
+plain:  .long   3
+
+        .section .bss.notype,"aw"
+notype: .zero   4
+
         .section .patch,"awx",@progbits
 patch:  ret
 
@@ -57,6 +63,11 @@ patch:  ret
 // CHECK:      Name: .bss$zero
 // CHECK:        IMAGE_SCN_CNT_UNINITIALIZED_DATA
 // CHECK:      Name: .rdata$rel.ro
+// CHECK:      Name: .rdata$plain
+// CHECK:        IMAGE_SCN_CNT_INITIALIZED_DATA
+// CHECK-NOT:    IMAGE_SCN_MEM_WRITE
+// CHECK:      Name: .bss$notype
+// CHECK:        IMAGE_SCN_CNT_UNINITIALIZED_DATA
 // CHECK:      Name: .patch
 // CHECK:        IMAGE_SCN_CNT_CODE
 // CHECK:        IMAGE_SCN_MEM_EXECUTE
