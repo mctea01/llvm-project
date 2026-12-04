@@ -3,6 +3,7 @@
 .data
 sv sdword -1
 uv dword 1
+sbyte_count dword 0
 
 .code
 
@@ -140,5 +141,24 @@ macro_test PROC
 ; CHECK-NEXT: [[END6]]:
   ret
 macro_test ENDP
+
+; Brackets must not hide a signed symbol, and names that merely start with
+; a signed type keep their spelling.
+names_test PROC
+; CHECK-LABEL: names_test:
+  .if [sv] < 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rip + sv], 0
+; CHECK-NEXT: jge [[END7:@C[0-9A-F]+]]
+; CHECK-NEXT: nop
+; CHECK-NEXT: [[END7]]:
+  .if sbyte_count == 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rip + sbyte_count], 0
+; CHECK-NEXT: jne [[END8:@C[0-9A-F]+]]
+  ret
+names_test ENDP
 
 end
