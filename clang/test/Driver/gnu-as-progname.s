@@ -1,0 +1,55 @@
+// clang invoked as "as" or "<triple>-as" behaves like a GNU assembler.
+// REQUIRES: x86-registered-target
+// UNSUPPORTED: system-windows
+// UNSUPPORTED: llvm-driver
+
+// RUN: rm -rf %t && mkdir -p %t
+// RUN: ln -s %clang %t/as
+// RUN: ln -s %clang %t/x86_64-pc-windows-msvc-as
+
+// RUN: %t/x86_64-pc-windows-msvc-as --64 -Qy --noexecstack -o %t/out.obj %s -### 2>&1 \
+// RUN:   | FileCheck --check-prefix=CMD %s
+// CMD: "-cc1as"
+// CMD-SAME: "-triple" "x86_64-pc-windows-msvc
+// CMD-SAME: "-filetype" "obj"
+// CMD-SAME: "-o" "{{.*}}out.obj"
+// CMD-NOT: Qy
+// CMD-NOT: noexecstack
+
+// Default output is a.out and the default input is stdin.
+// RUN: %t/x86_64-pc-windows-msvc-as -### 2>&1 < %s | FileCheck --check-prefix=DEF %s
+// DEF: "-cc1as"
+// DEF-SAME: "-o" "a.out"
+// DEF-SAME: "-"
+
+// --defsym and debug options are mapped.
+// RUN: %t/x86_64-pc-windows-msvc-as --defsym FOO=1 --gdwarf-5 -o %t/out.obj %s -### 2>&1 \
+// RUN:   | FileCheck --check-prefix=MAP %s
+// MAP: "-cc1as"
+// MAP-SAME: "-dwarf-version=5"
+// MAP-SAME: "{{-?}}-defsym" "FOO=1"
+
+// GNU style source for Linux assembles into a COFF object.
+// RUN: %t/x86_64-pc-windows-msvc-as --64 -o %t/out.obj %s
+// RUN: llvm-readobj --sections %t/out.obj | FileCheck --check-prefix=OBJ %s
+// OBJ: Format: COFF-x86-64
+// OBJ: Name: .text
+// OBJ: Name: .rdata
+
+// The plain name uses the default target.
+// RUN: %t/as -### -c %s 2>&1 | FileCheck --check-prefix=PLAIN %s
+// PLAIN: "-cc1as"
+
+        .text
+        .globl  answer
+        .type   answer, @function
+answer:
+        movl    $42, %eax
+        ret
+        .size   answer, .-answer
+
+        .section .rodata
+msg:    .asciz  "hello"
+
+        .ident  "test"
+        .section .note.GNU-stack,"",@progbits
