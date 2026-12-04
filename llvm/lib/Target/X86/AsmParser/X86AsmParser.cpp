@@ -2652,6 +2652,50 @@ bool X86AsmParser::ParseMasmOperator(unsigned OpKind, int64_t &Val) {
 
 bool X86AsmParser::ParseIntelMemoryOperandSize(unsigned &Size,
                                                StringRef *SizeStr) {
+  // MASM keywords are case-insensitive, and its signed, floating-point and
+  // TYPEDEF names also select an operand size.
+  if (getParser().isParsingMasm() && getTok().is(AsmToken::Identifier) &&
+      getLexer().peekTok().is(AsmToken::Identifier) &&
+      getLexer().peekTok().getString().equals_insensitive("ptr")) {
+    std::string L = getTok().getString().lower();
+    Size = StringSwitch<unsigned>(L)
+               .Cases({"byte", "sbyte"}, 8)
+               .Cases({"word", "sword"}, 16)
+               .Cases({"dword", "sdword", "real4", "float", "long"}, 32)
+               .Case("fword", 48)
+               .Cases({"qword", "sqword", "real8", "double", "mmword"}, 64)
+               .Cases({"tbyte", "real10", "xword"}, 80)
+               .Cases({"xmmword", "oword"}, 128)
+               .Case("ymmword", 256)
+               .Case("zmmword", 512)
+               .Default(0);
+    if (!Size) {
+      AsmTypeInfo Info;
+      if (!getParser().lookUpType(getTok().getString(), Info))
+        switch (Info.Size) {
+        case 1:
+        case 2:
+        case 4:
+        case 6:
+        case 8:
+        case 10:
+        case 16:
+        case 32:
+        case 64:
+          Size = Info.Size * 8;
+          break;
+        default:
+          break;
+        }
+    }
+    if (Size) {
+      if (SizeStr)
+        *SizeStr = getTok().getString();
+      Lex(); // Eat the type.
+      Lex(); // Eat ptr.
+    }
+    return false;
+  }
   Size = StringSwitch<unsigned>(getTok().getString())
              .Cases({"BYTE", "byte"}, 8)
              .Cases({"WORD", "word"}, 16)

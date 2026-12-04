@@ -1015,6 +1015,7 @@ private:
     MasmLanguage Lang = LANG_NONE;
     std::vector<ProcParam> Params;
     bool Vararg = false;
+    bool Far = false;
   };
   StringMap<ProtoInfo> Protos;
   struct ProcSymbol {
@@ -1034,7 +1035,13 @@ private:
     std::vector<ProcParam> Params;
     StringMap<ProcSymbol> Symbols;
     unsigned ParamBytes = 0;
+    unsigned StackParamBytes = 0; // bytes the callee pops (32-bit)
     unsigned LocalBytes = 0;
+    bool Vararg = false;
+    bool Far = false;
+    // FASTCALL / VECTORCALL parameters passed in registers, spilled to
+    // hidden locals by the prologue: (register, parameter name).
+    std::vector<std::pair<std::string, std::string>> RegParams;
     bool PrologueDone = false;
     bool HasFrame = false;
     std::string PrologueArg;
@@ -2810,6 +2817,12 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   DirKind = (DirKindIt == DirectiveKindMap.end())
                 ? DK_NO_DIRECTIVE
                 : DirKindIt->getValue();
+  // "mnemonic type PTR operand" is an instruction, not a data definition.
+  const bool NextIsTypePtr = afterNextTok.is(AsmToken::Identifier) &&
+                             afterNextTok.getString().equals_insensitive("ptr");
+  if (NextIsTypePtr && DirKind != DK_TYPEDEF && DirKind != DK_LABEL &&
+      DirKind != DK_EQU && DirKind != DK_ASSIGN && DirKind != DK_TEXTEQU)
+    DirKind = DK_NO_DIRECTIVE;
   switch (DirKind) {
   default:
     break;
@@ -2947,14 +2960,13 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
   }
 
   // Data allocation with a TYPEDEF or RECORD type.
-  if (auto RIt = Records.find(nextVal.lower()); RIt != Records.end()) {
+  if (auto RIt = Records.find(nextVal.lower());
+      RIt != Records.end() && !NextIsTypePtr) {
     Lex();
     return parseDirectiveRecordValue(RIt->second, IDVal, IDLoc);
   }
   if (auto TIt = Typedefs.find(nextVal.lower());
-      TIt != Typedefs.end() && TIt->second.Proto.empty() &&
-      !(afterNextTok.is(AsmToken::Identifier) &&
-        afterNextTok.getString().equals_insensitive("ptr"))) {
+      TIt != Typedefs.end() && TIt->second.Proto.empty() && !NextIsTypePtr) {
     MasmType Type = TIt->second;
     Lex();
     return parseDirectiveTypedValue(Type, nextVal, IDVal, IDLoc);
@@ -2962,7 +2974,7 @@ bool MasmParser::parseStatement(ParseStatementInfo &Info,
 
   // Finally, we check if this is allocating a variable with user-defined type.
   auto NextIt = Structs.find(nextVal.lower());
-  if (NextIt != Structs.end()) {
+  if (NextIt != Structs.end() && !NextIsTypePtr) {
     Lex();
     return parseDirectiveNamedStructValue(/*Structure=*/NextIt->getValue(),
                                           nextVal, nextLoc, IDVal);
@@ -8521,9 +8533,12 @@ bool MasmParser::parseOptionalLanguage(MasmLanguage &Lang, bool BeforeColon) {
 
 std::string MasmParser::decorateName(StringRef Name, MasmLanguage Lang,
                                      bool IsProc, unsigned ParamBytes) const {
-  // x64 uses a single calling convention without decoration.
-  if (is64Bit())
+  // x64 has a single calling convention; only VECTORCALL is decorated.
+  if (is64Bit()) {
+    if (Lang == LANG_VECTORCALL && IsProc)
+      return (Name + "@@" + Twine(ParamBytes)).str();
     return Name.str();
+  }
   switch (Lang) {
   case LANG_NONE:
   case LANG_SYSCALL:
@@ -9092,9 +9107,13 @@ bool MasmParser::parseDirectiveExit(SMLoc Loc) {
 //===----------------------------------------------------------------------===//
 
 static bool isCalleeCleanup(int Lang) {
-  // Matches MasmParser::MasmLanguage: STDCALL, PASCAL, FORTRAN, BASIC.
-  return Lang == 3 || Lang == 4 || Lang == 5 || Lang == 6;
+  // Matches MasmParser::MasmLanguage: STDCALL, PASCAL, FORTRAN, BASIC,
+  // FASTCALL and VECTORCALL.
+  return Lang >= 3 && Lang <= 8;
 }
+
+// 32-bit FASTCALL and VECTORCALL pass leading arguments in registers.
+static bool isRegisterConvention(int Lang) { return Lang == 7 || Lang == 8; }
 
 static std::string ptrTypeText(StringRef TypeName, bool IsStruct,
                                StringRef Mem) {
@@ -9159,8 +9178,12 @@ bool MasmParser::parseDirectiveProto(StringRef Name, SMLoc NameLoc) {
     StringRef W = getTok().getString();
     if (W.equals_insensitive("near") || W.equals_insensitive("near32"))
       Lex();
-    else if (W.equals_insensitive("far") || W.equals_insensitive("far32"))
-      return TokError("far procedures are not supported");
+    else if (W.equals_insensitive("far") || W.equals_insensitive("far32")) {
+      if (is64Bit())
+        return TokError("far procedures are not supported in 64-bit mode");
+      Proto.Far = true;
+      Lex();
+    }
   }
   parseOptionalLanguage(Proto.Lang, /*BeforeColon=*/true);
   if (parseOptionalToken(AsmToken::Comma))
@@ -9175,7 +9198,7 @@ bool MasmParser::parseDirectiveProto(StringRef Name, SMLoc NameLoc) {
   if (!ParsingTypedefProto) {
     unsigned Bytes = 0;
     for (const ProcParam &P : Proto.Params)
-      Bytes += alignTo(std::max(4u, P.Type.Size), 4);
+      Bytes += is64Bit() ? 8 : alignTo(std::max(4u, P.Type.Size), 4);
     std::string Decorated = decorateName(Name, Proto.Lang, true, Bytes);
     if (Decorated != Name) {
       DecoratedNames[Name.lower()] = Decorated;
@@ -9244,7 +9267,9 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
       Lex();
     } else if (L == "far" || L == "far32") {
       Lex();
-      return Error(WLoc, "far procedure definitions not yet supported");
+      if (is64Bit())
+        return Error(WLoc, "far procedures are not supported in 64-bit mode");
+      P.Far = true;
     } else if (std::optional<MasmLanguage> Lang = parseLanguageName(W)) {
       P.Lang = *Lang;
       Lex();
@@ -9302,13 +9327,26 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
 
   // Parameter layout.
   const bool Is64 = is64Bit();
-  if (!Is64 && (P.Lang == LANG_FASTCALL || P.Lang == LANG_VECTORCALL) &&
-      !P.Params.empty())
-    // Keep the procedure open so that its ENDP still matches.
-    Error(NameLoc, "32-bit register calling conventions are not "
-                   "supported for procedures with parameters");
+  P.Vararg = Vararg;
   const char *FrameReg = Is64 ? "rbp" : "ebp";
-  unsigned Offset = Is64 ? 16 : 8;
+  // A FAR return address also holds CS.
+  unsigned Offset = Is64 ? 16 : P.Far ? 12 : 8;
+  // 32-bit FASTCALL / VECTORCALL: registers for the leading arguments.
+  std::vector<std::string> RegFor(P.Params.size());
+  if (!Is64 && isRegisterConvention(P.Lang) && !Vararg) {
+    static const char *const Regs[3][2] = {
+        {"cl", "dl"}, {"cx", "dx"}, {"ecx", "edx"}};
+    unsigned IntRegs = 0, VecRegs = 0;
+    for (size_t I = 0; I < P.Params.size(); ++I) {
+      const MasmType &T = P.Params[I].Type;
+      if (T.Real) {
+        if (P.Lang == LANG_VECTORCALL && VecRegs < 6)
+          RegFor[I] = "xmm" + std::to_string(VecRegs++);
+      } else if (!T.IsStruct && T.Size <= 4 && IntRegs < 2) {
+        RegFor[I] = Regs[T.Size == 1 ? 0 : T.Size == 2 ? 1 : 2][IntRegs++];
+      }
+    }
+  }
   bool Reverse =
       P.Lang == LANG_PASCAL || P.Lang == LANG_FORTRAN || P.Lang == LANG_BASIC;
   std::vector<size_t> Order(P.Params.size());
@@ -9317,6 +9355,20 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
   for (size_t I : Order) {
     ProcParam &Param = P.Params[I];
     unsigned Slot = Is64 ? 8 : alignTo(std::max(4u, Param.Type.Size), 4);
+    if (!RegFor[I].empty()) {
+      // A register parameter lives in a hidden local of the frame.
+      unsigned Size = Param.Type.Size;
+      P.LocalBytes =
+          alignTo(P.LocalBytes + Size, std::min(std::max(1u, Size), 4u));
+      ProcSymbol S;
+      S.Offset = -int(P.LocalBytes);
+      S.Size = S.ElementSize = Size;
+      S.Replacement = Param.Type.Name;
+      P.Symbols[StringRef(Param.Name).lower()] = S;
+      P.RegParams.push_back({RegFor[I], StringRef(Param.Name).lower()});
+      P.ParamBytes += Slot;
+      continue;
+    }
     if (!Param.Vararg) {
       ProcSymbol S;
       S.Offset = Offset;
@@ -9326,6 +9378,7 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
           ("[" + Twine(FrameReg) + "+" + Twine(Offset) + "t]").str());
       P.Symbols[StringRef(Param.Name).lower()] = S;
       P.ParamBytes += Slot;
+      P.StackParamBytes += Slot;
     } else {
       // VARARG: the parameter names the first variable argument.
       ProcSymbol S;
@@ -9348,6 +9401,7 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
       if (!Param.Vararg)
         Proto.Params.push_back(Param);
     Proto.Vararg = Vararg;
+    Proto.Far = P.Far;
     Protos[StringRef(SourceName).lower()] = Proto;
   }
 
@@ -9528,6 +9582,17 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
     if (P.Framed && (P.HasFrame || !P.Uses.empty()))
       Text += ".endprolog\n";
   }
+  // Spill FASTCALL / VECTORCALL register parameters to their locals.
+  if (P.HasFrame || (!OptionPrologue.empty() && OptionPrologue != "none")) {
+    for (const auto &[Reg, Name] : P.RegParams) {
+      const ProcSymbol &S = P.Symbols.find(Name)->second;
+      if (StringRef(Reg).starts_with("xmm"))
+        Text += std::string(S.Size == 4 ? "movss " : "movsd ") + S.Replacement +
+                ", " + Reg + "\n";
+      else
+        Text += "mov " + S.Replacement + ", " + Reg + "\n";
+    }
+  }
   if (Text.empty())
     return false;
   SmallString<256> Buf;
@@ -9573,27 +9638,30 @@ bool MasmParser::handleProcRet(StringRef IDVal, SMLoc IDLoc) {
     return false;
   }
   ProcInfo &P = ProcStack.back();
-  if (!P.PrologueDone)
+  if (!P.PrologueDone && !P.Far)
     return false;
   if (OptionEpilogue == "none")
     return false;
   bool Custom = !OptionEpilogue.empty();
-  unsigned RetBytes =
-      (!is64Bit() && isCalleeCleanup(P.Lang)) ? P.ParamBytes : 0;
-  if (!Custom && !P.HasFrame && P.Uses.empty() && RetBytes == 0)
+  unsigned RetBytes = 0;
+  if (!is64Bit() && isCalleeCleanup(P.Lang) && !P.Vararg)
+    RetBytes = isRegisterConvention(P.Lang) ? P.StackParamBytes : P.ParamBytes;
+  if (!Custom && !P.HasFrame && P.Uses.empty() && RetBytes == 0 && !P.Far)
     return false;
   std::string OperandText = parseExpandedText();
   StringRef Operand = StringRef(OperandText).trim();
   std::string Text = epilogueText(P);
   if (!Custom) {
-    Text += "ret";
+    Text += P.Far ? "retf" : "ret";
     if (!Operand.empty())
       Text += " " + Operand.str();
     else if (RetBytes)
       Text += " " + std::to_string(RetBytes) + "t";
     Text += "\n";
   }
-  ++RawRetCount;
+  // The generated RET must not be rewritten again; RETF is never matched.
+  if (Custom || !P.Far)
+    ++RawRetCount;
   emitHLLText(IDLoc, Text);
   return true;
 }
@@ -9909,10 +9977,6 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
 
   MasmLanguage Lang = Proto->Lang;
   const bool Is64 = is64Bit();
-  if (!Is64 && (Lang == LANG_FASTCALL || Lang == LANG_VECTORCALL) &&
-      !Args.empty())
-    return Error(Loc, "'invoke' does not support 32-bit register calling "
-                      "conventions with arguments");
   struct ArgInfo {
     std::string Text;
     bool Addr = false;
@@ -10053,7 +10117,25 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
     for (size_t I = 0; I < Order.size(); ++I)
       Order[I] = Reverse ? Order.size() - 1 - I : I;
     bool EaxUsed = false;
+    // FASTCALL / VECTORCALL: the first two integer arguments of at most a
+    // dword go in ECX and EDX; VECTORCALL also passes the first six
+    // floating-point arguments in XMM0-XMM5. Variadic calls use the stack.
+    std::vector<int> RegOf(Args.size(), -1);
+    if (isRegisterConvention(Lang) && !Proto->Vararg) {
+      unsigned IntRegs = 0, VecRegs = 0;
+      for (size_t I = 0; I < Args.size(); ++I) {
+        const MasmType &T = Proto->Params[I].Type;
+        if (T.Real) {
+          if (Lang == LANG_VECTORCALL && VecRegs < 6)
+            RegOf[I] = 2 + VecRegs++;
+        } else if (!T.IsStruct && T.Size <= 4 && IntRegs < 2) {
+          RegOf[I] = IntRegs++;
+        }
+      }
+    }
     for (size_t I : Order) {
+      if (RegOf[I] >= 0)
+        continue;
       ArgInfo A = Classify(Args[I]);
       if (EaxUsed && Mentions(A.Text, "a"))
         return Error(Loc, "'" + A.Text +
@@ -10143,11 +10225,89 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
       Text += "push high32 (" + A.Text + ")\npush low32 (" + A.Text + ")\n";
       Pushed += 8;
     }
+    // Register arguments are loaded after the pushes, which may use EAX.
+    static const char *const IntReg32[] = {"ecx", "edx"};
+    static const char *const IntReg16[] = {"cx", "dx"};
+    static const char *const IntReg8[] = {"cl", "dl"};
+    std::vector<std::string> Loaded;
+    for (size_t I = 0; I < Args.size(); ++I) {
+      if (RegOf[I] < 0)
+        continue;
+      ArgInfo A = Classify(Args[I]);
+      if (EaxUsed && Mentions(A.Text, "a"))
+        return Error(Loc, "'" + A.Text +
+                              "' uses EAX, which 'invoke' overwrites while "
+                              "pushing the stack arguments");
+      for (const std::string &F : Loaded)
+        if (Mentions(A.Text, F))
+          return Error(Loc, "'" + A.Text +
+                                "' uses a register that 'invoke' has already "
+                                "overwritten while setting up arguments");
+      if (BareSP(A) && Pushed)
+        return Error(Loc, "'invoke' cannot pass the stack pointer once "
+                          "arguments have been pushed");
+      RebaseArg(A, Pushed);
+      const MasmType &T = Proto->Params[I].Type;
+      if (RegOf[I] >= 2) {
+        std::string X = "xmm" + std::to_string(RegOf[I] - 2);
+        if (A.IsReg && StringRef(A.Text).starts_with_insensitive("xmm")) {
+          if (!StringRef(A.Text).equals_insensitive(X))
+            Text += "movaps " + X + ", " + A.Text + "\n";
+        } else if (A.IsMem) {
+          Text += std::string(T.Size == 4 ? "movss " : "movsd ") + X + ", " +
+                  SizeName(T.Size) + " ptr " + A.Mem + "\n";
+        } else {
+          return Error(Loc, "floating-point 'invoke' arguments must be in a "
+                            "register or memory");
+        }
+        Loaded.push_back(RegFamily(X));
+        continue;
+      }
+      unsigned R = RegOf[I];
+      std::string Reg = IntReg32[R];
+      bool Signed = A.MemSigned || T.Signed;
+      if (A.Addr) {
+        if (A.Text.find('[') != std::string::npos)
+          Text += "lea " + Reg + ", " + A.Text + "\n";
+        else
+          Text += "mov " + Reg + ", offset " + A.Text + "\n";
+      } else if (A.IsReg) {
+        unsigned RS = A.RegSize;
+        std::string Dst = RS >= 4 ? Reg : RS == 2 ? IntReg16[R] : IntReg8[R];
+        if (RS < 4 && T.Size > RS)
+          Text += std::string(Signed ? "movsx " : "movzx ") + Reg + ", " +
+                  A.Text + "\n";
+        else if (!StringRef(Dst).equals_insensitive(A.Text))
+          Text += "mov " + Dst + ", " + A.Text + "\n";
+      } else if (A.IsMem) {
+        unsigned S = A.MemSize ? A.MemSize : std::max(1u, T.Size);
+        if (S >= 4)
+          Text += "mov " + Reg + ", dword ptr " + A.Mem + "\n";
+        else
+          Text += std::string(Signed ? "movsx " : "movzx ") + Reg + ", " +
+                  SizeName(S) + " ptr " + A.Mem + "\n";
+      } else {
+        Text += "mov " + Reg + ", " + A.Text + "\n";
+      }
+      Loaded.push_back(RegFamily(Reg));
+    }
     if (EaxUsed && Mentions(Target, "a"))
       return Error(Loc, "'invoke' target '" + Target +
                             "' uses EAX, which is overwritten by the "
                             "arguments");
+    for (const std::string &F : Loaded)
+      if (Mentions(Target, F))
+        return Error(Loc, "'invoke' target '" + Target +
+                              "' uses a register that is overwritten by the "
+                              "arguments");
+    // A FAR procedure returns with RETF: push CS for a near call.
+    if (Proto->Far) {
+      Text += "push cs\n";
+      Pushed += 4;
+    }
     Text += "call " + Rebase(Target, Pushed) + "\n";
+    if (Proto->Far)
+      Pushed -= 4;
     if (Pushed && (!isCalleeCleanup(Lang) || Proto->Vararg))
       Text += "add esp, " + std::to_string(Pushed) + "t\n";
     return emitHLLText(Loc, Text);
