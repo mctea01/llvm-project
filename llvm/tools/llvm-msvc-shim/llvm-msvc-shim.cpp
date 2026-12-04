@@ -96,6 +96,15 @@ static std::string findMsvcTool(StringRef Name, StringRef Self, bool UsePath) {
     sys::path::append(P, "bin", HostDir, Tgt, exe(Name));
     if (sys::fs::is_regular_file(P) && !sameFile(P, Self))
       return std::string(P);
+    // rc, mt and cvtres-like SDK tools live in the Windows SDK bin directory
+    // for the host architecture, which vcvars exports as well.
+    std::string SdkBin = env("WindowsSdkVerBinPath");
+    if (!SdkBin.empty()) {
+      SmallString<256> S(SdkBin);
+      sys::path::append(S, Host, exe(Name));
+      if (sys::fs::is_regular_file(S) && !sameFile(S, Self))
+        return std::string(S);
+    }
   }
   if (!UsePath)
     return "";

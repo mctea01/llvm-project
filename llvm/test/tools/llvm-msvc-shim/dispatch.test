@@ -18,6 +18,13 @@
 # RUN:   not %t/bin/nmake /a "b c" | FileCheck %s --check-prefix=MSVC
 # MSVC: fake tool: /a|b c|
 
+## SDK tools such as rc are found in WindowsSdkVerBinPath.
+# RUN: mkdir -p %t/sdk/x64 && cp llvm-msvc-shim %t/bin/rc
+# RUN: cp %S/Inputs/fake-tool.sh %t/sdk/x64/rc && chmod +x %t/sdk/x64/rc
+# RUN: env VCToolsInstallDir=%t/vc WindowsSdkVerBinPath=%t/sdk VSCMD_ARG_HOST_ARCH=x64 \
+# RUN:   VSCMD_ARG_TGT_ARCH=x64 not %t/bin/rc /fo x.res | FileCheck %s --check-prefix=SDK
+# SDK: fake tool: /fo|x.res|
+
 ## LLVM_MSVC_TOOLS forces either side.
 # RUN: env VCToolsInstallDir=%t/vc VSCMD_ARG_HOST_ARCH=x64 VSCMD_ARG_TGT_ARCH=x64 \
 # RUN:   LLVM_MSVC_TOOLS=llvm %t/bin/nmake /nologo /? | FileCheck %s --check-prefix=FORCE

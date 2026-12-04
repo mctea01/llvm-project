@@ -1,0 +1,16 @@
+## Wildcards in dependents expand to matching file names.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f w.mak | FileCheck %s
+# CHECK: deps: a.obj b.obj sub/c.obj none*.xyz
+
+#--- w.mak
+all: *.obj sub/?.obj none*.xyz
+    echo deps: $**
+
+none*.xyz:
+
+#--- a.obj
+#--- b.obj
+#--- a.txt
+#--- sub/c.obj

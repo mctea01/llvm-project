@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "NMake.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -349,7 +350,11 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
 }
 
 void Makefile::definePredefined() {
-  setMacro("MAKE", Opts.ProgramPath, LevelCommand);
+  // $(MAKE) is used as a command name, so it must survive a path with spaces.
+  std::string Make = Opts.ProgramPath;
+  if (Make.find_first_of(" \t") != std::string::npos)
+    Make = "\"" + Make + "\"";
+  setMacro("MAKE", Make, LevelCommand);
   SmallString<256> Cwd;
   sys::fs::current_path(Cwd);
   setMacro("MAKEDIR", std::string(Cwd), LevelCommand);
@@ -697,6 +702,63 @@ bool Makefile::inferenceRuleLine(StringRef Left, bool Batch, StringRef Cmd,
   return true;
 }
 
+static bool globMatch(StringRef Pat, StringRef Name) {
+  size_t P = 0, N = 0, Star = StringRef::npos, Mark = 0;
+  auto Eq = [](char A, char B) {
+#ifdef _WIN32
+    return toLower(A) == toLower(B);
+#else
+    return A == B;
+#endif
+  };
+  while (N < Name.size()) {
+    if (P < Pat.size() && (Pat[P] == '?' || Eq(Pat[P], Name[N]))) {
+      ++P;
+      ++N;
+    } else if (P < Pat.size() && Pat[P] == '*') {
+      Star = P++;
+      Mark = N;
+    } else if (Star != StringRef::npos) {
+      P = Star + 1;
+      N = ++Mark;
+    } else {
+      return false;
+    }
+  }
+  while (P < Pat.size() && Pat[P] == '*')
+    ++P;
+  return P == Pat.size();
+}
+
+// NMAKE expands * and ? in dependents to the matching file names. A pattern
+// that matches nothing stays as written.
+static std::vector<std::string> expandWildcards(const std::string &Word) {
+  StringRef W(Word);
+  size_t Slash = W.find_last_of("\\/");
+  StringRef DirPart = Slash == StringRef::npos ? "" : W.take_front(Slash + 1);
+  StringRef Pat = Slash == StringRef::npos ? W : W.drop_front(Slash + 1);
+  if (Pat.find_first_of("*?") == StringRef::npos ||
+      DirPart.find_first_of("*?") != StringRef::npos)
+    return {Word};
+  std::vector<std::string> Out;
+  std::error_code EC;
+  std::string Dir = DirPart.empty() ? "." : DirPart.str();
+  for (sys::fs::directory_iterator I(Dir, EC), E; I != E && !EC;
+       I.increment(EC)) {
+    StringRef Name = sys::path::filename(I->path());
+    if (Name.starts_with(".") && !Pat.starts_with("."))
+      continue;
+    if (I->type() == sys::fs::file_type::directory_file)
+      continue;
+    if (globMatch(Pat, Name))
+      Out.push_back(DirPart.str() + Name.str());
+  }
+  if (Out.empty())
+    return {Word};
+  llvm::sort(Out);
+  return Out;
+}
+
 void Makefile::dependencyLine(StringRef Line, size_t Sep,
                               const std::string &Where) {
   bool Double = Sep + 1 < Line.size() && Line[Sep + 1] == ':';
@@ -729,7 +791,8 @@ void Makefile::dependencyLine(StringRef Line, size_t Sep,
       Deps.replace(P, 1, unquote(TName));
     std::vector<std::string> DepList;
     for (const std::string &W : splitWords(Deps))
-      DepList.push_back(resolveDependent(W));
+      for (const std::string &X : expandWildcards(W))
+        DepList.push_back(resolveDependent(X));
     if (isSpecialName(TName)) {
       specialTarget(TName, DepList, Where);
       continue;
