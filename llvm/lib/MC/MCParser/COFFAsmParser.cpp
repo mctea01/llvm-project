@@ -484,6 +484,8 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
                    COFF::IMAGE_SCN_MEM_WRITE;
 
   std::string MappedName;
+  StringRef OrigName = SectionName;
+  const unsigned DefaultFlags = Flags;
   bool IsRelRO = false;
   if (GNUCompat) {
     IsRelRO = SectionName.starts_with(".data.rel.ro");
@@ -508,14 +510,30 @@ bool COFFAsmParser::parseSectionArguments(StringRef, SMLoc) {
     StringRef FlagsStr = getTok().getStringContents();
     Lex();
 
+    // A COFF COMDAT suffix (",discard,sym") means native COFF syntax: keep
+    // the name and flags exactly as written.
+    bool COFFComdat =
+        getLexer().is(AsmToken::Comma) &&
+        getLexer().peekTok().is(AsmToken::Identifier) &&
+        llvm::StringSwitch<bool>(getLexer().peekTok().getIdentifier())
+            .Cases({"one_only", "discard", "same_size", "same_contents",
+                    "associative", "largest", "newest"},
+                   true)
+            .Default(false);
+    if (GNUCompat && COFFComdat && !MappedName.empty()) {
+      SectionName = OrigName;
+      MappedName.clear();
+      Flags = DefaultFlags;
+    }
+
     // ELF form: .section name, "flags", @type [, entsize] [, group, comdat]
     // A name mapped from ELF always uses ELF flag semantics.
-    bool ELFForm =
-        GNUCompat && (!MappedName.empty() ||
-                      FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
-                      (getLexer().is(AsmToken::Comma) &&
-                       (getLexer().peekTok().is(AsmToken::At) ||
-                        getLexer().peekTok().is(AsmToken::Percent))));
+    bool ELFForm = GNUCompat && !COFFComdat &&
+                   (!MappedName.empty() ||
+                    FlagsStr.find_first_of("MSGTRoe?") != StringRef::npos ||
+                    (getLexer().is(AsmToken::Comma) &&
+                     (getLexer().peekTok().is(AsmToken::At) ||
+                      getLexer().peekTok().is(AsmToken::Percent))));
     if (ELFForm) {
       // Without an explicit @type, keep the storage class implied by the
       // name (e.g. .bss.* is zero-fill).
