@@ -14,6 +14,8 @@
 #include "clang/Driver/Driver.h"
 #include "clang/Driver/SanitizerArgs.h"
 #include "clang/Options/Options.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -58,6 +60,129 @@ static std::string FindVisualStudioExecutable(const ToolChain &TC,
       MSVC.getSubDirectoryPath(llvm::SubDirectoryType::Bin));
   llvm::sys::path::append(FilePath, Exe);
   return std::string(canExecute(TC.getVFS(), FilePath) ? FilePath.str() : Exe);
+}
+
+// GNU ld options that lld-link cannot understand. Their presence in -Wl, or
+// -Xlinker switches the MSVC target to the GNU ld front end of LLD
+// (ld.lld -m <emulation> --msvc-coff), which translates them to COFF options.
+static bool isGNULinkerFlag(StringRef V) {
+  // lld-link accepts --version itself.
+  if (V == "--version")
+    return false;
+  if (V.starts_with("--"))
+    return true;
+  return llvm::StringSwitch<bool>(V)
+      .Cases({"-Bstatic", "-Bdynamic", "-s", "-S", "-rpath", "-soname"}, true)
+      .Cases({"-e", "-u", "-z", "-x", "-E", "-o"}, true)
+      .Default(false);
+}
+
+static bool hasGNULinkerFlags(const ArgList &Args) {
+  if (Args.hasArg(options::OPT_z))
+    return true;
+  for (const Arg *A :
+       Args.filtered(options::OPT_Wl_COMMA, options::OPT_Xlinker))
+    for (StringRef V : A->getValues())
+      if (isGNULinkerFlag(V))
+        return true;
+  return false;
+}
+
+// "/name:value" or "/name" style MSVC option, as opposed to an absolute POSIX
+// path such as "/usr/lib/foo.lib".
+static bool isMSVCSlashOption(StringRef V) {
+  if (!V.starts_with("/") || V.size() < 2)
+    return false;
+  StringRef Name = V.drop_front().take_until([](char C) { return C == ':'; });
+  return !Name.empty() && !Name.contains('/') && !Name.contains('\\') &&
+         (Name.size() != V.size() - 1 ||
+          llvm::all_of(Name, [](char C) { return llvm::isAlnum(C); }));
+}
+
+// "-name:value" or "-name" style lld-link option that the GNU ld front end
+// of LLD does not accept and must receive through -Xlink=. Only names known
+// to lld-link are matched so that GNU options such as -l:foo.a or -LC:/lib
+// keep their GNU meaning.
+static bool isMSVCDashOption(StringRef V) {
+  if (!V.starts_with("-") || V.starts_with("--"))
+    return false;
+  auto [Name, Value] = V.drop_front().split(':');
+  bool HasValue = Name.size() + 1 < V.size();
+  std::string Lower = Name.lower();
+  // Options that take a value; their colon form never clashes with GNU ld.
+  bool ValueOpt =
+      llvm::StringSwitch<bool>(Lower)
+          .Cases({"align", "aligncomm", "alternatename", "base", "debug",
+                  "debugtype", "def", "defaultlib", "delayload",
+                  "dependentloadflag", "entry"},
+                 true)
+          .Cases({"export", "filealign", "force", "functionpadmin", "guard",
+                  "heap", "ignore", "implib", "include", "incremental",
+                  "libpath", "lldmap", "machine"},
+                 true)
+          .Cases({"manifest", "manifestdependency", "manifestfile",
+                  "manifestinput", "manifestuac", "map", "merge", "natvis",
+                  "nodefaultlib", "opt", "order", "out", "pdb", "pdbaltpath",
+                  "section"},
+                 true)
+          .Cases({"stack", "stub", "subsystem", "timestamp", "version",
+                  "wholearchive", "winmd", "largeaddressaware", "dynamicbase",
+                  "nxcompat", "highentropyva", "tsaware", "appcontainer"},
+                 true)
+          .Default(false);
+  if (HasValue)
+    return ValueOpt;
+  // Flags the GNU front end does not define under the same name.
+  return llvm::StringSwitch<bool>(Lower)
+      .Cases({"debug", "nologo", "release", "fixed", "noentry", "wx", "brepro",
+              "driver", "profile", "lldignoreenv"},
+             true)
+      .Cases({"integritycheck", "safeseh", "largeaddressaware", "highentropyva",
+              "incremental", "manifest", "cetcompat", "lldmap", "wholearchive"},
+             true)
+      .Default(false);
+}
+
+static const char *getGNUEmulation(const ToolChain &TC, const ArgList &Args) {
+  if (Args.hasArg(options::OPT_marm64x))
+    return "arm64xpe";
+  if (TC.getTriple().isWindowsArm64EC())
+    return "arm64ecpe";
+  switch (TC.getArch()) {
+  case llvm::Triple::x86:
+    return "i386pe";
+  case llvm::Triple::arm:
+  case llvm::Triple::thumb:
+    return "thumb2pe";
+  case llvm::Triple::aarch64:
+    return "arm64pe";
+  default:
+    return "i386pep";
+  }
+}
+
+// Rewrite one lld-link style argument produced by this driver into the
+// equivalent ld.lld (MinGW front end) argument.
+static void translateToGNULinkArg(const ArgList &Args, StringRef A,
+                                  ArgStringList &Out) {
+  if (A.starts_with_insensitive("-out:")) {
+    Out.push_back("-o");
+    Out.push_back(Args.MakeArgString(A.drop_front(5)));
+  } else if (A.starts_with_insensitive("-libpath:")) {
+    Out.push_back(Args.MakeArgString("-L" + A.drop_front(9)));
+  } else if (A.equals_insensitive("-dll")) {
+    Out.push_back("--shared");
+  } else if (A.starts_with_insensitive("-implib:")) {
+    Out.push_back(Args.MakeArgString("--out-implib=" + A.drop_front(8)));
+  } else if (A.equals_insensitive("-debug")) {
+    Out.push_back("--pdb=");
+  } else if (A.equals_insensitive("-nologo")) {
+    // Not needed by the GNU front end.
+  } else if (A.starts_with("-") || isMSVCSlashOption(A)) {
+    Out.push_back(Args.MakeArgString("-Xlink=" + A));
+  } else {
+    Out.push_back(Args.MakeArgString(A));
+  }
 }
 
 void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
@@ -157,7 +282,7 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                             llvm::archToLegacyVCArch(TC.getArch()));
     CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + DIAPath));
   }
-  if (!llvm::sys::Process::GetEnv("LIB") ||
+  if (!llvm::sys::Process::GetEnv("LIB") || TC.usingPortableSysroot() ||
       Args.hasArg(options::OPT__SLASH_vctoolsdir,
                   options::OPT__SLASH_vctoolsversion,
                   options::OPT__SLASH_winsysroot)) {
@@ -168,7 +293,7 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
         Twine("-libpath:") +
         TC.getSubDirectoryPath(llvm::SubDirectoryType::Lib, "atlmfc")));
   }
-  if (!llvm::sys::Process::GetEnv("LIB") ||
+  if (!llvm::sys::Process::GetEnv("LIB") || TC.usingPortableSysroot() ||
       Args.hasArg(options::OPT__SLASH_winsdkdir,
                   options::OPT__SLASH_winsdkversion,
                   options::OPT__SLASH_winsysroot)) {
@@ -182,6 +307,13 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     if (TC.getWindowsSDKLibraryPath(Args, WindowsSdkLibPath))
       CmdArgs.push_back(
           Args.MakeArgString(std::string("-libpath:") + WindowsSdkLibPath));
+  }
+
+  // Portable toolchain: third-party libraries in <prefix>/lib.
+  if (TC.usingPortableSysroot() && !Args.hasArg(options::OPT_nostdlib)) {
+    SmallString<128> GlobalLib(TC.getPortablePrefix());
+    llvm::sys::path::append(GlobalLib, "lib");
+    CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + GlobalLib));
   }
 
   if (!C.getDriver().IsCLMode() && Args.hasArg(options::OPT_L))
@@ -339,6 +471,21 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   const Arg *A = Args.getLastArg(options::OPT_fuse_ld_EQ);
   StringRef Linker = A ? A->getValue() : TC.getDriver().getPreferredLinker();
 
+  // Linker style selection:
+  //   -fuse-ld=ld.lld    always GNU style (ld.lld -m <emu> --msvc-coff)
+  //   -fuse-ld=lld-link  always MSVC style
+  //   -fuse-ld=lld, or no -fuse-ld with the portable sysroot: MSVC style
+  //   unless -Wl,/-Xlinker/-z carry GNU ld options lld-link cannot parse.
+  //   clang-cl never switches implicitly.
+  bool GNUStyle = false;
+  if (Linker.equals_insensitive("ld.lld")) {
+    GNUStyle = true;
+  } else if (Linker.equals_insensitive("lld") ||
+             (Linker.empty() && TC.usingPortableSysroot())) {
+    GNUStyle = !C.getDriver().IsCLMode() && hasGNULinkerFlags(Args);
+    Linker = "lld-link";
+  }
+
   if (Linker.empty()) {
     // If DWARF is requested, use LLD, because MSVC's link.exe will silently
     // truncate the .debug_* sections to eight characters. PE/COFF doesn't allow
@@ -358,7 +505,10 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (Linker.equals_insensitive("lld"))
     Linker = "lld-link";
 
-  if (Linker == "lld-link") {
+  if (Linker == "lld-link" || GNUStyle) {
+    // Portable toolchain: never fall back to %LIB% from a host environment.
+    if (TC.usingPortableSysroot())
+      CmdArgs.push_back("-lldignoreenv");
     for (Arg *A : Args.filtered(options::OPT_vfsoverlay))
       CmdArgs.push_back(
           Args.MakeArgString(std::string("/vfsoverlay:") + A->getValue()));
@@ -371,6 +521,7 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   }
 
   // Add filenames, libraries, and other linker inputs.
+  size_t InputsBegin = CmdArgs.size();
   for (const auto &Input : Inputs) {
     if (Input.isFilename()) {
       CmdArgs.push_back(Input.getFilename());
@@ -378,6 +529,24 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     }
 
     const Arg &A = Input.getInputArg();
+
+    if (GNUStyle) {
+      if (A.getOption().matches(options::OPT_l)) {
+        StringRef Lib = A.getValue();
+        CmdArgs.push_back(Args.MakeArgString(
+            (Lib.ends_with_insensitive(".lib") ? "-l:" : "-l") + Lib));
+        continue;
+      }
+      // Pass GNU options through; wrap MSVC "/opt" and "-opt:" values for
+      // lld-link.
+      ArgStringList Rendered;
+      A.renderAsInput(Args, Rendered);
+      for (const char *V : Rendered)
+        CmdArgs.push_back(isMSVCSlashOption(V) || isMSVCDashOption(V)
+                              ? Args.MakeArgString(Twine("-Xlink=") + V)
+                              : V);
+      continue;
+    }
 
     // Render -l options differently for the MSVC linker.
     if (A.getOption().matches(options::OPT_l)) {
@@ -395,10 +564,29 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     // or -L. Render it, even if MSVC doesn't understand it.
     A.renderAsInput(Args, CmdArgs);
   }
+  size_t InputsEnd = CmdArgs.size();
 
   TC.addOffloadRTLibs(C.getActiveOffloadKinds(), Args, CmdArgs);
 
   TC.addProfileRTLibs(Args, CmdArgs);
+
+  if (GNUStyle) {
+    ArgStringList GNUArgs;
+    GNUArgs.push_back("-m");
+    GNUArgs.push_back(getGNUEmulation(TC, Args));
+    GNUArgs.push_back("--msvc-coff");
+    for (size_t I = 0, E = CmdArgs.size(); I != E; ++I) {
+      if (I >= InputsBegin && I < InputsEnd)
+        GNUArgs.push_back(CmdArgs[I]);
+      else
+        translateToGNULinkArg(Args, CmdArgs[I], GNUArgs);
+    }
+    C.addCommand(std::make_unique<Command>(
+        JA, *this, ResponseFileSupport::AtFileCurCP(),
+        Args.MakeArgString(TC.GetProgramPath("ld.lld")), GNUArgs, Inputs,
+        Output));
+    return;
+  }
 
   std::vector<const char *> Environment;
 
@@ -543,6 +731,23 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
   if (Arg *A = Args.getLastArg(options::OPT__SLASH_winsysroot))
     WinSysRoot = A->getValue();
 
+  // Portable toolchain: use <driver dir>/../sysroot/msvc as an implicit
+  // /winsysroot unless the user selected a sysroot or SDK explicitly.
+  if (!VCToolsDir && !WinSdkDir && !WinSysRoot &&
+      !Args.hasArg(options::OPT__sysroot_EQ)) {
+    SmallString<128> Root(getPortablePrefix());
+    llvm::sys::path::append(Root, "sysroot", "msvc");
+    SmallString<128> VCDir(Root), SDKDir(Root);
+    llvm::sys::path::append(VCDir, "VC", "Tools", "MSVC");
+    llvm::sys::path::append(SDKDir, "Windows Kits");
+    if (getVFS().exists(VCDir) && getVFS().exists(SDKDir)) {
+      PortableSysRoot = std::string(Root);
+      WinSysRoot = StringRef(*PortableSysRoot);
+    } else if (getVFS().exists(Root)) {
+      D.Diag(diag::warn_drv_portable_msvc_sysroot_incomplete) << Root;
+    }
+  }
+
   // Check the command line first, that's the user explicitly telling us what to
   // use. Check the environment next, in case we're being invoked from a VS
   // command prompt. Failing that, just try to find the newest Visual Studio
@@ -556,6 +761,13 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
       llvm::findVCToolChainViaRegistry(VCToolChainPath, VSLayout);
 
   loadMultilibsFromYAML(Args, D);
+}
+
+std::string MSVCToolChain::getPortablePrefix() const {
+  SmallString<128> P(getDriver().Dir);
+  llvm::sys::path::append(P, "..");
+  llvm::sys::path::remove_dots(P, /*remove_dot_dot=*/true);
+  return std::string(P);
 }
 
 Tool *MSVCToolChain::getTool(Action::ActionClass AC) const {
@@ -839,7 +1051,8 @@ void MSVCToolChain::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
   // Honor %INCLUDE% and %EXTERNAL_INCLUDE%. It should have essential search
   // paths set by vcvarsall.bat. Skip if the user expressly set any of the
   // Windows SDK or VC Tools options.
-  if (!DriverArgs.hasArg(
+  if (!usingPortableSysroot() &&
+      !DriverArgs.hasArg(
           options::OPT__SLASH_vctoolsdir, options::OPT__SLASH_vctoolsversion,
           options::OPT__SLASH_winsysroot, options::OPT__SLASH_winsdkdir,
           options::OPT__SLASH_winsdkversion)) {
@@ -909,6 +1122,13 @@ void MSVCToolChain::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
                                       "Include");
       }
     }
+
+    // Portable toolchain: third-party headers installed into <prefix>/include
+    // (zlib, libxml2, Vulkan, ...) are usable without extra flags. They come
+    // last so they never shadow CRT or SDK headers.
+    if (usingPortableSysroot())
+      AddSystemIncludeWithSubfolder(DriverArgs, CC1Args, getPortablePrefix(),
+                                    "include");
 
     return;
   }
