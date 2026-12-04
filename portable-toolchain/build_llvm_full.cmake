@@ -36,7 +36,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "")
 # 5. 工具鏈預設行為
 # MSVC 目標的 lld-link / ld.lld 自動選擇由 patch 處理；這裡讓其他目標也預設 lld。
 set(CLANG_DEFAULT_LINKER "lld" CACHE STRING "")
-set(LLVM_USE_LINKER "lld" CACHE STRING "")
+# LLVM_USE_LINKER跟CLANG_DEFAULT_LINKER不能同時啟用 會被檢測為LLVM_USE_LINKER跟LLVM_ENABLE_LLD都啟用而配置失敗
 set(CLANG_DEFAULT_RTLIB "compiler-rt" CACHE STRING "")
 set(LLVM_ENABLE_MODULES ON CACHE BOOL "")
 set(CLANG_DEFAULT_OBJCOPY "llvm-objcopy" CACHE STRING "")
