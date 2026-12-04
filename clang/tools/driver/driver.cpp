@@ -162,8 +162,11 @@ static void translateGNUAsArgs(SmallVectorImpl<const char *> &ArgVector,
         Out.push_back(Save(Twine("-Wa,-defsym,") + V));
     } else if (A.consume_front("--defsym=")) {
       Out.push_back(Save("-Wa,-defsym," + A));
-    } else if (A == "-Qy" || A == "-Qn" || A == "-V" || A == "--noexecstack" ||
-               A == "--execstack" || A == "-K" || A == "-R" || A == "--warn" ||
+    } else if (A == "--noexecstack") {
+      // Meaningful for ELF targets (emits .note.GNU-stack).
+      Out.push_back("-Wa,--noexecstack");
+    } else if (A == "-Qy" || A == "-Qn" || A == "-V" || A == "--execstack" ||
+               A == "-K" || A == "-R" || A == "--warn" ||
                A == "--keep-locals" || A == "-L" ||
                A.starts_with("--hash-size=") || A.starts_with("-mmnemonic=") ||
                A.starts_with("-msyntax=") ||
