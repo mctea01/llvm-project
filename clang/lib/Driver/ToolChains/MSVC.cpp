@@ -319,15 +319,6 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     SmallString<128> GlobalLib(TC.getPortablePrefix());
     llvm::sys::path::append(GlobalLib, "lib");
     CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + GlobalLib));
-
-    // Common Windows import libraries, as Visual Studio projects and MinGW
-    // link them by default. -defaultlib only pulls a library in when it
-    // resolves an undefined symbol.
-    if (!Args.hasArg(options::OPT_nodefaultlibs))
-      for (const char *Lib :
-           {"kernel32", "user32", "gdi32", "winspool", "comdlg32", "advapi32",
-            "shell32", "ole32", "oleaut32", "uuid"})
-        CmdArgs.push_back(Args.MakeArgString(Twine("-defaultlib:") + Lib));
   }
 
   if (C.getDriver().IsFlangMode() &&
