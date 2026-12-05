@@ -47,17 +47,16 @@ int Builder::resolve(const std::string &Name, const std::string &From) {
 
   std::vector<std::string> Deps;
   std::set<std::string> Seen;
-  bool HasCommands = false;
   if (T) {
     for (const Block &B : T->Blocks) {
-      if (!B.Commands.empty())
-        HasCommands = true;
       for (const std::string &D : B.Deps)
         if (Seen.insert(targetKey(D)).second)
           Deps.push_back(D);
     }
   }
-  if (!HasCommands && !(T && T->DoubleColon)) {
+  // The inferred source is a dependent even when the target has its own
+  // commands; those commands then run instead of the rule's.
+  if (!(T && T->DoubleColon)) {
     std::string Src;
     if (const InferenceRule *R = MF.findRule(Nodes[Idx].Name, &Src)) {
       Nodes[Idx].Rule = R;
@@ -407,6 +406,44 @@ void Builder::flushBatches() {
   }
 }
 
+static bool sameEnvName(StringRef A, StringRef B) {
+#ifdef _WIN32
+  return A.equals_insensitive(B);
+#else
+  return A == B;
+#endif
+}
+
+// cmd.exe expands %NAME% in set before storing the value; do the same for
+// the set that runs inside NMAKE. Unknown names stay as written.
+static std::string expandEnvRefs(StringRef V,
+                                 const std::vector<std::string> &Env) {
+  std::string Out;
+  while (!V.empty()) {
+    size_t A = V.find('%');
+    size_t B = A == StringRef::npos ? StringRef::npos : V.find('%', A + 1);
+    if (B == StringRef::npos) {
+      Out += V.str();
+      break;
+    }
+    StringRef Name = V.slice(A + 1, B);
+    const std::string *Hit = nullptr;
+    if (!Name.empty())
+      for (const std::string &E : Env)
+        if (sameEnvName(StringRef(E).split('=').first, Name))
+          Hit = &E;
+    Out += V.take_front(A).str();
+    if (Hit) {
+      Out += StringRef(*Hit).split('=').second.str();
+      V = V.drop_front(B + 1);
+    } else {
+      Out += "%";
+      V = V.drop_front(A + 1);
+    }
+  }
+  return Out;
+}
+
 static bool hasShellOperator(StringRef S) {
   return S.find_first_of("&|<>") != StringRef::npos;
 }
@@ -506,7 +543,7 @@ void Builder::runJob(Job &J) {
       if (First.equals_insensitive("set") && Arg.contains('=')) {
         size_t Eq = Arg.find('=');
         std::string Name = Arg.substr(0, Eq).trim().str();
-        std::string Val = Arg.substr(Eq + 1).str();
+        std::string Val = expandEnvRefs(Arg.substr(Eq + 1), JobEnv);
         bool Found = false;
         for (std::string &E : JobEnv) {
           StringRef EN = StringRef(E).split('=').first;

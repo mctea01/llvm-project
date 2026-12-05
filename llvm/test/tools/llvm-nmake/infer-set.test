@@ -1,0 +1,26 @@
+# UNSUPPORTED: system-windows
+## An inferred source is a dependent even when the target has commands, and
+## set expands %NAME% from the current environment.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: touch -d '2000-01-01' a.obj
+# RUN: env NM_BASE=base llvm-nmake /nologo /s /f i.mak | FileCheck %s
+# CHECK:      explicit a.obj
+# CHECK-NEXT: value=one;base;%NM_UNSET%
+
+#--- i.mak
+.SUFFIXES: .c .obj
+
+all: a.obj show
+
+.c.obj:
+    echo rule $@
+
+a.obj:
+    echo explicit $@
+
+show:
+    set NM_BASE=one;%NM_BASE%;%NM_UNSET%
+    echo value=$$NM_BASE
+
+#--- a.c
