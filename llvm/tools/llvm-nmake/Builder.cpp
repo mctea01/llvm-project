@@ -557,8 +557,6 @@ void Builder::runJob(Job &J) {
     J.Ok = false;
     break;
   }
-  for (const std::string &F : J.TempFiles)
-    sys::fs::remove(F);
 }
 
 void Builder::worker() {
@@ -584,6 +582,10 @@ void Builder::worker() {
 }
 
 void Builder::complete(Job &J) {
+  // Temporary inline files live for the whole session, so later targets may
+  // reuse them; run() deletes them at the end.
+  SessionTemps.insert(SessionTemps.end(), J.TempFiles.begin(),
+                      J.TempFiles.end());
   if (!J.Output.empty()) {
     outs() << J.Output;
     outs().flush();
@@ -613,6 +615,28 @@ std::vector<std::string> Builder::buildEnvironment() const {
       continue;
     }
     Out.push_back(E);
+  }
+  // Recursive sessions inherit command-line macros, including ones that
+  // were not in the environment.
+  for (const auto &P : Opts.CmdMacros) {
+    std::string Key = StringRef(P.first).upper();
+    if (Key == "MAKEFLAGS" || Done.count(Key) || !MF.getMacro(P.first))
+      continue;
+    bool Present = false;
+    for (const std::string &E : Out) {
+      StringRef N = StringRef(E).split('=').first;
+#ifdef _WIN32
+      Present = N.equals_insensitive(P.first);
+#else
+      Present = N == P.first;
+#endif
+      if (Present)
+        break;
+    }
+    if (Present)
+      continue;
+    Done.insert(Key);
+    Out.push_back(P.first + "=" + MF.lookup(P.first, nullptr, 0));
   }
   Out.push_back("MAKEFLAGS=" + Opts.makeFlags());
   return Out;
@@ -684,6 +708,8 @@ int Builder::run() {
   WorkCV.notify_all();
   for (std::thread &W : Workers)
     W.join();
+  for (const std::string &F : SessionTemps)
+    sys::fs::remove(F);
 
   if (!Stopping && !Opts.Question)
     for (int N : TopIdx)

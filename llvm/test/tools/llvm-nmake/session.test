@@ -1,0 +1,28 @@
+# UNSUPPORTED: system-windows
+## Temporary inline files last for the whole session, and recursive sessions
+## inherit command-line macros.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: env -u CFG llvm-nmake /nologo /s /f s.mak CFG=release | FileCheck %s
+# RUN: not ls args.rsp
+# CHECK:      made
+# CHECK-NEXT: made
+# CHECK-NEXT: child CFG=release
+
+#--- s.mak
+all: consumer recurse
+
+producer:
+    cat <<args.rsp
+made
+<<
+
+consumer: producer
+    cat args.rsp
+
+recurse:
+    $(MAKE) /nologo /s /f child.mak
+
+#--- child.mak
+all:
+    echo child CFG=$(CFG)

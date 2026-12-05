@@ -250,6 +250,7 @@ private:
   std::deque<int> Ready;
   std::map<const InferenceRule *, std::vector<int>> Pools;
   std::vector<std::string> Env;
+  std::vector<std::string> SessionTemps;
   std::string Cwd;
 
   std::mutex Mu;
