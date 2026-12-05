@@ -241,6 +241,10 @@ private:
   bool SaveTempLabels = false;
   bool UseNamesOnTempLabels = false;
 
+  /// Maps a symbol name to the name it is stored under, e.g. for
+  /// case-insensitive assembler dialects. Null means names are used as is.
+  std::function<std::string(StringRef)> SymbolNameMapper;
+
   /// The Compile Unit ID that we are currently processing.
   unsigned DwarfCompileUnitID = 0;
 
@@ -480,6 +484,12 @@ public:
   ///
   /// \param Name - The symbol name, which must be unique across all symbols.
   LLVM_ABI MCSymbol *getOrCreateSymbol(const Twine &Name);
+
+  /// Install (or clear, with an empty function) a mapping applied to the
+  /// names given to getOrCreateSymbol and lookupSymbol.
+  void setSymbolNameMapper(std::function<std::string(StringRef)> Mapper) {
+    SymbolNameMapper = std::move(Mapper);
+  }
 
   /// Variant of getOrCreateSymbol that handles backslash-escaped symbols.
   /// For example, parse "a\"b\\" as a"\.

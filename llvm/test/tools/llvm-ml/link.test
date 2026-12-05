@@ -1,0 +1,9 @@
+## Linking options run the linker named by /Bl with the object file.
+# UNSUPPORTED: system-windows
+# RUN: rm -rf %t && mkdir -p %t && cd %t
+# RUN: echo '.code' > a.asm && echo 'end' >> a.asm
+# RUN: printf '#!/bin/sh\necho LINK "$@"\n' > fakelink.sh && chmod +x fakelink.sh
+# RUN: llvm-ml64 /Bl./fakelink.sh /Fe out.exe /F 100000 /Fm a.asm /link /ENTRY:Main | FileCheck %s
+# CHECK: LINK /nologo /OUT:out.exe /STACK:1048576 /MAP a.obj /ENTRY:Main
+## /c suppresses the link.
+# RUN: llvm-ml64 /c /Bl./fakelink.sh /Fe out.exe a.asm | count 0

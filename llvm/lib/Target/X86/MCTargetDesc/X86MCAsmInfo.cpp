@@ -53,6 +53,7 @@ const MCAsmInfo::AtSpecifier atSpecifiers[] = {
     {X86::S_PLT, "PLT"},
     {X86::S_PLTOFF, "PLTOFF"},
     {X86::S_COFF_SECREL, "SECREL32"},
+    {X86::S_COFF_SECIDX, "SECIDX"},
     {X86::S_SIZE, "SIZE"},
     {X86::S_TLSCALL, "tlscall"},
     {X86::S_TLSDESC, "tlsdesc"},

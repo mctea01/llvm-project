@@ -23,6 +23,8 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/MC/MCAssembler.h"
+#include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -461,7 +463,39 @@ private:
     SMLoc OffsetOperatorLoc;
     AsmTypeInfo CurType;
 
+    // MASM: "sym1 - sym2" is a difference of two addresses.
+    MCContext *DiffCtx = nullptr;
+    const MCAssembler *DiffAsm = nullptr;
+    bool SymDifference = false;
+    // A difference already known (labels in one fragment) is folded into
+    // the constant part; this holds the value to push for the subtrahend.
+    std::optional<int64_t> DiffFold;
+    // An operator other than + or - applied after an unresolved difference.
+    bool DiffArith = false;
+    void noteArith() {
+      if (SymDifference)
+        DiffArith = true;
+    }
+
     bool setSymRef(const MCExpr *Val, StringRef ID, StringRef &ErrMsg) {
+      DiffFold.reset();
+      if (Sym && DiffCtx && State == IES_MINUS && !SymDifference) {
+        const MCExpr *Diff = MCBinaryExpr::createSub(Sym, Val, *DiffCtx);
+        int64_t V;
+        if (DiffAsm && Diff->evaluateAsAbsolute(V, *DiffAsm)) {
+          // "a - b" is pushed as 0 - (-V).
+          Sym = nullptr;
+          SymName = StringRef();
+          DiffFold = -V;
+          MemExpr = BracketUsed;
+          return false;
+        }
+        Sym = Diff;
+        SymDifference = true;
+        // The difference is a constant, not a memory reference.
+        MemExpr = BracketUsed;
+        return false;
+      }
       if (Sym) {
         ErrMsg = "cannot use more than one symbol in memory operand";
         return true;
@@ -473,6 +507,12 @@ private:
 
   public:
     IntelExprStateMachine() = default;
+
+    void enableSymbolDifferences(MCContext &Ctx, const MCAssembler *Asm) {
+      DiffCtx = &Ctx;
+      DiffAsm = Asm;
+    }
+    bool hasArithOnDifference() const { return DiffArith; }
 
     void addImm(int64_t imm) { Imm += imm; }
     short getBracCount() const { return BracCount; }
@@ -522,6 +562,7 @@ private:
     }
 
     void onOr() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -537,6 +578,7 @@ private:
       PrevState = CurrState;
     }
     void onXor() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -552,6 +594,7 @@ private:
       PrevState = CurrState;
     }
     void onAnd() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -567,6 +610,7 @@ private:
       PrevState = CurrState;
     }
     void onEq() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -582,6 +626,7 @@ private:
       PrevState = CurrState;
     }
     void onNE() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -597,6 +642,7 @@ private:
       PrevState = CurrState;
     }
     void onLT() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -612,6 +658,7 @@ private:
       PrevState = CurrState;
     }
     void onLE() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -627,6 +674,7 @@ private:
       PrevState = CurrState;
     }
     void onGT() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -642,6 +690,7 @@ private:
       PrevState = CurrState;
     }
     void onGE() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -657,6 +706,7 @@ private:
       PrevState = CurrState;
     }
     void onLShift() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -672,6 +722,7 @@ private:
       PrevState = CurrState;
     }
     void onRShift() {
+      noteArith();
       IntelExprState CurrState = State;
       switch (State) {
       default:
@@ -874,9 +925,10 @@ private:
       case IES_LPAREN:
         if (setSymRef(SymRef, SymRefName, ErrMsg))
           return true;
-        MemExpr = true;
+        if (!SymDifference && !DiffFold)
+          MemExpr = true;
         State = IES_INTEGER;
-        IC.pushOperand(IC_IMM);
+        IC.pushOperand(IC_IMM, DiffFold.value_or(0));
         if (ParsingMSInlineAsm)
           Info = IDInfo;
         setTypeInfo(Type);
@@ -934,6 +986,7 @@ private:
       return false;
     }
     void onStar() {
+      noteArith();
       PrevState = State;
       switch (State) {
       default:
@@ -948,6 +1001,7 @@ private:
       }
     }
     void onDivide() {
+      noteArith();
       PrevState = State;
       switch (State) {
       default:
@@ -961,6 +1015,7 @@ private:
       }
     }
     void onMod() {
+      noteArith();
       PrevState = State;
       switch (State) {
       default:
@@ -1116,17 +1171,24 @@ private:
       default:
         ErrMsg = "unexpected offset operator expression";
         return true;
+      case IES_MINUS:
+        if (!DiffCtx || !OffsetOperator) {
+          ErrMsg = "unexpected offset operator expression";
+          return true;
+        }
+        [[fallthrough]];
       case IES_PLUS:
       case IES_INIT:
       case IES_LBRAC:
         if (setSymRef(Val, ID, ErrMsg))
           return true;
-        OffsetOperator = true;
+        // A difference folded to a constant leaves no offset to resolve.
+        OffsetOperator = !DiffFold;
         OffsetOperatorLoc = OffsetLoc;
         State = IES_OFFSET;
         // As we cannot yet resolve the actual value (offset), we retain
         // the requested semantics by pushing a '0' to the operands stack
-        IC.pushOperand(IC_IMM);
+        IC.pushOperand(IC_IMM, DiffFold.value_or(0));
         if (ParsingMSInlineAsm) {
           Info = IDInfo;
         }
@@ -1140,6 +1202,7 @@ private:
       default:
         State = IES_ERROR;
         break;
+      case IES_INIT:
       case IES_LPAREN:
         setTypeInfo(Info);
         State = IES_CAST;
@@ -1183,7 +1246,33 @@ private:
   /// MASM "assume reg:ptr type": the type of the data a general purpose
   /// register points to, used for "[reg].field" and to size "[reg]".
   DenseMap<unsigned, std::string> MasmAssumedTypes;
+  SmallVector<DenseMap<unsigned, std::string>, 2> MasmAssumeStack;
   bool parseDirectiveMasmAssume(SMLoc Loc);
+  void pushMasmAssumptions() override {
+    MasmAssumeStack.push_back(MasmAssumedTypes);
+  }
+  unsigned getMasmCodeSize() const override {
+    return is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
+  }
+  bool UsedMasm16BitCode = false;
+  bool usedMasm16BitCode() const override { return UsedMasm16BitCode; }
+  void setMasmCodeSize(unsigned Bits) override {
+    if (Bits == 16)
+      UsedMasm16BitCode = true;
+    if (Bits == 16 && !is16BitMode()) {
+      SwitchMode(X86::Is16Bit);
+      getTargetStreamer().emitCode16();
+    } else if (Bits == 32 && !is32BitMode()) {
+      SwitchMode(X86::Is32Bit);
+      getTargetStreamer().emitCode32();
+    }
+  }
+  void popMasmAssumptions() override {
+    if (MasmAssumeStack.empty())
+      return;
+    MasmAssumedTypes = std::move(MasmAssumeStack.back());
+    MasmAssumeStack.pop_back();
+  }
   unsigned IdentifyIntelInlineAsmOperator(StringRef Name);
   unsigned ParseIntelInlineAsmOperator(unsigned OpKind);
   unsigned IdentifyMasmOperator(StringRef Name);
@@ -1259,6 +1348,11 @@ private:
   /// Wrapper around MCStreamer::emitInstruction(). Possibly adds
   /// instrumentation around Inst.
   void emitInstruction(MCInst &Inst, OperandVector &Operands, MCStreamer &Out);
+
+  /// MASM /FPi: emit a floating-point instruction with the fixups that let an
+  /// emulator library replace it. Returns false if Inst is not affected.
+  bool emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out);
+  std::unique_ptr<MCCodeEmitter> FPEmitter;
 
   bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                OperandVector &Operands, MCStreamer &Out,
@@ -1903,6 +1997,36 @@ bool X86AsmParser::ParseIntelNamedOperator(StringRef Name,
         SM.onOffset(Val, OffsetLoc, ID, Info, isParsingMSInlineAsm(), ErrMsg);
     if (ParseError)
       return Error(SMLoc::getFromPointer(Name.data()), ErrMsg);
+  } else if (getParser().isParsingMasm() &&
+             (Name.equals_insensitive("imagerel") ||
+              Name.equals_insensitive("sectionrel") ||
+              Name.equals_insensitive("seg"))) {
+    // MASM IMAGEREL/SECTIONREL: an immediate relocated relative to the image
+    // base or to the containing section, like OFFSET. SEG yields the index
+    // of the section holding the symbol, which COFF calls its segment.
+    SMLoc OffsetLoc = getTok().getLoc();
+    const MCExpr *Val = nullptr;
+    StringRef ID;
+    InlineAsmIdentifierInfo Info;
+    ParseError = ParseIntelOffsetOperator(Val, ID, Info, End);
+    if (ParseError)
+      return true;
+    if (const auto *SRE = dyn_cast<MCSymbolRefExpr>(Val)) {
+      if (SRE->getSpecifier() == 0)
+        Val = MCSymbolRefExpr::create(&SRE->getSymbol(),
+                                      Name.equals_insensitive("imagerel")
+                                          ? MCSymbolRefExpr::VK_COFF_IMGREL32
+                                      : Name.equals_insensitive("seg")
+                                          ? uint16_t(X86::S_COFF_SECIDX)
+                                          : uint16_t(X86::S_COFF_SECREL),
+                                      getContext());
+    }
+    StringRef ErrMsg;
+    ParseError =
+        SM.onOffset(Val, OffsetLoc, ID, Info, isParsingMSInlineAsm(), ErrMsg);
+    if (ParseError)
+      return Error(SMLoc::getFromPointer(Name.data()), ErrMsg);
+    return true;
   } else {
     return false;
   }
@@ -2247,6 +2371,10 @@ bool X86AsmParser::ParseIntelExpression(IntelExprStateMachine &SM, SMLoc &End) {
 
     PrevTK = TK;
   }
+  if (SM.hasArithOnDifference())
+    return Error(End, "an address difference that is not known until layout "
+                      "can only be added to or subtracted from; define it "
+                      "with EQU after both labels");
   return false;
 }
 
@@ -2599,6 +2727,9 @@ bool X86AsmParser::ParseMasmOperator(unsigned OpKind, int64_t &Val) {
 
   if (!Val) {
     IntelExprStateMachine SM;
+    if (Parser.isParsingMasm() && !isParsingMSInlineAsm())
+      SM.enableSymbolDifferences(getContext(),
+                                 getParser().getStreamer().getAssemblerPtr());
     SMLoc End, Start = Parser.getTok().getLoc();
     if (ParseIntelExpression(SM, End))
       return true;
@@ -2626,6 +2757,54 @@ bool X86AsmParser::ParseMasmOperator(unsigned OpKind, int64_t &Val) {
 
 bool X86AsmParser::ParseIntelMemoryOperandSize(unsigned &Size,
                                                StringRef *SizeStr) {
+  // MASM keywords are case-insensitive, and its signed, floating-point and
+  // TYPEDEF names also select an operand size.
+  if (getParser().isParsingMasm() && getTok().is(AsmToken::Identifier) &&
+      getLexer().peekTok().is(AsmToken::Identifier) &&
+      getLexer().peekTok().getString().equals_insensitive("ptr")) {
+    std::string L = getTok().getString().lower();
+    Size = StringSwitch<unsigned>(L)
+               .Cases({"byte", "sbyte"}, 8)
+               .Cases({"word", "sword"}, 16)
+               .Cases({"dword", "sdword", "real4", "float", "long"}, 32)
+               .Case("fword", 48)
+               .Cases({"qword", "sqword", "real8", "double", "mmword"}, 64)
+               .Cases({"tbyte", "real10", "xword"}, 80)
+               .Cases({"xmmword", "oword"}, 128)
+               .Case("ymmword", 256)
+               .Case("zmmword", 512)
+               .Default(0);
+    if (!Size) {
+      // A structure type is a cast handled by the expression parser, so
+      // that "S PTR [reg].field" can find the field.
+      AsmTypeInfo Info;
+      AsmFieldInfo FI;
+      if (!getParser().lookUpType(getTok().getString(), Info) &&
+          getParser().lookUpField(Info.Name, FI))
+        switch (Info.Size) {
+        case 1:
+        case 2:
+        case 4:
+        case 6:
+        case 8:
+        case 10:
+        case 16:
+        case 32:
+        case 64:
+          Size = Info.Size * 8;
+          break;
+        default:
+          break;
+        }
+    }
+    if (Size) {
+      if (SizeStr)
+        *SizeStr = getTok().getString();
+      Lex(); // Eat the type.
+      Lex(); // Eat ptr.
+    }
+    return false;
+  }
   Size = StringSwitch<unsigned>(getTok().getString())
              .Cases({"BYTE", "byte"}, 8)
              .Cases({"WORD", "word"}, 16)
@@ -2639,6 +2818,7 @@ bool X86AsmParser::ParseIntelMemoryOperandSize(unsigned &Size,
              .Cases({"XWORD", "xword"}, 80)
              .Cases({"TBYTE", "tbyte"}, 80)
              .Cases({"XMMWORD", "xmmword"}, 128)
+             .Cases({"OWORD", "oword"}, 128)
              .Cases({"YMMWORD", "ymmword"}, 256)
              .Cases({"ZMMWORD", "zmmword"}, 512)
              .Default(0);
@@ -2726,6 +2906,9 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
 
   // Immediates and Memory
   IntelExprStateMachine SM;
+  if (Parser.isParsingMasm() && !isParsingMSInlineAsm())
+    SM.enableSymbolDifferences(getContext(),
+                                 getParser().getStreamer().getAssemblerPtr());
   if (ParseIntelExpression(SM, End))
     return true;
 
@@ -4243,11 +4426,98 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       getSTI().hasFeature(X86::FeatureLVIControlFlowIntegrity))
     applyLVICFIMitigation(Inst, Out);
 
-  Out.emitInstruction(Inst, getSTI());
+  if (!emitEmulatedFPInstruction(Inst, Out))
+    Out.emitInstruction(Inst, getSTI());
 
   if (LVIInlineAsmHardening &&
       getSTI().hasFeature(X86::FeatureLVILoadHardening))
     applyLVILoadHardeningMitigation(Inst, Out);
+}
+
+bool X86AsmParser::emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out) {
+  if (!getParser().isParsingMasm() || !is16BitMode() ||
+      !getParser().getMasmFPEmulation())
+    return false;
+  MCContext &Ctx = getContext();
+  auto Fixup = [&](MCSymbol *At, unsigned Delta, StringRef Name,
+                   unsigned Inline) {
+    MCAssembler *Asm = Out.getAssemblerPtr();
+    if (!Asm)
+      return;
+    const MCExpr *Off =
+        MCBinaryExpr::createAdd(MCSymbolRefExpr::create(At, Ctx),
+                                MCConstantExpr::create(Delta, Ctx), Ctx);
+    MCSymbol *Sym = Ctx.getOrCreateSymbol(Name);
+    Out.emitSymbolAttribute(Sym, MCSA_Global);
+    const MCExpr *Val =
+        MCBinaryExpr::createAdd(MCSymbolRefExpr::create(Sym, Ctx),
+                                MCConstantExpr::create(Inline, Ctx), Ctx);
+    Asm->addRelocDirective({*Off, Val, FK_Data_2});
+  };
+  // FWAIT becomes NOP, WAIT with an FIWRQQ fixup.
+  if (Inst.getOpcode() == X86::WAIT) {
+    MCSymbol *At = Ctx.createTempSymbol();
+    Out.emitLabel(At);
+    Out.emitIntValue(0x90, 1);
+    Out.emitInstruction(Inst, getSTI());
+    Fixup(At, 0, "FIWRQQ", 0x9B90);
+    return true;
+  }
+  // Every one-byte opcode D8-DF is an x87 escape, so look at the encoding.
+  if (!FPEmitter) {
+    std::string Err;
+    const Target *T =
+        TargetRegistry::lookupTarget(getSTI().getTargetTriple(), Err);
+    if (!T)
+      return false;
+    FPEmitter.reset(T->createMCCodeEmitter(MII, Ctx));
+  }
+  SmallVector<char, 16> Code;
+  SmallVector<MCFixup, 4> Fixups;
+  FPEmitter->encodeInstruction(Inst, Code, Fixups, getSTI());
+  unsigned I = 0;
+  uint8_t Seg = 0;
+  while (I < Code.size() &&
+         (uint8_t(Code[I]) < 0xD8 || uint8_t(Code[I]) > 0xDF)) {
+    uint8_t B = Code[I];
+    if (Seg || (B != 0x26 && B != 0x2E && B != 0x36 && B != 0x3E))
+      return false; // not an emulated instruction
+    Seg = B;
+    ++I;
+  }
+  if (I >= Code.size())
+    return false;
+  uint8_t Esc = Code[I];
+  MCSymbol *At = Ctx.createTempSymbol();
+  Out.emitLabel(At);
+  Out.emitIntValue(0x9B, 1);
+  Out.emitInstruction(Inst, getSTI());
+  if (!Seg) {
+    Fixup(At, 0, "FIDRQQ", (Esc << 8) | 0x9B);
+    return true;
+  }
+  StringRef FI, FJ;
+  switch (Seg) {
+  case 0x26:
+    FI = "FIERQQ";
+    break;
+  case 0x2E:
+    FI = "FICRQQ";
+    FJ = "FJCRQQ";
+    break;
+  case 0x36:
+    FI = "FISRQQ";
+    FJ = "FJSRQQ";
+    break;
+  default:
+    FI = "FIARQQ";
+    FJ = "FJARQQ";
+    break;
+  }
+  Fixup(At, 0, FI, (Seg << 8) | 0x9B);
+  if (!FJ.empty())
+    Fixup(At, 1, FJ, (Esc << 8) | Seg);
+  return true;
 }
 
 static unsigned getPrefixes(OperandVector &Operands) {
@@ -4658,10 +4928,10 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   if (Mnemonic == "push" && Operands.size() == 2) {
     auto *X86Op = static_cast<X86Operand *>(Operands[1].get());
     if (X86Op->isImm()) {
-      // If it's not a constant fall through and let remainder take care of it.
+      // A symbolic immediate, such as an address, is pointer sized too.
       const auto *CE = dyn_cast<MCConstantExpr>(X86Op->getImm());
       unsigned Size = getPointerWidth();
-      if (CE &&
+      if (!CE ||
           (isIntN(Size, CE->getValue()) || isUIntN(Size, CE->getValue()))) {
         SmallString<16> Tmp;
         Tmp += Base;
@@ -4674,6 +4944,31 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
                                          MissingFeatures, MatchingInlineAsm,
                                          false /*isParsingIntelSyntax()*/));
         Op.setTokenValue(Base);
+      }
+    }
+  }
+
+  // In 16-bit code, RET, RETF and a CALL to a label use the 16-bit forms.
+  if (is16BitMode() && Match.empty() && !ForcedDataPrefix) {
+    StringRef W;
+    if (Mnemonic == "ret" || Mnemonic == "retn")
+      W = "retw";
+    else if (Mnemonic == "retf" || Mnemonic == "lret")
+      W = "lretw";
+    else if (Mnemonic == "call" && Operands.size() == 2 &&
+             (static_cast<X86Operand &>(*Operands[1]).isImm() ||
+              static_cast<X86Operand &>(*Operands[1]).isAbsMem()))
+      W = "callw";
+    if (!W.empty()) {
+      MCInst Tmp;
+      Op.setTokenValue(W);
+      unsigned M =
+          MatchInstruction(Operands, Tmp, ErrorInfo, MissingFeatures,
+                           MatchingInlineAsm, false /*isParsingIntelSyntax()*/);
+      Op.setTokenValue(Base);
+      if (M == Match_Success) {
+        Inst = Tmp;
+        Match.push_back(M);
       }
     }
   }

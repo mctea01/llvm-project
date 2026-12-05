@@ -208,6 +208,11 @@ MCInst *MCContext::createMCInst() {
 MCSymbol *MCContext::getOrCreateSymbol(const Twine &Name) {
   SmallString<128> NameSV;
   StringRef NameRef = Name.toStringRef(NameSV);
+  std::string Mapped;
+  if (SymbolNameMapper) {
+    Mapped = SymbolNameMapper(NameRef);
+    NameRef = Mapped;
+  }
 
   assert(!NameRef.empty() && "Normal symbols cannot be unnamed!");
 
@@ -473,6 +478,8 @@ Symbol *MCContext::getOrCreateSectionSymbol(StringRef Section) {
 MCSymbol *MCContext::lookupSymbol(const Twine &Name) const {
   SmallString<128> NameSV;
   StringRef NameRef = Name.toStringRef(NameSV);
+  if (SymbolNameMapper)
+    return Symbols.lookup(SymbolNameMapper(NameRef)).Symbol;
   return Symbols.lookup(NameRef).Symbol;
 }
 

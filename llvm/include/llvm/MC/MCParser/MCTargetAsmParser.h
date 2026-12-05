@@ -534,6 +534,19 @@ public:
 
   // For any checks or cleanups at the end of parsing.
   virtual void onEndOfFile() {}
+
+  /// Save or restore the target state that MASM PUSHCONTEXT ASSUMES and
+  /// POPCONTEXT ASSUMES cover.
+  virtual void pushMasmAssumptions() {}
+  virtual void popMasmAssumptions() {}
+
+  /// MASM: the size in bits of the code being assembled (16, 32 or 64), or
+  /// 0 if the target has no such notion; and a way to change it for 16-bit
+  /// memory models and USE16/USE32 segments.
+  virtual unsigned getMasmCodeSize() const { return 0; }
+  virtual void setMasmCodeSize(unsigned Bits) {}
+  /// MASM: true once 16-bit code was selected.
+  virtual bool usedMasm16BitCode() const { return false; }
 };
 
 } // end namespace llvm

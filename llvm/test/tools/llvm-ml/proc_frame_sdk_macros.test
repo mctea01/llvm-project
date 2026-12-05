@@ -1,0 +1,127 @@
+## Windows SDK style prologue macros (kxamd64.inc/macamd64.inc patterns):
+## SEGMENT blocks opened before any section, PROC FRAME:handler and the
+## explicit unwind directives.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-ml64 /I %t/sdk %t/k.asm /Fo %t.obj
+# RUN: llvm-readobj --unwind %t.obj | FileCheck %s
+# RUN: llvm-objdump -d %t.obj | FileCheck %s --check-prefix=DIS
+
+# CHECK-LABEL: StartAddress: Foo
+# CHECK: FrameRegister: RBP
+# CHECK: SET_FPREG reg=RBP, offset=0x0
+# CHECK-NEXT: SAVE_XMM128 reg=XMM6, offset=0x10
+# CHECK-NEXT: ALLOC_SMALL size=40
+# CHECK-NEXT: PUSH_NONVOL reg=RBX
+# CHECK-NEXT: PUSH_NONVOL reg=RBP
+# CHECK-LABEL: StartAddress: Bar
+# CHECK: ExceptionHandler
+# CHECK: ALLOC_SMALL size=8
+# CHECK: Handler: MyHandler
+
+# DIS: <Foo>:
+# DIS: <Bar>:
+# DIS: int3
+# DIS: <Baz>:
+# DIS-NEXT: xorl %eax, %eax
+
+#--- sdk/macamd64.inc
+push_reg macro Reg
+        push    Reg
+        .pushreg Reg
+        endm
+rex_push_reg macro Reg
+        db      048h
+        push    Reg
+        .pushreg Reg
+        endm
+push_eflags macro
+        pushfq
+        .allocstack 8
+        endm
+alloc_stack macro Size
+        sub     rsp, Size
+        .allocstack Size
+        endm
+save_reg macro Reg, Offset
+        mov     Offset[rsp], Reg
+        .savereg Reg, Offset
+        endm
+save_xmm128 macro Reg, Offset
+        movaps  Offset[rsp], Reg
+        .savexmm128 Reg, Offset
+        endm
+push_frame macro Code
+        .pushframe Code
+        endm
+set_frame macro Reg, Offset
+if Offset
+        lea     Reg, Offset[rsp]
+else
+        mov     reg, rsp
+endif
+        .setframe Reg, Offset
+        endm
+END_PROLOGUE macro
+        .endprolog
+        endm
+
+#--- sdk/kxamd64.inc
+include macamd64.inc
+NESTED_ENTRY macro Name, Section, Handler
+Section segment para 'CODE'
+        align   16
+        public  Name
+ifb <Handler>
+Name    proc    frame
+else
+Name    proc    frame:Handler
+endif
+        endm
+NESTED_END macro Name, section
+Name    endp
+Section ends
+        endm
+LEAF_ENTRY macro Name, Section, NoPad
+Section segment para 'CODE'
+ifb <NoPad>
+        db      6 dup (0cch)
+endif
+        align   16
+        public  Name
+Name    proc
+        endm
+LEAF_END macro Name, section
+Name    endp
+Section ends
+        endm
+
+#--- k.asm
+include kxamd64.inc
+extern MyHandler:proc
+        NESTED_ENTRY Foo, _TEXT$00
+        rex_push_reg rbp
+        push_reg rbx
+        alloc_stack 28h
+        save_xmm128 xmm6, 10h
+        set_frame rbp, 0
+        END_PROLOGUE
+        mov eax, 1
+        add rsp, 28h
+        pop rbx
+        pop rbp
+        ret
+        NESTED_END Foo, _TEXT$00
+
+        NESTED_ENTRY Bar, _TEXT$00, MyHandler
+        alloc_stack 8
+        END_PROLOGUE
+        add rsp, 8
+        ret
+        NESTED_END Bar, _TEXT$00
+
+        LEAF_ENTRY Baz, _TEXT$00
+        xor eax, eax
+        ret
+        LEAF_END Baz, _TEXT$00
+        end

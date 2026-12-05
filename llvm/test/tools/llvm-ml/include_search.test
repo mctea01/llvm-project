@@ -1,0 +1,28 @@
+## An INCLUDE that is not found through the current directory, /I or INCLUDE
+## is looked up next to the including file, then next to the main source file.
+## Quoted names, either slash style and a UTF-8 BOM are accepted.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: %python -c "import sys; open(sys.argv[1], 'wb').write(b'\xef\xbb\xbfBOMVAL equ 4\n')" %t/src/bom.inc
+# RUN: llvm-ml -m64 /X -filetype=s %t/src/main.asm /Fo - | FileCheck %s
+
+# CHECK: mov eax, 7
+# CHECK: mov eax, 4
+
+#--- src/main.asm
+include "sub\a.inc"
+include bom.inc
+.code
+mov eax, NESTED + TOP
+mov eax, BOMVAL
+end
+
+#--- src/sub/a.inc
+include nested.inc
+include top.inc
+
+#--- src/sub/nested.inc
+NESTED equ 3
+
+#--- src/top.inc
+TOP equ 4

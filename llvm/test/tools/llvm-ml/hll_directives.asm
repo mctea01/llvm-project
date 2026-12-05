@@ -178,6 +178,62 @@ cast_test PROC
   ret
 cast_test ENDP
 
+; Structure fields and TYPEDEF names keep their declared signedness.
+SPT struct
+  ux dword ?
+  sx sdword ?
+SPT ends
+myint typedef sdword
+.data
+pt SPT <>
+ti myint -1
+.code
+field_test PROC
+; CHECK-LABEL: field_test:
+  .if pt.sx < 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rip + pt+4], 0
+; CHECK-NEXT: jge
+  .if pt.ux < 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rip + pt], 0
+; CHECK-NEXT: jae
+  .if [rax].SPT.sx < 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rax + 4], 0
+; CHECK-NEXT: jge
+  .if ti < 0
+    nop
+  .endif
+; CHECK:      cmp dword ptr [rip + ti], 0
+; CHECK-NEXT: jge
+  ret
+field_test ENDP
+
+; .untilcxz operands are normalized like other comparisons.
+untilcxz_test PROC
+; CHECK-LABEL: untilcxz_test:
+  .repeat
+    nop
+  .untilcxz 5 == eax
+; CHECK:      cmp eax, 5
+; CHECK-NEXT: loopne
+  .repeat
+    nop
+  .untilcxz sdword ptr [rax] == 0
+; CHECK:      cmp dword ptr [rax], 0
+; CHECK-NEXT: loopne
+  .repeat
+    nop
+  .untilcxz 1 == 1
+; CHECK:      loop [[EXIT:@C[0-9A-F]+]]
+; CHECK-NEXT: [[EXIT]]:
+  ret
+untilcxz_test ENDP
+
 ; A text macro as the leading operand of a condition.
 reg_tm textequ <eax>
 ; CHECK-LABEL: textmacro_test:
