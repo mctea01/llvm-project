@@ -548,7 +548,7 @@ void Builder::runJob(Job &J) {
     if (Opts.DryRun)
       continue;
 
-    // Built-in commands that change the state of later commands in the same
+// Built-in commands that change the state of later commands in the same
     // description block.
     StringRef T = StringRef(C.Text).trim();
     StringRef First = T.take_until([](char Ch) { return Ch == ' ' || Ch == '\t'; });
@@ -579,6 +579,8 @@ void Builder::runJob(Job &J) {
       // set /a and set /p have their own syntax; cmd.exe runs those.
       if (First.equals_insensitive("set") && Arg.contains('=') &&
           !Arg.starts_with("/")) {
+        if (Arg.size() >= 2 && Arg.front() == '"' && Arg.back() == '"')
+          Arg = Arg.drop_front().drop_back();
         size_t Eq = Arg.find('=');
         std::string Name = Arg.substr(0, Eq).trim().str();
         std::string Val =
