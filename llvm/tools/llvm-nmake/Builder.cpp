@@ -161,13 +161,9 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
         Pos = findInlineMarker(Text, Pos);
         if (Pos == std::string::npos)
           break;
-        size_t E = Pos + 2;
-        while (E < Text.size() && Text[E] != ' ' && Text[E] != '\t' &&
-               Text[E] != '"' && Text[E] != '<' && Text[E] != '>' &&
-               Text[E] != '|' && Text[E] != '&' && Text[E] != ')')
-          ++E;
-        std::string Path = Text.substr(Pos + 2, E - Pos - 2);
-        std::string Ref = Path;
+        size_t E = inlineNameEnd(Text, Pos + 2);
+        std::string Ref = Text.substr(Pos + 2, E - Pos - 2);
+        std::string Path = unquote(Ref);
         if (Path.empty()) {
           Path = tempFile("nm", "tmp");
           // The generated name lives in TEMP, which may contain spaces.
@@ -373,6 +369,7 @@ void Builder::finish(int N, bool Ok, bool Rebuilt) {
 }
 
 void Builder::startJob(std::unique_ptr<Job> J) {
+  J->Env = Env;
   std::lock_guard<std::mutex> L(Mu);
   Queue.push_back(std::move(J));
   WorkCV.notify_one();
@@ -424,7 +421,7 @@ static std::string toHex(int V) {
 void Builder::runJob(Job &J) {
   bool Capture = Opts.Jobs > 1;
   std::string Dir = Cwd;
-  std::vector<std::string> JobEnv = Env;
+  std::vector<std::string> &JobEnv = J.Env;
   auto Print = [&](const std::string &S, bool Err) {
     if (Capture) {
       J.Output += S;
@@ -529,6 +526,7 @@ void Builder::runJob(Job &J) {
           llvm::erase_if(JobEnv, [&](const std::string &E) {
             return StringRef(E).split('=').first.equals_insensitive(Name);
           });
+        J.EnvChanged = true;
         continue;
       }
     }
@@ -582,6 +580,10 @@ void Builder::worker() {
 }
 
 void Builder::complete(Job &J) {
+  // NMAKE runs set in its own process, so later targets see the change.
+  // Parallel jobs that change it apply in the order they finish.
+  if (J.EnvChanged)
+    Env = std::move(J.Env);
   // Temporary inline files live for the whole session, so later targets may
   // reuse them; run() deletes them at the end.
   SessionTemps.insert(SessionTemps.end(), J.TempFiles.begin(),

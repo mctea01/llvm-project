@@ -503,12 +503,8 @@ void Makefile::readText(StringRef Text, const std::string &Name) {
       size_t Pos = 0;
       while ((Pos = Line.find("<<", Pos)) != std::string::npos) {
         InlineFile F;
-        size_t E = Pos + 2;
-        while (E < Line.size() && !isSpace(Line[E]) && Line[E] != '"' &&
-               Line[E] != '<' && Line[E] != '>' && Line[E] != '|' &&
-               Line[E] != '&' && Line[E] != ')')
-          ++E;
-        F.Name = Line.substr(Pos + 2, E - Pos - 2);
+        size_t E = inlineNameEnd(Line, Pos + 2);
+        F.Name = unquote(Line.substr(Pos + 2, E - Pos - 2));
         bool Closed = false;
         while (I + 1 < Lines.size()) {
           StringRef L = Lines[++I].rtrim("\r");
@@ -744,7 +740,9 @@ static bool globMatch(StringRef Pat, StringRef Name) {
 // NMAKE expands * and ? in dependents to the matching file names. A pattern
 // that matches nothing stays as written.
 static std::vector<std::string> expandWildcards(const std::string &Word) {
-  StringRef W(Word);
+  bool Quoted = Word.size() >= 2 && Word.front() == '"' && Word.back() == '"';
+  std::string Plain = unquote(Word);
+  StringRef W(Plain);
   size_t Slash = W.find_last_of("\\/");
   StringRef DirPart = Slash == StringRef::npos ? "" : W.take_front(Slash + 1);
   StringRef Pat = Slash == StringRef::npos ? W : W.drop_front(Slash + 1);
@@ -761,8 +759,10 @@ static std::vector<std::string> expandWildcards(const std::string &Word) {
       continue;
     if (I->type() == sys::fs::file_type::directory_file)
       continue;
-    if (globMatch(Pat, Name))
-      Out.push_back(DirPart.str() + Name.str());
+    if (globMatch(Pat, Name)) {
+      std::string Match = DirPart.str() + Name.str();
+      Out.push_back(Quoted ? "\"" + Match + "\"" : Match);
+    }
   }
   if (Out.empty())
     return {Word};

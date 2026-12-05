@@ -201,6 +201,10 @@ struct JobCommand {
 struct Job {
   std::vector<int> Nodes;
   std::vector<JobCommand> Commands;
+  // Environment the job starts with; set changes it, and in a serial build
+  // the change carries over to later targets.
+  std::vector<std::string> Env;
+  bool EnvChanged = false;
   std::vector<std::string> TempFiles;
   bool Ok = true;
   std::string Output;
@@ -272,6 +276,9 @@ std::optional<TimePoint> fileTime(llvm::StringRef Path);
 bool fileExists(llvm::StringRef Path);
 std::string fileModifier(llvm::StringRef Name, char Mod);
 std::string extensionOf(llvm::StringRef Name);
+// End of the inline-file name that starts at Start (just after "<<"). A
+// quoted name runs to its closing quote.
+size_t inlineNameEnd(llvm::StringRef S, size_t Start);
 bool equalsPath(llvm::StringRef A, llvm::StringRef B);
 std::vector<std::string> environmentStrings();
 // Run a command line through the system shell (cmd.exe on Windows, /bin/sh

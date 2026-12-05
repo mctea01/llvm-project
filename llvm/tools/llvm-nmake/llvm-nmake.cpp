@@ -187,6 +187,19 @@ std::string fileModifier(StringRef Name, char Mod) {
   return Quoted ? "\"" + R + "\"" : R;
 }
 
+size_t inlineNameEnd(StringRef S, size_t Start) {
+  if (Start < S.size() && S[Start] == '"') {
+    size_t Q = S.find('"', Start + 1);
+    return Q == StringRef::npos ? S.size() : Q + 1;
+  }
+  size_t E = Start;
+  while (E < S.size() && S[E] != ' ' && S[E] != '\t' && S[E] != '"' &&
+         S[E] != '<' && S[E] != '>' && S[E] != '|' && S[E] != '&' &&
+         S[E] != ')')
+    ++E;
+  return E;
+}
+
 std::string extensionOf(StringRef Name) {
   return sys::path::extension(unquote(Name)).str();
 }
