@@ -540,7 +540,9 @@ void Builder::runJob(Job &J) {
         continue;
       }
 #endif
-      if (First.equals_insensitive("set") && Arg.contains('=')) {
+      // set /a and set /p have their own syntax; cmd.exe runs those.
+      if (First.equals_insensitive("set") && Arg.contains('=') &&
+          !Arg.starts_with("/")) {
         size_t Eq = Arg.find('=');
         std::string Name = Arg.substr(0, Eq).trim().str();
         std::string Val = expandEnvRefs(Arg.substr(Eq + 1), JobEnv);

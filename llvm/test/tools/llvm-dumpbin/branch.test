@@ -1,0 +1,17 @@
+# REQUIRES: x86-registered-target
+## x86 branch targets are printed relative to the next instruction.
+
+# RUN: yaml2obj %s -o %t.obj
+# RUN: llvm-dumpbin /nologo /disasm %t.obj | FileCheck %s
+# CHECK:      00000000: EB 00             jmp         2h
+# CHECK-NEXT: 00000002: C3                ret
+
+--- !COFF
+header:
+  Machine:         IMAGE_FILE_MACHINE_AMD64
+  Characteristics: [  ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    SectionData:     'EB00C3'
+symbols:

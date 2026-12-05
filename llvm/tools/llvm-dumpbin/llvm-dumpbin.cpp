@@ -1021,7 +1021,8 @@ void printDisasm(const COFFObjectFile &O) {
       std::string Text;
       if (Ok) {
         raw_string_ostream TS(Text);
-        IP->printInst(&Inst, Addr, "", *STI, TS);
+        // x86 branch targets are relative to the next instruction.
+        IP->printInst(&Inst, TT.isX86() ? Addr + Size : Addr, "", *STI, TS);
       } else {
         Text = "\t???";
       }
