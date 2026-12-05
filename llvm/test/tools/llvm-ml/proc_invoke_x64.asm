@@ -23,23 +23,25 @@ b8 byte 7
 ; CHECK-LABEL: callee:
 ; CHECK: mov qword ptr [rsp + 8], rcx
 ; CHECK: mov qword ptr [rsp + 16], rdx
+; In a FRAME procedure the USES registers are saved above the frame, so the
+; unwinder restores RSP from RBP before it pops them.
+; CHECK: push rbx
+; CHECK: .seh_pushreg rbx
 ; CHECK: push rbp
 ; CHECK: .seh_pushreg rbp
 ; CHECK: mov rbp, rsp
 ; CHECK: .seh_setframe rbp, 0
-; CHECK: push rbx
-; CHECK: .seh_pushreg rbx
 ; CHECK: sub rsp, 40
 ; CHECK: .seh_stackalloc 40
 ; CHECK: .seh_endprologue
-; CHECK: mov rax, qword ptr [rbp + 16]
-; CHECK: mov dword ptr [rbp - 44], ecx
-; CHECK: lea rbx, [rbp - 40]
-; CHECK: cmp dword ptr [rbp - 44], 0
-; CHECK: cmp dword ptr [rbp + 24], 1
-; CHECK: lea rsp, [rbp - 8]
-; CHECK: pop rbx
+; CHECK: mov rax, qword ptr [rbp + 24]
+; CHECK: mov dword ptr [rbp - 36], ecx
+; CHECK: lea rbx, [rbp - 32]
+; CHECK: cmp dword ptr [rbp - 36], 0
+; CHECK: cmp dword ptr [rbp + 32], 1
+; CHECK: lea rsp, [rbp]
 ; CHECK: pop rbp
+; CHECK: pop rbx
 ; CHECK: ret
 ; CHECK: .seh_endproc
 callee proc frame uses rbx a:qword, b:dword
@@ -163,7 +165,7 @@ varproc endp
 ; UNWIND-LABEL: StartAddress: callee
 ; UNWIND: FrameRegister: RBP
 ; UNWIND: ALLOC_SMALL size=40
-; UNWIND-NEXT: PUSH_NONVOL reg=RBX
 ; UNWIND-NEXT: SET_FPREG reg=RBP, offset=0x0
 ; UNWIND-NEXT: PUSH_NONVOL reg=RBP
+; UNWIND-NEXT: PUSH_NONVOL reg=RBX
 end

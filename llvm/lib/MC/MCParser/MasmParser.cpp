@@ -1123,6 +1123,9 @@ private:
     unsigned Id = 0;
     MasmLanguage Lang = LANG_NONE;
     bool Framed = false;
+    // x64 FRAME: USES registers are pushed before the frame pointer, so
+    // that the unwinder restores RSP from the frame before popping them.
+    bool UsesAboveFrame = false;
     std::vector<std::string> Uses;
     std::vector<ProcParam> Params;
     StringMap<ProcSymbol> Symbols;
@@ -10018,13 +10021,27 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
   else
     LocalBytes = alignTo(LocalBytes, pointerSize());
   P.LocalBytes = LocalBytes;
+  P.UsesAboveFrame = Is64 && P.Framed && P.HasFrame && !P.Uses.empty() &&
+                     OptionPrologue.empty();
   for (auto &E : P.Symbols) {
     ProcSymbol &S = E.second;
-    if (S.Offset >= 0)
+    if (S.Offset >= 0) {
+      // Parameters move up by the USES registers saved above the frame.
+      if (P.UsesAboveFrame) {
+        std::string Old =
+            ("[" + Twine(FrameReg) + "+" + Twine(S.Offset) + "t]").str();
+        size_t Pos = S.Replacement.find(Old);
+        if (Pos != std::string::npos)
+          S.Replacement.replace(Pos, Old.size(),
+                                ("[" + Twine(FrameReg) + "+" +
+                                 Twine(S.Offset + int(UsesBytes)) + "t]")
+                                    .str());
+      }
       continue;
+    }
     StringRef Type = S.Replacement;
     bool IsStruct = Type.consume_back("\x01");
-    int Off = S.Offset - int(UsesBytes);
+    int Off = S.Offset - int(P.UsesAboveFrame ? 0 : UsesBytes);
     S.Replacement = ptrTypeText(
         Type, IsStruct, ("[" + Twine(FrameReg) + Twine(Off) + "t]").str());
   }
@@ -10073,6 +10090,15 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
                     "[rsp+" + std::to_string(8 + 8 * I) + "t], xmm" +
                     std::to_string(I) + "\n";
     }
+    auto PushUses = [&]() {
+      for (const std::string &R : P.Uses) {
+        Text += "push " + R + "\n";
+        if (P.Framed)
+          Text += ".pushreg " + R + "\n";
+      }
+    };
+    if (P.UsesAboveFrame)
+      PushUses();
     if (P.HasFrame) {
       Text += std::string("push ") + FrameReg + "\n";
       if (P.Framed)
@@ -10081,11 +10107,8 @@ bool MasmParser::emitPrologue(ProcInfo &P, SMLoc Loc, SMLoc ExitLoc) {
       if (P.Framed)
         Text += std::string(".setframe ") + FrameReg + ", 0\n";
     }
-    for (const std::string &R : P.Uses) {
-      Text += "push " + R + "\n";
-      if (P.Framed)
-        Text += ".pushreg " + R + "\n";
-    }
+    if (!P.UsesAboveFrame)
+      PushUses();
     if (P.HasFrame && LocalBytes) {
       Text += std::string("sub ") + StackReg + ", " +
               std::to_string(LocalBytes) + "t\n";
@@ -10126,6 +10149,14 @@ std::string MasmParser::epilogueText(const ProcInfo &P) const {
     return OptionEpilogue + " " + P.Name + ", 0, " +
            std::to_string(P.ParamBytes) + "t, " + std::to_string(P.LocalBytes) +
            "t" + ", <" + Regs + ">, <" + P.PrologueArg + ">\n";
+  }
+  if (P.UsesAboveFrame) {
+    // An epilogue form the unwinder recognizes: LEA RSP, [RBP], then POPs.
+    Text += std::string("lea ") + StackReg + ", [" + FrameReg + "]\n";
+    Text += std::string("pop ") + FrameReg + "\n";
+    for (auto It = P.Uses.rbegin(); It != P.Uses.rend(); ++It)
+      Text += "pop " + *It + "\n";
+    return Text;
   }
   unsigned UsesBytes = usesBytes(P);
   if (P.HasFrame && (P.LocalBytes || !P.Uses.empty())) {

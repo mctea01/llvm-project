@@ -653,6 +653,11 @@ bool ml::writeComImage(const CoffObject &Obj, SmallVectorImpl<char> &Out,
     if (!S.isBss())
       InitEnd = Cur;
   }
+  // Uninitialized data takes no file space but must still be addressable.
+  if (Cur > 0x10000) {
+    Err = "the code and data of a .COM image must fit in 64K";
+    return false;
+  }
   std::vector<uint8_t> Image(InitEnd, 0);
   for (unsigned I : Order)
     if (!Obj.Sections[I].isBss())
