@@ -628,6 +628,11 @@ if(build_runtimes)
         list(APPEND extra_deps ${dep})
       endif()
     endforeach()
+    # The OpenMP runtime for Windows x86/x64 assembles a MASM file. Allow the
+    # runtimes build to use the just-built llvm-ml as its ASM_MASM compiler.
+    if(CMAKE_HOST_WIN32 AND TARGET llvm-ml)
+      list(APPEND extra_deps llvm-ml)
+    endif()
   endif()
   if("libsycl" IN_LIST LLVM_ENABLE_RUNTIMES)
     foreach(dep clang-linker-wrapper clang-sycl-linker clang llvm-offload-binary)

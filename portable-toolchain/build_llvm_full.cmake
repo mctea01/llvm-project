@@ -22,15 +22,16 @@ set(CMAKE_CXX_FLAGS "/DWIN32 /D_WINDOWS /GR /EHsc -Wno-clang-cl-pch" CACHE STRIN
 set(LLVM_ENABLE_PROJECTS "clang;clang-tools-extra;lld;lldb;mlir;polly;flang" CACHE STRING "")
 
 # 2. 執行期函式庫
-# MSVC 目標的 libc++ 使用 vcruntime ABI，libcxxabi / libunwind 不支援 windows-msvc，故移除。
+# 主機 (x86_64 MSVC) 用的 runtimes。各目標實際建置哪些 runtimes 由
+# RUNTIMES_<triple>_LLVM_ENABLE_RUNTIMES 決定（第 10 節）。
+# MSVC 目標的 libc++ 使用 vcruntime ABI，libcxxabi / libunwind 不支援 windows-msvc。
 # flang 需要 flang-rt 才能連結 Fortran 程式。
 set(LLVM_ENABLE_RUNTIMES "compiler-rt;libcxx;openmp;flang-rt" CACHE STRING "")
 
-# 3. 目標架構
+# 3. 目標架構與各目標的 builtins / runtimes
 set(LLVM_TARGETS_TO_BUILD "all" CACHE STRING "")
-set(LLVM_RUNTIME_TARGETS "default;x86_64-pc-windows-msvc" CACHE STRING "")
-set(LLVM_BUILTIN_TARGETS "default;x86_64-pc-windows-msvc;i686-pc-windows-msvc;aarch64-pc-windows-msvc" CACHE STRING "")
-set(LIBC_GPU_BUILD OFF CACHE BOOL "")
+# 要建置 builtins / runtimes 的 MSVC 與 GPU 目標在檔尾的 runtimes_targets.cmake 設定
+# (需要第 8 節的 Python3_EXECUTABLE，所以放在最後 include)。
 
 # 4. 動態 CRT (/MD)，bin\ 內附 Redist DLL
 set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "")
@@ -102,3 +103,6 @@ set(CLANG_INCLUDE_TESTS OFF CACHE BOOL "")
 set(LLDB_INCLUDE_TESTS OFF CACHE BOOL "")
 set(MLIR_INCLUDE_TESTS OFF CACHE BOOL "")
 set(FLANG_INCLUDE_TESTS OFF CACHE BOOL "")
+
+# 10. 各 MSVC / GPU 目標的 builtins 與 runtimes
+include("${CMAKE_CURRENT_LIST_DIR}/runtimes_targets.cmake")
