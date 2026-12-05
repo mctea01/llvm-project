@@ -1,0 +1,33 @@
+# UNSUPPORTED: system-windows
+## Only the source suffix of an inference rule must be in .SUFFIXES, an
+## explicit dependent with a higher priority suffix blocks inference, and
+## set removes ^ escapes.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f p.mak | FileCheck %s
+# CHECK:      rule sample.out
+# CHECK-NEXT: deps: bar.cpp
+# CHECK-NEXT: cfg=TEST^1
+
+#--- p.mak
+.SUFFIXES:
+.SUFFIXES: .in .cpp .c .obj
+
+all: sample.out foo.obj show
+
+.in.out:
+    echo rule $@
+
+.c.obj:
+    echo c rule $@
+
+foo.obj: bar.cpp
+    echo deps: $**
+
+show:
+    set NM_CFG=TEST^^1
+    echo cfg=$$NM_CFG
+
+#--- sample.in
+#--- foo.c
+#--- bar.cpp

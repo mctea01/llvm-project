@@ -57,8 +57,14 @@ int Builder::resolve(const std::string &Name, const std::string &From) {
   // The inferred source is a dependent even when the target has its own
   // commands; those commands then run instead of the rule's.
   if (!(T && T->DoubleColon)) {
+    int MaxRank = 1 << 30;
+    for (const std::string &D : Deps) {
+      int R = MF.suffixRank(extensionOf(D));
+      if (R >= 0 && R < MaxRank)
+        MaxRank = R;
+    }
     std::string Src;
-    if (const InferenceRule *R = MF.findRule(Nodes[Idx].Name, &Src)) {
+    if (const InferenceRule *R = MF.findRule(Nodes[Idx].Name, &Src, MaxRank)) {
       Nodes[Idx].Rule = R;
       Nodes[Idx].Inferred = Src;
       if (Seen.insert(targetKey(Src)).second)
@@ -414,6 +420,23 @@ static bool sameEnvName(StringRef A, StringRef B) {
 #endif
 }
 
+// After expansion cmd.exe removes the ^ escape outside double quotes.
+static std::string removeCarets(StringRef V) {
+  std::string Out;
+  bool InQuote = false;
+  for (size_t I = 0; I < V.size(); ++I) {
+    if (V[I] == '"')
+      InQuote = !InQuote;
+    if (V[I] == '^' && !InQuote) {
+      if (I + 1 < V.size())
+        Out += V[++I];
+      continue;
+    }
+    Out += V[I];
+  }
+  return Out;
+}
+
 // cmd.exe expands %NAME% in set before storing the value; do the same for
 // the set that runs inside NMAKE. Unknown names stay as written.
 static std::string expandEnvRefs(StringRef V,
@@ -545,7 +568,8 @@ void Builder::runJob(Job &J) {
           !Arg.starts_with("/")) {
         size_t Eq = Arg.find('=');
         std::string Name = Arg.substr(0, Eq).trim().str();
-        std::string Val = expandEnvRefs(Arg.substr(Eq + 1), JobEnv);
+        std::string Val =
+            removeCarets(expandEnvRefs(Arg.substr(Eq + 1), JobEnv));
         bool Found = false;
         for (std::string &E : JobEnv) {
           StringRef EN = StringRef(E).split('=').first;

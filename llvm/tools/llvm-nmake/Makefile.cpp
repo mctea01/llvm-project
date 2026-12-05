@@ -324,7 +324,8 @@ static std::string joinPath(StringRef Dir, StringRef File) {
 }
 
 const InferenceRule *Makefile::findRule(StringRef TargetName,
-                                        std::string *Source) const {
+                                        std::string *Source,
+                                        int MaxRank) const {
   std::string Name = unquote(TargetName);
   std::string Ext = extensionOf(Name);
   if (Ext.empty())
@@ -340,7 +341,9 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
     if (!R.ToPath.empty() && !equalsPath(Dir, R.ToPath))
       continue;
     int Rank = suffixRank(R.FromExt);
-    if (Rank < 0 || suffixRank(R.ToExt) < 0)
+    // Only the source suffix has to be in .SUFFIXES, and no explicit
+    // dependent may have a higher priority than it.
+    if (Rank < 0 || Rank > MaxRank)
       continue;
     if (Best && Rank >= BestRank)
       continue;

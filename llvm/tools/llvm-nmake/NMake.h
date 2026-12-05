@@ -134,8 +134,8 @@ public:
 
   Target *findTarget(llvm::StringRef Name) const;
   Target &getTarget(llvm::StringRef Name);
-  const InferenceRule *findRule(llvm::StringRef Target,
-                                std::string *Source) const;
+  const InferenceRule *findRule(llvm::StringRef Target, std::string *Source,
+                                int MaxRank = 1 << 30) const;
   int suffixRank(llvm::StringRef Ext) const;
   void dump() const;
 
