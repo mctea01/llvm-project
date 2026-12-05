@@ -74,4 +74,15 @@ popcontext assumes
 .radix 10
   ret
 r endp
+
+; Parameters are replaced in statements continued with a backslash.
+; CHECK-LABEL: cont:
+; CHECK: mov eax, dword ptr [ebp + 8]
+; CHECK: add eax, dword ptr [ebp + 12]
+cont proc x:dword, y:dword
+  mov eax, \
+    x
+  add eax, y
+  ret
+cont endp
 end

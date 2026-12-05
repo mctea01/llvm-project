@@ -10452,12 +10452,24 @@ bool MasmParser::maybeRewriteProcSymbols() {
   const char *Start = getTok().getLoc().getPointer();
   if (Start < Buf.begin() || Start > Buf.end())
     return false;
+  // Gather the logical statement, joining lines continued with a backslash.
+  std::string Line;
   const char *End = Start;
-  while (End < Buf.end() && *End != '\n' && *End != '\r')
+  while (true) {
+    const char *LineStart = End;
+    while (End < Buf.end() && *End != '\n' && *End != '\r')
+      ++End;
+    StringRef Phys = StringRef(LineStart, End - LineStart).rtrim();
+    if (!Phys.ends_with("\\") || End >= Buf.end()) {
+      Line += Phys.str();
+      break;
+    }
+    Line += Phys.drop_back().str();
+    Line += ' ';
+    if (*End == '\r' && End + 1 < Buf.end() && End[1] == '\n')
+      ++End;
     ++End;
-  StringRef Line(Start, End - Start);
-  if (Line.rtrim().ends_with("\\"))
-    return false;
+  }
   std::string Out;
   if (!rewriteProcSymbols(Line, Out))
     return false;
