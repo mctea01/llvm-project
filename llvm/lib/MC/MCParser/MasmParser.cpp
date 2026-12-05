@@ -1612,11 +1612,12 @@ void MasmParser::recordListing() {
     R.Marker = ListingMarkers++;
   }
 
-  if (PreprocessEnabled && !R.Ignored && !R.Generated && !R.CondDirective) {
+if (PreprocessEnabled && !R.Ignored && !R.Generated && !R.CondDirective) {
     // Directives handled entirely by the preprocessor do not appear in the
     // output; macro calls are replaced by their expansions.
-    static const char *const PPWords[] = {"include", "purge", "exitm",
-                                          "goto",    "echo",  "%out"};
+    static const char *const PPWords[] = {
+        "include", "purge",  "exitm", "goto", "echo", "%out", "rept",
+        "repeat",  "while",  "for",   "irp",  "forc", "irpc"};
     static const char *const PPSecond[] = {"macro",  "textequ", "catstr",
                                            "substr", "instr",   "sizestr"};
     bool Keep = !Stmt.starts_with("%") && !Stmt.starts_with(":") &&
