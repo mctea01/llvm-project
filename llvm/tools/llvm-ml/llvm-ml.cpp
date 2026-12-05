@@ -237,6 +237,13 @@ static int AssembleInput(StringRef ProgName, const Target *TheTarget,
   }
 
   int Res = Parser->Run(/*NoInitialTextSection=*/true);
+  // OMF output marks every segment USE32.
+  if (!Res && llvm::is_contained(ExtraOptions, "omf") &&
+      TAP->usedMasm16BitCode()) {
+    WithColor::error(errs(), ProgName)
+        << "/omf supports only 32-bit segments\n";
+    Res = 1;
+  }
   if (Records)
     if (const std::vector<MasmListingRecord> *L = Parser->getListing())
       *Records = *L;
@@ -685,6 +692,8 @@ int llvm_ml_main(int Argc, char **Argv, const llvm::ToolContext &) {
     Extra.push_back("tiny");
   if (InputArgs.hasArg(OPT_fp_emulator_fixups))
     Extra.push_back("fpi");
+  if (OMF)
+    Extra.push_back("omf");
 
   int Res = 1;
   SmallString<0> ObjBuf;

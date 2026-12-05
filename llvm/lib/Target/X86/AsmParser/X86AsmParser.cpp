@@ -1254,7 +1254,11 @@ private:
   unsigned getMasmCodeSize() const override {
     return is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
   }
+  bool UsedMasm16BitCode = false;
+  bool usedMasm16BitCode() const override { return UsedMasm16BitCode; }
   void setMasmCodeSize(unsigned Bits) override {
+    if (Bits == 16)
+      UsedMasm16BitCode = true;
     if (Bits == 16 && !is16BitMode()) {
       SwitchMode(X86::Is16Bit);
       getTargetStreamer().emitCode16();

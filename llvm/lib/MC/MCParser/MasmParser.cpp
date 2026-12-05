@@ -941,6 +941,10 @@ private:
   }
   bool is16Bit() const { return !is64Bit() && codeBits() == 16; }
   unsigned pointerSize() const { return is64Bit() ? 8 : is16Bit() ? 2 : 4; }
+  // The type of a near pointer and of an untyped stack slot.
+  const char *pointerTypeName() const {
+    return is64Bit() ? "qword" : is16Bit() ? "word" : "dword";
+  }
   const char *frameReg() const {
     return is64Bit() ? "rbp" : is16Bit() ? "bp" : "ebp";
   }
@@ -1448,6 +1452,9 @@ bool MasmParser::addCommandLineOption(StringRef Option) {
     FPEmulation = true;
     return false;
   }
+  // /omf: checked by the driver after assembly.
+  if (Option.equals_insensitive("omf"))
+    return false;
   if (Option.equals_insensitive("codeview-lines") ||
       Option.equals_insensitive("codeview")) {
     CVLevel = std::max(CVLevel,
@@ -8308,7 +8315,7 @@ bool MasmParser::parseTypeSpec(MasmType &Type, StringRef &Spelled) {
         return true;
     }
     Type = MasmType();
-    Type.Name = is64Bit() ? "qword" : "dword";
+    Type.Name = pointerTypeName();
     Type.Size = pointerSize();
     Type.IsPtr = true;
     Type.Proto = Pointee.Proto;
@@ -8317,7 +8324,7 @@ bool MasmParser::parseTypeSpec(MasmType &Type, StringRef &Spelled) {
   if (Distance || Id.equals_insensitive("proc")) {
     // Code label type (LABEL NEAR, EXTERN x:PROC, ...).
     Type = MasmType();
-    Type.Name = is64Bit() ? "qword" : "dword";
+    Type.Name = pointerTypeName();
     Type.Size = pointerSize();
     Type.IsPtr = true;
     return false;
@@ -8353,7 +8360,7 @@ bool MasmParser::parseDirectiveTypedef(StringRef Name, SMLoc NameLoc) {
     if (Failed)
       return true;
     MasmType Type;
-    Type.Name = is64Bit() ? "qword" : "dword";
+    Type.Name = pointerTypeName();
     Type.Size = pointerSize();
     Type.Proto = Name.lower();
     Typedefs[Name.lower()] = Type;
@@ -9642,7 +9649,7 @@ bool MasmParser::parseProcParams(std::vector<ProcParam> &Params, bool &Vararg,
       return Error(ParamLoc, "expected ':' and parameter type");
     } else {
       // Untyped PROC parameters default to the stack word size.
-      resolveType(is64Bit() ? "qword" : "dword", P.Type);
+      resolveType(pointerTypeName(), P.Type);
     }
     Params.push_back(std::move(P));
   }
@@ -9965,7 +9972,7 @@ bool MasmParser::parseDirectiveLocal(SMLoc Loc) {
       if (parseTypeSpec(Type, Spelled))
         return true;
     } else {
-      resolveType(is64Bit() ? "qword" : "dword", Type);
+      resolveType(pointerTypeName(), Type);
     }
     unsigned Size = Type.Size * Count;
     unsigned AlignTo = std::min(
@@ -10530,7 +10537,7 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
           Operand = Operand.drop_front(3).trim();
         bool IsRegister = masmRegisterSize(Operand).has_value();
         Target = IsRegister ? Operand.str()
-                            : std::string(is64Bit() ? "qword" : "dword") +
+                            : std::string(pointerTypeName()) +
                                   " ptr " + Operand.str();
       }
     }
@@ -10824,7 +10831,15 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
         Pushed += 4;
         continue;
       }
-      Text += "push high32 (" + A.Text + ")\npush low32 (" + A.Text + ")\n";
+      if (W16) {
+        for (const char *Half : {"high32", "low32"})
+          for (const char *Word : {"highword", "lowword"})
+            Text += std::string("push ") + Word + " (" + Half + " (" +
+                    A.Text + "))\n";
+      } else {
+        Text +=
+            "push high32 (" + A.Text + ")\npush low32 (" + A.Text + ")\n";
+      }
       Pushed += 8;
     }
     // Register arguments are loaded after the pushes, which may use EAX.

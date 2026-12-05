@@ -545,6 +545,8 @@ public:
   /// memory models and USE16/USE32 segments.
   virtual unsigned getMasmCodeSize() const { return 0; }
   virtual void setMasmCodeSize(unsigned Bits) {}
+  /// MASM: true once 16-bit code was selected.
+  virtual bool usedMasm16BitCode() const { return false; }
 };
 
 } // end namespace llvm
