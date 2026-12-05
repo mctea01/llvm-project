@@ -1,0 +1,17 @@
+# UNSUPPORTED: system-windows
+## Each command writes its inline files just before it runs, so commands that
+## reuse a file name see their own contents.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f r.mak | FileCheck %s
+# CHECK:      first
+# CHECK-NEXT: second
+
+#--- r.mak
+all:
+    cat <<args.txt
+first
+<<
+    cat <<args.txt
+second
+<<

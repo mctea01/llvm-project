@@ -1,0 +1,45 @@
+## Batch-mode rules, inline files and the ! modifier.
+
+# RUN: rm -rf %t && split-file %s %t && mkdir %t/obj && cd %t
+# RUN: llvm-nmake /nologo /f b.mak | FileCheck %s
+# RUN: FileCheck %s --check-prefix=KEPT --input-file=kept.txt
+# RUN: rm obj/*.out
+# RUN: llvm-nmake /nologo /y /f b.mak objs | FileCheck %s --check-prefix=NOBATCH
+
+# CHECK: batch src/a.in src/b.in src/c.in
+# CHECK: each x
+# CHECK: each y
+# CHECK: inline done
+
+# KEPT:      first line inline
+# KEPT-NEXT: second line x y
+
+# NOBATCH: batch src/a.in
+# NOBATCH: batch src/b.in
+# NOBATCH: batch src/c.in
+
+#--- b.mak
+.SUFFIXES: .in .out
+
+all: objs list inline
+
+objs: obj/a.out obj/b.out obj/c.out
+
+{src}.in{obj}.out::
+    @echo batch $<
+    !@echo x > obj/$(**B).out
+
+list: x y
+    !@echo each $**
+
+x y:
+
+inline:
+    @echo <<kept.txt > nul.txt
+first line $@
+second line x y
+<<KEEP
+    @echo inline done
+#--- src/a.in
+#--- src/b.in
+#--- src/c.in

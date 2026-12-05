@@ -15,6 +15,23 @@
 | LLD | `lld/MinGW/Driver.cpp`、`lld/MinGW/Options.td` | 新增 `--msvc-coff`：不傳 `-lldmingw`（無 auto-import、pseudo relocation、全符號匯出）、`-shared` 自動產生同名 `.lib`、`-lfoo` 依序找 `foo.lib`、`libfoo.lib`、`libfoo.a`，找不到交給 lld-link 的 libpath；`--version-script`、`-soname` 警告後忽略 |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
 
+## MSVC 命令列工具
+
+| MSVC 名稱 | 實作 | 說明 |
+|---|---|---|
+| `cl` / `link` / `lib` / `ml` / `ml64` / `rc` / `cvtres` / `mt` / `undname` | `clang-cl` / `lld-link` / `llvm-lib` / `llvm-ml` / `llvm-ml64` / `llvm-rc` / `llvm-cvtres` / `llvm-mt` / `llvm-undname` | 既有 LLVM 工具；`llvm-ml` 判斷 ml64 名稱改為不分大小寫 |
+| `nmake` | `llvm-nmake`（新） | NMAKE 相容：巨集與取代、檔名巨集與 D/F/B/R 修飾、推論規則與搜尋路徑、批次規則 `::`、`!IF`/`!INCLUDE` 等前置處理與運算式、行內檔案 `<<`、`@ - -n !` 修飾字、`cd`/`set` 在同一描述區塊內生效、TOOLS.INI、MAKEFLAGS、`/A /B /C /D /E /F /G /I /K /N /P /Q /R /S /T /U /X /Y`；額外的 `/J [N]` 平行建置，每個目標的輸出整段印出，批次規則依工作數拆分 |
+| `dumpbin` | `llvm-dumpbin`（新） | `/HEADERS /EXPORTS /IMPORTS[:dll] /DEPENDENTS /SYMBOLS /RELOCATIONS /RAWDATA /DISASM /DIRECTIVES /SECTION /LINKERMEMBER /ARCHIVEMEMBERS /LOADCONFIG /TLS /CLRHEADER /PDBPATH /ALL /OUT /SUMMARY`，輸出版面比照原版 |
+| `editbin` | `llvm-editbin`（新） | `/SUBSYSTEM /STACK /HEAP /LARGEADDRESSAWARE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /TSAWARE /APPCONTAINER /INTEGRITYCHECK /GUARD /ALLOWBIND /ALLOWISOLATION /OSVERSION /VERSION /SWAPRUN /SECTION /RELEASE`；`/BIND`、`/REBASE` 不支援 |
+
+post-install 會在 `bin` 以 hardlink 建立上述 MSVC 名稱，全部指向 `llvm-msvc-shim`。轉接程式依自己的名稱決定要執行哪個工具：
+
+- 預設（`LLVM_MSVC_TOOLS=auto`）：在 Visual Studio 開發環境中（vcvars 設了 `VCToolsInstallDir`，且 `VCToolsInstallDir\bin\Host<host>\<target>` 有同名工具）執行 Microsoft 原版，否則執行旁邊的 LLVM 工具。
+- `LLVM_MSVC_TOOLS=llvm` 一律用 LLVM 工具；`LLVM_MSVC_TOOLS=msvc` 一律用原版（找不到時從 PATH 搜尋，跳過工具鏈自己的 bin，仍找不到則失敗）。
+- `LLVM_MSVC_SHIM_VERBOSE=1` 會在 stderr 印出實際執行的程式。
+
+參數（Windows 上為原始命令列）、標準輸入輸出與結束碼都原封不動傳遞。Microsoft 原版工具不隨工具鏈散布。
+
 ## 使用流程（Windows）
 
 1. 每位使用者自行取得 [xwin](https://github.com/Jake-Shadle/xwin/releases) 並接受 Microsoft 授權後建立 sysroot（工具鏈不散布 CRT/SDK）。建置 runtimes 時也會用到這個 sysroot，所以要在建置**之前**完成，並包含所有要建置 runtimes 的架構：

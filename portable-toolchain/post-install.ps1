@@ -5,7 +5,11 @@
 #     library and CMake/pkg-config files into lib, data into share. Files the
 #     LLVM install already provides are never overwritten.
 #  2. copy the MSVC runtime DLLs the toolchain itself needs (/MD build) into bin
-#  3. replace identical copies of executables (clang++, clang-cl, as, windres,
+#  3. install the MSVC tool names (cl, link, lib, ml, ml64, rc, cvtres, mt,
+#     undname, nmake, dumpbin, editbin) as hardlinks to llvm-msvc-shim, which
+#     runs the real Microsoft tool inside a Visual Studio developer
+#     environment and the LLVM tool otherwise (LLVM_MSVC_TOOLS=auto|llvm|msvc)
+#  4. replace identical copies of executables (clang++, clang-cl, as, windres,
 #     lld-link, ...) with hardlinks to save space
 #
 # Usage:
@@ -15,7 +19,8 @@
 param(
     [string]$Prefix = "D:\Toolchain",
     [string]$DepDir = "D:\source\LLVM",
-    [switch]$SkipDeps
+    [switch]$SkipDeps,
+    [switch]$SkipMsvcAliases
 )
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -61,7 +66,52 @@ foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
     else { Write-Warning "Missing $src (install the VC++ Redistributable or copy it manually)" }
 }
 
-# 3. Hardlink identical executables.
+# 3. MSVC tool names. llvm-msvc-shim looks at its own name and runs either
+# the Microsoft tool (when vcvars set VCToolsInstallDir) or the LLVM tool
+# next to it. A file with an MSVC name that is neither the shim nor an LLVM
+# tool is left alone.
+if (-not $SkipMsvcAliases) {
+    $shim = Join-Path $bin "llvm-msvc-shim.exe"
+    $tools = [ordered]@{
+        "cl.exe"      = "clang-cl.exe"
+        "link.exe"    = "lld-link.exe"
+        "lib.exe"     = "llvm-lib.exe"
+        "ml.exe"      = "llvm-ml.exe"
+        "ml64.exe"    = "llvm-ml64.exe"
+        "rc.exe"      = "llvm-rc.exe"
+        "cvtres.exe"  = "llvm-cvtres.exe"
+        "mt.exe"      = "llvm-mt.exe"
+        "undname.exe" = "llvm-undname.exe"
+        "nmake.exe"   = "llvm-nmake.exe"
+        "dumpbin.exe" = "llvm-dumpbin.exe"
+        "editbin.exe" = "llvm-editbin.exe"
+    }
+    if (-not (Test-Path $shim)) {
+        Write-Warning "Missing $shim, MSVC tool names not created"
+    } else {
+        $shimHash = (Get-FileHash $shim -Algorithm SHA256).Hash
+        $made = 0
+        foreach ($name in $tools.Keys) {
+            $target = Join-Path $bin $tools[$name]
+            $path = Join-Path $bin $name
+            if (-not (Test-Path $target)) { Write-Warning "Missing $target, $name not created"; continue }
+            if (Test-Path $path) {
+                $h = (Get-FileHash $path -Algorithm SHA256).Hash
+                if ($h -eq $shimHash) { continue }
+                if ($h -ne (Get-FileHash $target -Algorithm SHA256).Hash) {
+                    Write-Warning "$path is not an LLVM tool, left unchanged"
+                    continue
+                }
+                Remove-Item -Force $path
+            }
+            New-Item -ItemType HardLink -Path $path -Target $shim | Out-Null
+            $made++
+        }
+        Write-Host "Installed $made MSVC tool name(s)"
+    }
+}
+
+# 4. Hardlink identical executables.
 $groups = Get-ChildItem -Path $bin -Filter *.exe | Group-Object Length | Where-Object Count -gt 1
 $saved = 0
 foreach ($g in $groups) {

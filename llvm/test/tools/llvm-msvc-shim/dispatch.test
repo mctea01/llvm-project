@@ -1,0 +1,38 @@
+# UNSUPPORTED: system-windows
+## llvm-msvc-shim runs the Microsoft tool inside a Visual Studio developer
+## environment (VCToolsInstallDir) and the LLVM tool next to it otherwise.
+
+# RUN: rm -rf %t && mkdir -p %t/bin %t/vc/bin/Hostx64/x64
+# RUN: cp llvm-msvc-shim %t/bin/nmake
+# RUN: cp llvm-nmake %t/bin/llvm-nmake
+# RUN: cp %S/Inputs/fake-tool.sh %t/vc/bin/Hostx64/x64/nmake
+# RUN: chmod +x %t/vc/bin/Hostx64/x64/nmake
+
+## Outside a developer environment the LLVM tool runs.
+# RUN: env -u VCToolsInstallDir LLVM_MSVC_SHIM_VERBOSE=1 %t/bin/nmake /nologo /? 2>&1 | FileCheck %s --check-prefix=LLVM
+# LLVM: nmake -> {{.*}}llvm-nmake
+# LLVM: Usage: NMAKE
+
+## Inside one the Microsoft tool runs with the same arguments and exit code.
+# RUN: env VCToolsInstallDir=%t/vc VSCMD_ARG_HOST_ARCH=x64 VSCMD_ARG_TGT_ARCH=x64 \
+# RUN:   not %t/bin/nmake /a "b c" | FileCheck %s --check-prefix=MSVC
+# MSVC: fake tool: /a|b c|
+
+## SDK tools such as rc are found in WindowsSdkVerBinPath.
+# RUN: mkdir -p %t/sdk/x64 && cp llvm-msvc-shim %t/bin/rc
+# RUN: cp %S/Inputs/fake-tool.sh %t/sdk/x64/rc && chmod +x %t/sdk/x64/rc
+# RUN: env VCToolsInstallDir=%t/vc WindowsSdkVerBinPath=%t/sdk VSCMD_ARG_HOST_ARCH=x64 \
+# RUN:   VSCMD_ARG_TGT_ARCH=x64 not %t/bin/rc /fo x.res | FileCheck %s --check-prefix=SDK
+# SDK: fake tool: /fo|x.res|
+
+## LLVM_MSVC_TOOLS forces either side.
+# RUN: env VCToolsInstallDir=%t/vc VSCMD_ARG_HOST_ARCH=x64 VSCMD_ARG_TGT_ARCH=x64 \
+# RUN:   LLVM_MSVC_TOOLS=llvm %t/bin/nmake /nologo /? | FileCheck %s --check-prefix=FORCE
+# FORCE: Usage: NMAKE
+# RUN: env -u VCToolsInstallDir PATH=%t/bin LLVM_MSVC_TOOLS=msvc not %t/bin/nmake 2>&1 | FileCheck %s --check-prefix=NONE
+# NONE: Microsoft nmake not found
+
+## Unknown names are rejected.
+# RUN: cp llvm-msvc-shim %t/bin/other
+# RUN: not %t/bin/other 2>&1 | FileCheck %s --check-prefix=NAME
+# NAME: install this program as one of:

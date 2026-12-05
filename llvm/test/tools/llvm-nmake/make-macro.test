@@ -1,0 +1,14 @@
+# UNSUPPORTED: system-windows
+## $(MAKE) works as a command when the program path contains spaces.
+
+# RUN: rm -rf %t && split-file %s %t && mkdir "%t/b d" && cd %t
+# RUN: cp llvm-nmake "%t/b d/llvm-nmake"
+# RUN: "%t/b d/llvm-nmake" /nologo /s /f r.mak | FileCheck %s
+# CHECK: child ran
+
+#--- r.mak
+all:
+    $(MAKE) /nologo /s /f r.mak child
+
+child:
+    echo child ran

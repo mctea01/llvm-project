@@ -1,0 +1,26 @@
+# UNSUPPORTED: system-windows
+## Generated inline-file names are quoted when TEMP contains spaces, and a
+## named relative inline file is written in the job's directory after cd.
+
+# RUN: rm -rf %t && split-file %s %t && mkdir %t/sub "%t/t d" && cd %t
+# RUN: env "TMPDIR=%t/t d" llvm-nmake /nologo /s /f i.mak | FileCheck %s
+# RUN: not ls "%t/t d"/nm*
+# RUN: not ls args.rsp sub/args.rsp
+
+# CHECK:      generated text
+# CHECK-NEXT: in sub
+# CHECK-NEXT: kept sub
+
+#--- i.mak
+all:
+    cat <<
+generated text
+<<
+    cd sub
+    cat <<args.rsp
+in sub
+<<
+    cat <<keep.rsp
+kept sub
+<<KEEP
+    test -f keep.rsp

@@ -1,0 +1,13 @@
+## /T fails the build when a target's time stamp cannot be updated.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: not llvm-nmake /nologo /t /f t.mak > %t.out 2>&1
+# RUN: FileCheck %s --input-file=%t.out
+# CHECK: U1078
+# CHECK: Stop.
+
+#--- t.mak
+all: no-such-directory/out
+
+no-such-directory/out:
+    echo out

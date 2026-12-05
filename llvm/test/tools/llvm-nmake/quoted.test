@@ -1,0 +1,33 @@
+# UNSUPPORTED: system-windows
+## Quoted inline-file names and quoted wildcard dependents, and set carrying
+## over to later targets in a serial build.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: env -u NM_SENTINEL llvm-nmake /nologo /s /f q.mak | FileCheck %s
+# RUN: not ls "args file.rsp"
+# CHECK:      quoted inline
+# CHECK-NEXT: obj a
+# CHECK-NEXT: obj b
+# CHECK-NEXT: sentinel=release
+
+#--- q.mak
+all: inline wild setenv check
+
+inline:
+    cat <<"args file.rsp"
+quoted inline
+<<
+
+wild: "obj dir/*.obj"
+    cat $**
+
+setenv:
+    set NM_SENTINEL=release
+
+check:
+    echo sentinel=$$NM_SENTINEL
+
+#--- obj dir/a.obj
+obj a
+#--- obj dir/b.obj
+obj b

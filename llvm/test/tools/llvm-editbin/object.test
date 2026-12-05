@@ -1,0 +1,10 @@
+## /SECTION edits section flags in bigobj objects.
+# RUN: cp %p/../llvm-readobj/COFF/Inputs/bigobj.coff-x86-64 %t.obj
+# RUN: llvm-editbin /nologo /section:.text,!e %t.obj
+# RUN: llvm-dumpbin /nologo /headers %t.obj | FileCheck %s
+# CHECK:      .text name
+# CHECK:      40500020 flags
+# CHECK-NEXT: Code
+# CHECK-NEXT: 16 byte align
+# CHECK-NEXT: {{^ +Read$}}
+

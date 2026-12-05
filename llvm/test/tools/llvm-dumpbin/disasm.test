@@ -1,0 +1,10 @@
+# REQUIRES: x86-registered-target
+## /DISASM uses Intel syntax with MASM-style hex immediates.
+
+# RUN: llvm-dumpbin /nologo /disasm %p/../llvm-readobj/COFF/Inputs/directives.obj.coff-x86_64 | FileCheck %s
+# CHECK:      main:
+# CHECK-NEXT:   00000000: 33 C0             xor         eax,eax
+# CHECK-NEXT:   00000002: C3                ret
+
+# RUN: llvm-dumpbin /nologo /disasm:nobytes %p/../llvm-readobj/COFF/Inputs/directives.obj.coff-x86_64 | FileCheck %s --check-prefix=NOBYTES
+# NOBYTES: 00000000: xor         eax,eax

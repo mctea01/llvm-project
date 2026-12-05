@@ -1,0 +1,7 @@
+# UNSUPPORTED: system-windows
+## The edited file keeps its permissions.
+
+# RUN: cp %p/../llvm-readobj/COFF/Inputs/nop.exe.coff-x86-64 %t.exe
+# RUN: chmod 755 %t.exe
+# RUN: llvm-editbin /nologo /release %t.exe
+# RUN: test -x %t.exe

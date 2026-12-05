@@ -1,0 +1,50 @@
+## Edit PE optional header fields and check them with llvm-dumpbin.
+
+# RUN: cp %p/../llvm-readobj/COFF/Inputs/nop.exe.coff-x86-64 %t.exe
+# RUN: llvm-editbin /nologo /subsystem:windows,6.2 /stack:0x200000,0x2000 \
+# RUN:   /heap:1048576,8192 /largeaddressaware:no /dynamicbase:no \
+# RUN:   /highentropyva /nxcompat /tsaware /osversion:10.0 /version:3.4 \
+# RUN:   /release %t.exe
+# RUN: llvm-dumpbin /nologo /headers %t.exe | FileCheck %s
+
+# CHECK:      characteristics
+# CHECK-NOT:  Application can handle large
+# CHECK:      OPTIONAL HEADER VALUES
+# CHECK:             10.00 operating system version
+# CHECK-NEXT:         3.04 image version
+# CHECK-NEXT:         6.02 subsystem version
+# CHECK:      {{^ +[0-9A-F]*[1-9A-F][0-9A-F]* checksum}}
+# CHECK-NEXT:            2 subsystem (Windows GUI)
+# CHECK-NEXT:  {{[0-9A-F]+}} DLL characteristics
+# CHECK-NEXT:                    High Entropy Virtual Addresses
+# CHECK-NEXT:                    NX compatible
+# CHECK-NEXT:                    Terminal Server Aware
+# CHECK-NEXT:       200000 size of stack reserve
+# CHECK-NEXT:         2000 size of stack commit
+# CHECK-NEXT:       100000 size of heap reserve
+# CHECK-NEXT:         2000 size of heap commit
+
+## A PE32 image keeps 32-bit size fields.
+# RUN: cp %p/../llvm-readobj/COFF/Inputs/has_pdb.exe %t32.exe
+# RUN: llvm-editbin /nologo /stack:0x300000 /subsystem:console %t32.exe
+# RUN: llvm-dumpbin /nologo /headers %t32.exe | FileCheck %s --check-prefix=PE32
+# PE32:      3 subsystem (Windows CUI)
+# PE32:      300000 size of stack reserve
+# PE32-NEXT:   1000 size of stack commit
+# PE32-NEXT: 100000 size of heap reserve
+
+## /SECTION renames sections and changes attributes, also in objects.
+# RUN: cp %p/../llvm-readobj/COFF/Inputs/directives.obj.coff-x86_64 %t.obj
+# RUN: llvm-editbin /nologo "/section:.text$mn=.code,w!rA32" %t.obj
+# RUN: llvm-dumpbin /nologo /headers %t.obj | FileCheck %s --check-prefix=SEC
+# SEC:      SECTION HEADER #2
+# SEC-NEXT:    .code name
+# SEC:               Code
+# SEC-NEXT:          32 byte align
+# SEC-NEXT:          Execute Write
+
+## Image-only options are rejected for objects; bad values are errors.
+# RUN: not llvm-editbin /nologo /stack:0x1000 %t.obj 2>&1 | FileCheck %s --check-prefix=OBJ
+# OBJ: is not a PE image
+# RUN: not llvm-editbin /nologo /subsystem:bogus %t.exe 2>&1 | FileCheck %s --check-prefix=BAD
+# BAD: invalid subsystem 'bogus'

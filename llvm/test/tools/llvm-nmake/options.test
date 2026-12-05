@@ -1,0 +1,55 @@
+## Command-line options, exit codes and command modifiers.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## /N prints commands without running them.
+# RUN: llvm-nmake /nologo /n /f opt.mak good | FileCheck %s --check-prefix=DRY
+# DRY: echo good-command
+# DRY-NOT: {{^}}good-command
+
+## /Q returns nonzero when something is out of date.
+# RUN: not llvm-nmake /nologo /q /f opt.mak good
+
+## A failing command stops the build with exit code 2; /K builds unrelated
+## targets and returns 1. The outer makefile ignores exit codes up to 1.
+# RUN: not llvm-nmake /nologo /f opt.mak all 2>&1 | FileCheck %s --check-prefix=FAIL
+# RUN: not llvm-nmake /nologo /f rc.mak stop
+# RUN: llvm-nmake /nologo /f rc.mak keep 2>&1 | FileCheck %s --check-prefix=KEEP
+# FAIL: fatal error U1077: 'exit 5' : return code '0x5'
+# FAIL-NOT: good-command
+# FAIL: Stop.
+# KEEP: error U1077
+# KEEP: good-command
+
+## Ignored errors, /S, response files and MAKEFLAGS.
+# RUN: llvm-nmake @resp.txt | FileCheck %s --check-prefix=MOD
+# MOD-NOT: echo
+# MOD: ignored-ok
+# MOD: flags=LS
+
+## Unknown targets are an error.
+# RUN: not llvm-nmake /nologo /f opt.mak nothere 2>&1 | FileCheck %s --check-prefix=UNK
+# UNK: fatal error U1073: don't know how to make 'nothere'
+
+#--- opt.mak
+all: bad good
+
+bad:
+    exit 5
+
+good:
+    echo good-command
+
+ignore:
+    -exit 3
+    -4 exit 4
+    @echo ignored-ok
+    @echo flags=$(MAKEFLAGS)
+#--- rc.mak
+stop:
+    -1 $(MAKE) /nologo /f opt.mak all
+keep:
+    -1 $(MAKE) /nologo /k /f opt.mak all
+#--- resp.txt
+/nologo /s
+/f opt.mak ignore

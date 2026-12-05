@@ -1,0 +1,24 @@
+# UNSUPPORTED: system-windows
+## File macros keep the quotes of names with spaces, and a semicolon inside
+## a {dir;dir} search path does not start an inline command.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f q.mak | FileCheck %s
+# CHECK:      quoted content
+# CHECK-NEXT: found include/input.h
+# CHECK-NEXT: inline ok
+
+#--- q.mak
+all: show found inline
+
+show: "input file.h"
+    cat $**
+
+found: {src;include}input.h
+    echo found $**
+
+inline: ; echo inline ok
+
+#--- input file.h
+quoted content
+#--- include/input.h
