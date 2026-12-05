@@ -1112,6 +1112,7 @@ private:
     std::vector<ProcParam> Params;
     bool Vararg = false;
     bool Far = false;
+    unsigned ParamBytes = 0; // stack bytes of the parameters, for decoration
   };
   StringMap<ProtoInfo> Protos;
   struct ProcSymbol {
@@ -9182,10 +9183,7 @@ void MasmParser::finalizeMasmSymbols() {
       continue;
     auto PIt = Protos.find(StringRef(R.Name).lower());
     bool IsProc = PIt != Protos.end();
-    unsigned Bytes = 0;
-    if (IsProc)
-      for (const ProcParam &P : PIt->second.Params)
-        Bytes += alignTo(std::max(4u, P.Type.Size), 4);
+    unsigned Bytes = IsProc ? PIt->second.ParamBytes : 0;
     std::string Decorated = decorateName(R.Name, R.Lang, IsProc, Bytes);
     if (Decorated == R.Name) {
       getStreamer().emitSymbolAttribute(Sym, MCSA_Global);
@@ -9684,9 +9682,12 @@ bool MasmParser::parseDirectiveProto(StringRef Name, SMLoc NameLoc) {
     return true;
 
   if (!ParsingTypedefProto) {
+    // Stack slots have the width of the current code, as in PROC.
+    unsigned Word = pointerSize();
     unsigned Bytes = 0;
     for (const ProcParam &P : Proto.Params)
-      Bytes += is64Bit() ? 8 : alignTo(std::max(4u, P.Type.Size), 4);
+      Bytes += is64Bit() ? 8 : alignTo(std::max(Word, P.Type.Size), Word);
+    Proto.ParamBytes = Bytes;
     std::string Decorated = decorateName(Name, Proto.Lang, true, Bytes);
     if (Decorated != Name) {
       DecoratedNames[Name.lower()] = Decorated;
@@ -9899,6 +9900,7 @@ bool MasmParser::parseDirectiveProc(StringRef Name, SMLoc NameLoc,
         Proto.Params.push_back(Param);
     Proto.Vararg = Vararg;
     Proto.Far = P.Far;
+    Proto.ParamBytes = P.ParamBytes;
     Protos[StringRef(SourceName).lower()] = Proto;
   }
 
