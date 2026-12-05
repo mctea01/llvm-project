@@ -138,12 +138,26 @@ static std::string stripComment(StringRef S) {
   return Out;
 }
 
-// True when the line ends with an unescaped continuation backslash.
+// True when the line ends with an unescaped continuation backslash or caret.
 static bool continues(StringRef S) {
   S = S.rtrim(" \t\r");
-  if (!S.ends_with("\\"))
+  if (S.empty())
+    return false;
+  char Last = S.back();
+  if (Last != '\\' && Last != '^')
     return false;
   return !S.drop_back().ends_with("^");
+}
+
+static std::string joinContinuedLine(const std::string &Cur, StringRef Next,
+                                    bool TrimNextLeadingSpace) {
+  StringRef TrimCur = StringRef(Cur).rtrim(" \t\r");
+  bool Caret = !TrimCur.empty() && TrimCur.back() == '^';
+  StringRef Base = TrimCur.drop_back().rtrim(" \t");
+  StringRef NextPart = TrimNextLeadingSpace ? Next.ltrim(" \t") : Next;
+  if (Caret)
+    return Base.str() + NextPart.str();
+  return Base.str() + " " + NextPart.str();
 }
 
 void Makefile::setMacro(const std::string &Name, const std::string &Value,
@@ -482,8 +496,7 @@ void Makefile::readText(StringRef Text, const std::string &Name) {
     if (Raw.starts_with("!")) {
       std::string Line = Raw.str();
       while (continues(Line) && I + 1 < Lines.size()) {
-        Line = StringRef(Line).rtrim(" \t").drop_back().str() + " " +
-               Lines[++I].rtrim("\r").str();
+        Line = joinContinuedLine(Line, Lines[++I].rtrim("\r"), false);
       }
       directive(StringRef(Line).drop_front(), Where);
       continue;
@@ -497,8 +510,7 @@ void Makefile::readText(StringRef Text, const std::string &Name) {
       std::string Line = Raw.ltrim(" \t").str();
       while (continues(Line) && I + 1 < Lines.size() &&
              !StringRef(Line).contains("<<")) {
-        Line = StringRef(Line).rtrim(" \t").drop_back().str() + " " +
-               Lines[++I].rtrim("\r").ltrim(" \t").str();
+        Line = joinContinuedLine(Line, Lines[++I].rtrim("\r"), true);
       }
       // Each "<<" opens an inline file whose text follows the command.
       std::vector<InlineFile> Inlines;
@@ -530,20 +542,26 @@ void Makefile::readText(StringRef Text, const std::string &Name) {
     endBlock();
     std::string Line = Raw.str();
     while (continues(Line) && I + 1 < Lines.size()) {
-      Line = StringRef(Line).rtrim(" \t").drop_back().str() + " " +
-             Lines[++I].rtrim("\r").str();
+      Line = joinContinuedLine(Line, Lines[++I].rtrim("\r"), false);
     }
-    Line = stripComment(Line);
-    Line = StringRef(Line).rtrim(" \t").str();
-    StringRef L = StringRef(Line).ltrim(" \t");
+    std::string Clean = stripComment(Line);
+    StringRef L = StringRef(Clean).trim(" \t");
     if (L.empty())
       continue;
 
     size_t Sep = findTopLevel(L, "=:");
     while (Sep != StringRef::npos && L[Sep] == ':' && isDriveColon(L, Sep))
       Sep = findTopLevel(L, "=:", Sep + 1);
-    if (Sep == StringRef::npos)
+    if (Sep == StringRef::npos) {
+      // CMake's NMake generator emits "include file" without '!'.
+      // Prefer assignments and rules so INCLUDE = ... and include: still work.
+      if (L.size() > 7 && L.starts_with_insensitive("include") &&
+          isSpace(L[7])) {
+        directive(Line, Where);
+        continue;
+      }
       fatal(Where, 1034, "syntax error : separator missing");
+    }
     if (L[Sep] == '=')
       macroDefinition(L, Sep, Where);
     else

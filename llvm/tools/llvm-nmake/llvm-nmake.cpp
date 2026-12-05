@@ -30,6 +30,9 @@
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #else
 extern char **environ;
@@ -453,6 +456,7 @@ static int parseArgs(Options &O, std::vector<std::string> Args,
   expandResponseFiles(Args);
   for (size_t I = 0; I < Args.size(); ++I) {
     const std::string &A = Args[I];
+	if (A == "-") continue;
     // On POSIX hosts an absolute path also starts with '/'.
     bool IsPath = A[0] == '/' && StringRef(A).drop_front().contains('/');
     if (!IsPath && A.size() > 1 && (A[0] == '/' || A[0] == '-')) {

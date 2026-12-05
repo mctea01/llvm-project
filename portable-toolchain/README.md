@@ -34,27 +34,128 @@ post-install 會在 `bin` 以 hardlink 建立上述 MSVC 名稱，全部指向 `
 
 ## 使用流程（Windows）
 
-1. 每位使用者自行取得 [xwin](https://github.com/Jake-Shadle/xwin/releases) 並接受 Microsoft 授權後建立 sysroot（工具鏈不散布 CRT/SDK）。建置 runtimes 時也會用到這個 sysroot，所以要在建置**之前**完成，並包含所有要建置 runtimes 的架構：
-   ```
-   pwsh -File llvm-project/portable-toolchain/setup-sysroot.ps1 -Prefix D:\Toolchain -AcceptLicense -Arch x64,x86,arm64
-   ```
-   `-Arch` 預設為主機架構，可接受 x86_64/x64、x86/i686、aarch64/arm64、aarch/arm 或 all；之後再加入其他架構時，會保留先前已安裝的架構。
-2. GPU 目標的 libc 需要能 `import yaml` 的 Python（`python -m pip install pyyaml`），設定階段會先檢查。
-3. 建置與安裝（建議使用新的建置目錄，runtimes 的目錄配置已改變）：
-   ```
-   cmake -B build -S llvm-project/llvm -G Ninja -C llvm-project/portable-toolchain/build_llvm_full.cmake
-   ninja -C build install
-   pwsh -File llvm-project/portable-toolchain/post-install.ps1 -Prefix D:\Toolchain -DepDir D:\source\LLVM
-   ```
-   post-install 會把 `-DepDir` 的預編譯依賴庫（DLL、標頭、程式庫、Python 標準庫等）合併進 `bin`/`include`/`lib`/`share`，不覆蓋 LLVM 自身的檔案；加 `-SkipDeps` 可略過。
-4. 驗證：
-   ```
-   pwsh -File verify-stage1.ps1 -Prefix D:\Toolchain
-   pwsh -File verify-stage2.ps1 -Prefix D:\Toolchain [-ZlibNgSrc D:\src\zlib-ng]
-   pwsh -File verify-runtimes.ps1 -Prefix D:\Toolchain
-   ```
+以 PowerShell 7、x64 主機和 `D:\Toolchain` 為例。在 `D:\source` 執行下列命令。先將本次更新的三個檔案放回原分支的 `llvm-project\portable-toolchain`，保留原有的 `runtimes_targets.cmake`、`post-install.ps1` 及其他腳本。以下指令假設已有可執行的 clang-cl、lld-link、llvm-rc、llvm-mt、Ninja、CMake 和原專案的第三方依賴。
 
-腳本皆以 UTF-8 輸出，可在 PowerShell 7 或 Windows PowerShell 5.1 執行。
+### 1. 準備 sysroot 和執行期 DLL
+
+請使用 [xwin 0.10.0](https://github.com/Jake-Shadle/xwin/releases) 或快取格式相容的版本。先閱讀 [Microsoft 授權條款](https://go.microsoft.com/fwlink/?LinkId=2086102)，同意後才使用 `-AcceptLicense`。每位使用者在本機下載 Microsoft 檔案。更新包只含腳本、設定與文件。
+
+```cmd
+cd D:\source
+pwsh -NoProfile -File .\llvm-project\portable-toolchain\setup-sysroot.ps1 -Prefix D:\Toolchain -AcceptLicense -HostArch x64 -Arch x64,x86,arm64 -Full -SaveRedist
+```
+
+上例會準備完整開發環境，另存 VC 可轉散發套件。一般 LLVM 建置可省略 `-Full`。只要本機開發環境可省略 `-SaveRedist`。這些選項都不會在系統上執行安裝程式。
+
+| PowerShell 參數 | 預設 | 效果 |
+|---|---|---|
+| `-ATL` | 開 | 讓 xwin 安裝 ATL。DIA 與 MFC 需要它 |
+| `-DIA` | 開 | 取得 DIA 標頭、diaguids.lib 及 msdia140.dll |
+| `-Runtime` | 開 | 部署 Release VC CRT DLL。選用 MFC 時同時部署 MFC DLL 與語言資源 |
+| `-DebugLibs` | 開 | 保留 CRT Debug 程式庫，啟用 MFC 時也取得對應的 Debug 程式庫 |
+| `-DebugSymbols` | 開 | 保留 xwin 和 MFC 套件已有的 PDB，不查詢符號伺服器，不改變 LLVM 建置類型 |
+| `-MFC` | 關 | 加入 Unicode、MBCS 標頭、資源、靜態及匯入程式庫。需額外下載並預留數 GB 暫存空間 |
+| `-DebugRuntime` | 關 | 啟用 xwin 的 Debug Runtime，另從 VSIX 取得 Debug CRT 及所選的 Debug MFC，僅供本機開發 |
+| `-Full` | 關 | 啟用上述全部七項，優先於個別開關。架構仍依 `-Arch` 選取 |
+| `-SaveRedist` | 關 | 另存 Microsoft 原版安裝程式、所選 Release DLL、逐檔雜湊清單與 ZIP |
+| `-ReuseSysroot` | 關 | 接續已完成的 xwin splat，略過 xwin 執行、保留既有 CRT 與 SDK。適用於相同架構與選項的失敗重試 |
+| `-RedistDir` | `<Prefix>\redist` | 指定匯出根目錄，指定時自動啟用保存 |
+
+若要停用預設功能，在 PowerShell 7 直接呼叫腳本並傳入 `-DebugSymbols:$false` 等參數。停用 ATL 時須同時停用 DIA 並保持 MFC 關閉。若只想保留原版 VC 安裝程式，可用下面的命令。該命令仍會重建指定前綴的 sysroot 並關閉 DIA，範例特別使用獨立目錄。
+
+```powershell
+& .\llvm-project\portable-toolchain\setup-sysroot.ps1 -Prefix D:\RedistWork -AcceptLicense -Arch x64,x86,arm64 -Runtime:$false -DIA:$false -RedistDir D:\Packages
+```
+
+- 使用 `-Xwin D:\Tools\xwin.exe` 可指定執行檔。xwin 0.10.0 直接處理 CRT、Windows SDK、ATL 及指定的 Debug 選項。PowerShell 從它的 `sysroot\.xwin-cache\dl\manifest_17.json` 讀取對應的 `pkg_manifest_<sha256>.vsman`，依 CRT 版本與架構選取 MFC、DIA、Runtime 和原版安裝程式。套件從 Microsoft 下載，驗證 SHA-256 後才使用。清除快取不會刪除預設位置的匯出檔。
+- `-HostArch` 預設為作業系統架構，必須與 LLVM 執行檔本身的架構相符。它會自動加入下載清單。在 Windows ARM64 上建置 x64 工具請指定 `-HostArch x64`。不同主機架構請使用不同安裝目錄。
+- `-Arch` 可用 x86_64/x64、x86/i686、aarch64/arm64、aarch/arm 或 all。腳本會合併先前成功安裝的架構。新版 Windows SDK 缺少 ARM32，建議使用範例中的三個架構。套件清單沒有 ARM32 獨立安裝程式，若選擇 ARM32，腳本會提示該架構只保存可取得的 DLL。
+- xwin 會重新產生 CRT 和 SDK。重跑時請保留所需開關並關閉占用 DLL 的工具。關閉某個選項會停止該次部署，已安裝到 bin 的舊檔案不會自動刪除。匯出只讀取本次選取並驗證的套件，不會掃描既有 bin。
+
+| 位置（相對於安裝目錄） | 用途 |
+|---|---|
+| `sysroot\msvc\VC\Tools\MSVC\<版本>\include` | ATL 標頭與可選的 MFC 標頭、資源 |
+| `sysroot\msvc\VC\Tools\MSVC\<版本>\lib\<架構>` | CRT、ATL、選用的 MFC 程式庫及可用符號 |
+| `sysroot\msvc\DIA SDK` | DIA SDK 的 include、lib、bin。x64 子目錄為 amd64 |
+| `bin`、`bin\<triple>` | 主機、其他架構的 Release DLL 及 msdia140.dll |
+| `sysroot\msvc\debug_nonredist\<架構>` | 本機 Debug DLL。請只在除錯工作階段將相符目錄加入 PATH |
+| `sysroot\msvc\VCR` | xwin 的 Debug Runtime 原始輸出。若找不到同架構的 ucrtbased.dll，腳本會警告，部分 /MDd 程式可能無法啟動 |
+
+### xwin 完成後遇到 Missing or corrupt xwin catalog
+
+若 xwin 已完成 CRT、ATL 與 Windows SDK 的 splat，舊版腳本卻在第 118 行停止，請保留原本的 sysroot 和 `.xwin-cache`。更新腳本後，從原本的工作目錄以相同參數加上 `-ReuseSysroot` 接續。以下整行可直接貼到 CMD 或 PowerShell。
+
+```cmd
+pwsh -NoProfile -File .\llvm-project\portable-toolchain\setup-sysroot.ps1 -Prefix D:\Toolchain -AcceptLicense -HostArch x64 -Arch x64,x86,arm64 -Full -SaveRedist -ReuseSysroot
+```
+
+此模式略過 xwin，仍會檢查 sysroot、處理 DIA 和 MFC、驗證及部署 DLL、產生散發包。若是首次安裝、xwin 本身失敗、變更 xwin 選項或新增架構，請去掉 `-ReuseSysroot` 重新執行。保留下載快取即可沿用已取得的套件。
+
+xwin 以通道清單中的識別值命名 `pkg_manifest_<識別值>.vsman`。這個值有時和 Microsoft 實際提供的 JSON 檔案 SHA-256 不同。新版腳本對 17.14.37906.3 使用已從 Microsoft 核對的內容雜湊。其他版本若沒有相符的已知雜湊，會使用該通道指定的 Microsoft HTTPS 網址重新取得清單，核對建置版本及套件列表後快取實際雜湊。此步驟不會略過 VSIX 或 EXE 的 SHA-256 檢查。
+
+### 保存與驗證可轉散發套件
+
+每次匯出會建立 `<RedistDir>\VC-<CRT版本>-<UTC時間戳>\`，保留前次輸出。下列路徑都相對於該目錄。
+
+| 輸出 | 內容 |
+|---|---|
+| `files\installers\VC_redist.<架構>.exe` | Microsoft 原版離線安裝程式，取自該份清單的 Microsoft.VisualCpp.Redist.14.Latest |
+| `files\app-local\<架構>\` | 依開關匯出 Release CRT、MFC、MFC 語言 DLL 和 msdia140.dll。只將程式所需的同架構檔案部署到執行檔旁 |
+| `files\manifest.json` | CRT 版本、通道識別值 catalogId、清單實際 SHA-256 與建置版本、選取架構、每個檔案的相對路徑、大小及 SHA-256 |
+| `redist.zip`、`redist.zip.sha256` | 前述 files 內容及整包檢查碼。ZIP 根目錄直接包含 manifest.json |
+
+可用以下 PowerShell 7 指令驗證最新一次預設匯出。
+
+```powershell
+$pkg = Get-ChildItem D:\Toolchain\redist -Directory -Filter 'VC-*' | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+if (!$pkg) { throw 'No saved package' }
+$zip = Join-Path $pkg.FullName 'redist.zip'
+$expected = ((Get-Content -LiteralPath "$zip.sha256" -Raw) -split '\s+')[0]
+if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $expected) { throw 'ZIP SHA-256 mismatch' }
+$files = Join-Path $pkg.FullName 'files'
+$meta = Get-Content -LiteralPath (Join-Path $files 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($item in $meta.files) {
+    $file = Join-Path $files $item.path
+    if (!(Test-Path -LiteralPath $file -PathType Leaf) -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $item.sha256) {
+        throw "Missing or corrupt file: $file"
+    }
+}
+Write-Host "Verified $($meta.files.Count) files"
+```
+
+匯出排除 Debug、PDB、標頭、開發程式庫、VSIX、完整 SDK 和 LLVM 本體。外發前請確認你的授權及 [Microsoft VS 2022 可轉散發清單](https://learn.microsoft.com/zh-tw/visualstudio/releases/2022/redistribution)。安裝 VC Runtime 仍需另行處理使用 DIA 的程式所需的 msdia140.dll。
+
+### 2. 設定與建置
+
+GPU 目標需要能匯入 yaml 的 Python，必要時為建置使用的 Python 執行 `python -m pip install pyyaml`。原設定保留 `/MD`、Full LTO 和 `D:\source\LLVM` 的預編譯依賴。建置期間讓剛產生的工具能在 PATH 找到執行期 DLL。
+
+```cmd
+set PATH=D:\Tools\LLVM\bin;D:\Toolchain\bin;%PATH%
+cmake -S llvm-project/llvm -B build -G Ninja -C llvm-project/portable-toolchain/build_llvm_full.cmake
+cmake --build build --target install
+pwsh -NoProfile -File .\llvm-project\portable-toolchain\post-install.ps1 -Prefix D:\Toolchain -DepDir D:\source\LLVM
+```
+
+可沿用相同原始碼、產生器與主機編譯器的舊 build 目錄。必須重跑帶 `-C` 的 CMake 命令，才能更新 `LLVM_WINSYSROOT`、`MSVC_DIA_SDK_DIR`、`DIASDK_INCLUDE_DIR`、`DIASDK_LIBRARIES` 和 `LLVM_ENABLE_DIA_SDK`。編譯參數變更會讓 Ninja 重編受影響的檔案。建議使用不含空白的安裝路徑。
+
+原分支的 post-install 仍負責 Python、壓縮函式庫等第三方依賴和工具別名。若你另有從 VS 複製 DLL 的自訂步驟，請停用該步驟以免覆蓋已驗證的檔案。此設定不下載 Windows 作業系統的 UCRT，也不替代原有的 Python、Lua、zlib 等依賴。
+
+### 3. 驗證
+
+```powershell
+Select-String -Path .\build\CMakeCache.txt -Pattern '^(LLVM_WINSYSROOT|MSVC_DIA_SDK_DIR|DIASDK_INCLUDE_DIR|DIASDK_LIBRARIES|LLVM_ENABLE_DIA_SDK):'
+Get-ChildItem D:\Toolchain\bin\*.dll -Include msdia140.dll,msvcp140*.dll,vcruntime140*.dll
+$pt = '.\llvm-project\portable-toolchain'
+pwsh -File "$pt\verify-stage1.ps1" -Prefix D:\Toolchain
+pwsh -File "$pt\verify-stage2.ps1" -Prefix D:\Toolchain
+pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
+```
+
+第二階段可另加 `-ZlibNgSrc D:\src\zlib-ng`。在未安裝 Visual Studio 的 Windows 電腦，將一份有效的 PDB 放到目前目錄並命名為 `test.pdb`，執行以下命令確認 DIA 能載入。已註冊的 DIA 可能優先被使用，因此只在裝有 VS 的電腦上測試無法驗證隨附 DLL。
+
+```powershell
+& D:\Toolchain\bin\llvm-pdbutil.exe pretty -compilands .\test.pdb
+```
 
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
 
@@ -72,7 +173,7 @@ post-install 會在 `bin` 以 hardlink 建立上述 MSVC 名稱，全部指向 `
 - 可用 `-DPORTABLE_MSVC_TARGETS=...`、`-DPORTABLE_GPU_TARGETS=...`（空字串為關閉）、`-DPORTABLE_GPU_FLANG_RT=OFF`、`-DPORTABLE_MSVC_SYSROOT=<dir>` 調整。這些 `-D` 必須寫在 `-C build_llvm_full.cmake` **之前**，cmake 依序處理參數，寫在後面時快取腳本已用預設值算完。
 - 安裝配置一律分目標目錄（`LLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON`）：
   - compiler-rt：`lib\clang\<ver>\lib\<triple>\clang_rt.*.lib`（含 ASan DLL）。clang 依 `--target` 的完整 triple 找這個目錄，指定其他架構時請寫成 `--target=aarch64-pc-windows-msvc` 這種含 `pc` 的形式；`-rtlib=compiler-rt` 會連結 `clang_rt.builtins.lib`。
-  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>\`；`-fopenmp` 與 `-l` 會自動搜尋。
-  - DLL：x86_64 的 `libomp.dll`、`c++.dll` 在 `bin\`，其他架構在 `bin\<triple>\`。
-  - libc++ 標頭：`include\c++\v1` 與各目標的 `include\<triple>\c++\v1`（`__config_site`）。MSVC 與直接編譯 GPU 目標時，clang 不會自動加入，需自行寫 `-nostdinc++ -isystem <prefix>\include\<triple>\c++\v1 -isystem <prefix>\include\c++\v1`。GPU 的 LLVM libc 標頭在 `include\<triple>\`，會自動加入。
+  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。
+  - DLL：x86_64 的 `libomp.dll`、`c++.dll` 在 `bin`，其他架構在 `bin\<triple>`。
+  - libc++ 標頭：`include\c++\v1` 與各目標的 `include\<triple>\c++\v1`（`__config_site`）。MSVC 與直接編譯 GPU 目標時，clang 不會自動加入，需自行寫 `-nostdinc++ -isystem <prefix>\include\<triple>\c++\v1 -isystem <prefix>\include\c++\v1`。GPU 的 LLVM libc 標頭在 `include\<triple>`，會自動加入。
 - GPU 目標的子建置以 `CMAKE_SYSTEM_NAME=Linux` 設定，產出與上游相同的 `.a`/`.o` 檔名。NVPTX 連結成可執行檔需要 CUDA 的 `nvlink`/`ptxas`（`sysroot\cuda`），編譯成 bitcode 則不需要。上游 offload 在 Windows 只有 Level Zero 外掛，沒有 CUDA/AMDGPU 外掛，因此 Windows 主機上無法直接執行 OpenMP offload 程式；裝置端程式庫仍可用於 HIP/CUDA 與交叉編譯。

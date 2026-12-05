@@ -1,5 +1,6 @@
 # build_llvm_full.cmake
 # 執行方式（在 D:\source 下，使用既有的 clang-cl / lld-link 與 ninja）:
+#   pwsh -File llvm-project/portable-toolchain/setup-sysroot.ps1 -Prefix D:/Toolchain -AcceptLicense -Arch x64,x86,arm64 -DebugLibs
 #   cmake -B build -S llvm-project/llvm -G Ninja -C llvm-project/portable-toolchain/build_llvm_full.cmake
 #   ninja -C build install
 #   pwsh -File llvm-project/portable-toolchain/post-install.ps1 -Prefix D:/Toolchain
@@ -7,7 +8,7 @@
 set(CMAKE_INSTALL_PREFIX "D:/Toolchain" CACHE PATH "")
 set(CMAKE_BUILD_TYPE "Release" CACHE STRING "")
 
-# 宿主編譯器：用 clang-cl + lld-link 建置，ThinLTO 才能運作
+# 宿主編譯器：用 clang-cl + lld-link 建置，Full LTO 才能運作
 set(CMAKE_C_COMPILER "clang-cl" CACHE STRING "")
 set(CMAKE_CXX_COMPILER "clang-cl" CACHE STRING "")
 set(CMAKE_LINKER "lld-link" CACHE STRING "")
@@ -53,6 +54,7 @@ set(LLVM_INSTALL_CCTOOLS_SYMLINKS OFF CACHE BOOL "")
 
 # 6. LTO 與記憶體
 set(LLVM_ENABLE_LTO "Full" CACHE STRING "")
+set(RUNTIMES_CMAKE_ARGS "-DCMAKE_C_FLAGS=-flto=full;-DCMAKE_CXX_FLAGS=-flto=full;-DLLVM_ENABLE_LTO=full" CACHE STRING "")
 set(LLVM_PARALLEL_LINK_JOBS "4" CACHE STRING "")
 
 # 7. 依賴庫
@@ -62,7 +64,85 @@ set(LLVM_ENABLE_LZMA "FORCE_ON" CACHE STRING "")
 set(LIBLZMA_INCLUDE_DIR "${DEP_DIR}/include" CACHE PATH "")
 set(LIBLZMA_LIBRARY "${DEP_DIR}/lib/lzma.lib" CACHE FILEPATH "")
 
-set(MSVC_DIA_SDK_DIR "C:/Program Files/Microsoft Visual Studio/2022/Community/DIA SDK/" CACHE STRING "")
+# 主機與 runtimes 共用 xwin 的 winsysroot。先確定安裝完整，再覆寫舊的 VS 快取。
+set(PORTABLE_MSVC_SYSROOT "${CMAKE_INSTALL_PREFIX}/sysroot/msvc" CACHE PATH "xwin winsysroot")
+set(_root "${PORTABLE_MSVC_SYSROOT}")
+# -C 在 project() 前執行。若 setup 使用自訂 -HostArch，請在 -C 前指定 -DPORTABLE_MSVC_HOST_ARCH=...。
+if(PORTABLE_MSVC_HOST_ARCH)
+  set(_host "${PORTABLE_MSVC_HOST_ARCH}")
+elseif(DEFINED ENV{PROCESSOR_ARCHITEW6432} AND NOT "$ENV{PROCESSOR_ARCHITEW6432}" STREQUAL "")
+  set(_host "$ENV{PROCESSOR_ARCHITEW6432}")
+elseif(DEFINED ENV{PROCESSOR_ARCHITECTURE})
+  set(_host "$ENV{PROCESSOR_ARCHITECTURE}")
+else()
+  set(_host "${CMAKE_HOST_SYSTEM_PROCESSOR}")
+endif()
+string(TOLOWER "${_host}" _host)
+if(_host MATCHES "^(amd64|x86_64|x64)$")
+  set(_host "x64")
+  set(_dia_sub "/amd64")
+elseif(_host MATCHES "^(x86|i[3-6]86)$")
+  set(_host "x86")
+  set(_dia_sub "")
+elseif(_host MATCHES "^(arm64|aarch64)$")
+  set(_host "arm64")
+  set(_dia_sub "/arm64")
+elseif(_host STREQUAL "arm")
+  set(_dia_sub "/arm")
+else()
+  message(FATAL_ERROR "Unknown host '${_host}'. Set PORTABLE_MSVC_HOST_ARCH to x64, x86, arm64 or arm.")
+endif()
+
+set(LLVM_WINSYSROOT "${_root}" CACHE STRING "Host clang-cl and lld-link sysroot" FORCE)
+# 依實際安裝目錄決定預設值，可在 -C 前指定 -DLLVM_ENABLE_DIA_SDK=ON 或 OFF。
+set(_dia "${_root}/DIA SDK")
+if(DEFINED LLVM_ENABLE_DIA_SDK)
+  set(_use_dia "${LLVM_ENABLE_DIA_SDK}")
+elseif(IS_DIRECTORY "${_dia}")
+  set(_use_dia ON)
+else()
+  set(_use_dia OFF)
+endif()
+if(_use_dia)
+  set(_guid "${_dia}/lib${_dia_sub}/diaguids.lib")
+  foreach(_file IN ITEMS "${_dia}/include/dia2.h" "${_dia}/include/diacreate.h"
+                         "${_dia}/include/cvconst.h" "${_guid}" "${_dia}/bin${_dia_sub}/msdia140.dll")
+    if(NOT EXISTS "${_file}")
+      message(FATAL_ERROR "Missing ${_file}. Run setup-sysroot.ps1 again.")
+    endif()
+  endforeach()
+  set(LLVM_ENABLE_DIA_SDK ON CACHE BOOL "Enable Microsoft DIA" FORCE)
+  set(MSVC_DIA_SDK_DIR "${_dia}" CACHE PATH "DIA from xwin catalog" FORCE)
+  set(DIASDK_INCLUDE_DIR "${_dia}/include" CACHE PATH "DIA headers" FORCE)
+  set(DIASDK_LIBRARIES "${_guid}" CACHE FILEPATH "DIA GUID library" FORCE)
+else()
+  set(LLVM_ENABLE_DIA_SDK OFF CACHE BOOL "Enable Microsoft DIA" FORCE)
+  unset(MSVC_DIA_SDK_DIR CACHE)
+  unset(DIASDK_INCLUDE_DIR CACHE)
+  unset(DIASDK_LIBRARIES CACHE)
+  set(_dia "disabled")
+endif()
+
+# LLVM 在編譯器初始檢查之後才加入 /winsysroot。先為 CMake 探測提供標頭與程式庫。
+file(GLOB _vc_dirs LIST_DIRECTORIES true "${_root}/VC/Tools/MSVC/[0-9]*")
+file(GLOB _sdk_dirs LIST_DIRECTORIES true "${_root}/Windows Kits/10/Lib/[0-9]*")
+if(NOT _vc_dirs OR NOT _sdk_dirs)
+  message(FATAL_ERROR "Missing CRT or Windows SDK below ${_root}")
+endif()
+list(SORT _vc_dirs COMPARE NATURAL ORDER DESCENDING)
+list(SORT _sdk_dirs COMPARE NATURAL ORDER DESCENDING)
+list(GET _vc_dirs 0 _vc)
+list(GET _sdk_dirs 0 _sdk)
+get_filename_component(_sdk_ver "${_sdk}" NAME)
+set(_inc "${_root}/Windows Kits/10/Include/${_sdk_ver}")
+if(_use_dia AND NOT EXISTS "${_vc}/include/atlbase.h")
+  message(FATAL_ERROR "Missing ATL. Re-run setup-sysroot.ps1 with xwin 0.10.0.")
+endif()
+if(CMAKE_HOST_WIN32)
+  set(ENV{INCLUDE} "${_vc}/include;${_inc}/ucrt;${_inc}/shared;${_inc}/um;${_inc}/winrt;$ENV{INCLUDE}")
+  set(ENV{LIB} "${_vc}/lib/${_host};${_sdk}/um/${_host};${_sdk}/ucrt/${_host};$ENV{LIB}")
+endif()
+message(STATUS "MSVC host architecture: ${_host}, DIA SDK: ${_dia}")
 
 set(LLVM_ENABLE_ZLIB "FORCE_ON" CACHE STRING "")
 set(ZLIB_INCLUDE_DIR "${DEP_DIR}/include" CACHE PATH "")
@@ -81,15 +161,11 @@ set(LIBXML2_LIBRARIES "${DEP_DIR}/lib/libxml2.lib;${DEP_DIR}/lib/libiconv.lib;${
 
 # 8. LLDB 腳本
 set(LLDB_ENABLE_PYTHON ON CACHE BOOL "")
-set(Python3_ROOT_DIR "${DEP_DIR}" CACHE PATH "")
-set(Python3_INCLUDE_DIR "${DEP_DIR}/include/python3.14" CACHE PATH "")
-set(Python3_LIBRARY "${DEP_DIR}/lib/python314.lib" CACHE FILEPATH "")
-# 建置期間的腳本 (libc++ 的 generate_iwyu_mapping.py、OpenMP 的
-# message-converter.py 等) 會 import 與腳本同目錄的模組。若這個 python.exe
-# 旁有 python3XX._pth (embeddable 版的作法) 或設定了 PYTHONSAFEPATH，
-# 腳本目錄不會加入 sys.path 而失敗。這種情況請改用一般安裝的 Python 3.14：
-#   cmake ... -DPython3_EXECUTABLE=C:/Python314/python.exe
-set(Python3_EXECUTABLE "${DEP_DIR}/bin/python.exe" CACHE FILEPATH "")
+# lldb Python路徑預設硬編碼 需要使其使用時尋找
+set(LLDB_EMBED_PYTHON_HOME OFF CACHE BOOL "" FORCE)
+set(LLDB_RELOCATABLE_PYTHON ON CACHE BOOL "" FORCE)
+set(LLVM_USE_RELATIVE_PATHS_IN_FILES ON CACHE BOOL "")
+set(LLVM_USE_RELATIVE_PATHS_IN_DEBUG_INFO ON CACHE BOOL "")
 
 set(LLDB_ENABLE_LUA ON CACHE BOOL "")
 set(LUA_INCLUDE_DIR "${DEP_DIR}/include/lua55" CACHE PATH "")
