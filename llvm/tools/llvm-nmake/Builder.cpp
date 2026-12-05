@@ -467,8 +467,21 @@ static std::string expandEnvRefs(StringRef V,
   return Out;
 }
 
+// An unquoted, unescaped & | < or > needs the shell.
 static bool hasShellOperator(StringRef S) {
-  return S.find_first_of("&|<>") != StringRef::npos;
+  bool InQuote = false;
+  for (size_t I = 0; I < S.size(); ++I) {
+    char C = S[I];
+    if (C == '"')
+      InQuote = !InQuote;
+    else if (InQuote)
+      continue;
+    else if (C == '^')
+      ++I;
+    else if (C == '&' || C == '|' || C == '<' || C == '>')
+      return true;
+  }
+  return false;
 }
 
 static std::string toHex(int V) {

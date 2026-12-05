@@ -155,9 +155,8 @@ void Makefile::setMacro(const std::string &Name, const std::string &Value,
 }
 
 void Makefile::undefMacro(const std::string &Name) {
-  auto It = Macros.find(Name);
-  if (It != Macros.end() && It->second.Level < LevelCommand)
-    Macros.erase(It);
+  // !UNDEF removes the macro whatever defined it, including the command line.
+  Macros.erase(Name);
 }
 
 const Macro *Makefile::getMacro(StringRef Name) const {
@@ -566,6 +565,27 @@ void Makefile::macroDefinition(StringRef Line, size_t Eq,
     if (isSpace(C))
       fatal(Where, 1036, "syntax error : too many names to left of '='");
   std::string Value = trim(Line.substr(Eq + 1));
+  // A one-character name may be used without parentheses; spell $X as $(X)
+  // so the self-reference below sees it.
+  if (Name.size() == 1) {
+    std::string V;
+    for (size_t I = 0; I < Value.size(); ++I) {
+      if (Value[I] == '$' && I + 1 < Value.size()) {
+        if (Value[I + 1] == '$') {
+          V += "$$";
+          ++I;
+          continue;
+        }
+        if (Value[I + 1] == Name[0]) {
+          V += "$(" + Name + ")";
+          ++I;
+          continue;
+        }
+      }
+      V += Value[I];
+    }
+    Value = V;
+  }
   // A macro that refers to itself takes its previous value.
   std::string Self = "$(" + Name;
   size_t P = 0;

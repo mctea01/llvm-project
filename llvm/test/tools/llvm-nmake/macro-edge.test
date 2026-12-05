@@ -1,0 +1,21 @@
+# UNSUPPORTED: system-windows
+## !UNDEF removes a command-line macro, $X self-references take the old
+## value, and set keeps escaped shell characters.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f m.mak CFG=release | FileCheck %s
+# CHECK:      cfg=debug
+# CHECK-NEXT: x=old new
+# CHECK-NEXT: v=TEST&1
+
+#--- m.mak
+!UNDEF CFG
+CFG=debug
+X=old
+X=$X new
+
+all:
+    echo cfg=$(CFG)
+    echo x=$(X)
+    set NM_V=TEST^&1
+    echo "v=$$NM_V"
