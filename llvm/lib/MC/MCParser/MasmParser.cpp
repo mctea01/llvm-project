@@ -10747,6 +10747,10 @@ bool MasmParser::parseDirectiveInvoke(SMLoc Loc) {
         continue;
       }
       if (Size <= Word) {
+        if (A.IsReg && A.RegSize > Word)
+          return Error(Loc, "register '" + A.Text +
+                                "' is too large for an argument of " +
+                                Twine(Size) + " bytes");
         if (A.IsReg && A.RegSize < Word) {
           Text += std::string(Signed ? "movsx " : "movzx ") + Acc + ", " +
                   A.Text + "\npush " + Acc + "\n";

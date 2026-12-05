@@ -2,10 +2,12 @@
 ; RUN: llvm-objdump -d %t.obj | FileCheck %s
 ; RUN: llvm-objdump -d --triple=i386-unknown-code16 --section=code16 %t.obj | FileCheck %s --check-prefix=W16
 ; RUN: not llvm-ml -c /omf %s /Fo %t2.obj 2>&1 | FileCheck %s --check-prefix=OMF
+; RUN: not llvm-ml -m32 -DBADREG -filetype=obj %s /Fo %t3.obj 2>&1 | FileCheck %s --check-prefix=BADREG
 
 ; A USE16 segment holds 16-bit code; the code size returns to 32 bits after
 ; ENDS.
 f proto c :qword
+fw proto c :word
 
 code16 segment use16 'CODE'
 f16 proc
@@ -23,6 +25,9 @@ g16 endp
 ; A qword immediate argument takes four word pushes.
 h16 proc
   invoke f, 1122334455667788h
+ifdef BADREG
+  invoke fw, eax
+endif
   ret
 h16 endp
 code16 ends
@@ -56,3 +61,5 @@ end
 ; W16-NEXT:  83 c4 08          addw $0x8, %sp
 
 ; OMF: error: /omf supports only 32-bit segments
+
+; BADREG: error: register 'eax' is too large for an argument of 2 bytes
