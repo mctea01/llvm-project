@@ -159,3 +159,7 @@
 // FLAT: "-cc1" "-triple" "x86_64-w64-windows-gnu"
 // FLAT-SAME: "-internal-isystem" "[[ROOT]]/include"
 // FLAT: "-L[[ROOT]]/lib"
+// The flat tree wins over a gcc in PATH, as in the MinGW toolchain.
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/gcc/bin \
+// RUN:   %t/f/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=FLAT -DROOT=%t/f %s

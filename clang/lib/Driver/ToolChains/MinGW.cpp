@@ -988,24 +988,33 @@ toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
     }
   }
 
-  // The regular MinGW detection: <clang-bin>/../<triple>, a mingw-w64 tree
-  // at <clang-bin>/.., or a triple-prefixed gcc in PATH.
+  // The regular MinGW detection, in the constructor's order:
+  // <clang-bin>/../<triple>, a flat mingw-w64 tree at <clang-bin>/.., then a
+  // triple-prefixed gcc in PATH.
   for (const std::string &A : Archs) {
     llvm::Triple AT(T);
     AT.setArchName(A);
     std::string SubdirName;
-    if (findClangRelativeSysroot(D, AT, AT, SubdirName) || findGcc(AT, AT)) {
+    if (findClangRelativeSysroot(D, AT, AT, SubdirName)) {
       ArchName = A;
       return FallbackSysroot::System;
     }
   }
-  // A flat mingw-w64 tree at <clang-bin>/..: use it as the sysroot, so that
-  // its include and lib directories are searched when cross compiling too.
+  // Use a flat tree as the sysroot, so that its include and lib directories
+  // are searched when cross compiling too.
   std::string InstallBase = std::string(llvm::sys::path::parent_path(D.Dir));
   if (looksLikeMinGWSysroot(InstallBase)) {
     PortableRoot = InstallBase;
     ArchName = Archs.front();
     return FallbackSysroot::Portable;
+  }
+  for (const std::string &A : Archs) {
+    llvm::Triple AT(T);
+    AT.setArchName(A);
+    if (findGcc(AT, AT)) {
+      ArchName = A;
+      return FallbackSysroot::System;
+    }
   }
   return FallbackSysroot::None;
 }
