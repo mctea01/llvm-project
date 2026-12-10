@@ -8,6 +8,7 @@
 # CHECK: path rule src/a.obj
 # CHECK: lame rule lib/c.obj from ./lib/c.c
 # CHECK: later rule b.obj
+# CHECK: redefined a rule out/x.obj from a/x.c
 # CHECK: found=yes
 
 #--- r.mak
@@ -24,13 +25,24 @@ srcdir = .
 {$(srcdir)/lib/}.c{lib/}.obj:
     echo lame rule $@ from $<
 
+{a}.c{out}.obj:
+    echo first a rule $@
+
+{b}.c{out}.obj:
+    echo b rule $@
+
+{a}.c{out}.obj:
+    echo redefined a rule $@ from $<
+
 !IF EXISTS("r.mak")
 FOUND = yes
 !ENDIF
 
-all: src/a.obj lib/c.obj b.obj
+all: src/a.obj lib/c.obj b.obj out/x.obj
     echo found=$(FOUND)
 
 #--- src/a.c
 #--- b.c
 #--- lib/c.c
+#--- a/x.c
+#--- b/x.c

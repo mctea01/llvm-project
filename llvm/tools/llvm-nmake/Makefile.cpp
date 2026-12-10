@@ -738,20 +738,19 @@ bool Makefile::inferenceRuleLine(StringRef Left, bool Batch, StringRef Cmd,
   if (R.ToPath == ".")
     R.ToPath.clear();
   R.Batch = Batch;
-  int Index = -1;
+  // A redefinition replaces the old rule and, like any later definition,
+  // takes precedence over rules defined before it, so it moves to the end.
   for (size_t I = 0; I < Rules.size(); ++I) {
     InferenceRule &O = Rules[I];
     if (StringRef(O.FromExt).equals_insensitive(R.FromExt) &&
         StringRef(O.ToExt).equals_insensitive(R.ToExt) &&
-        equalsPath(O.FromPath, R.FromPath) && equalsPath(O.ToPath, R.ToPath))
-      Index = (int)I;
+        equalsPath(O.FromPath, R.FromPath) && equalsPath(O.ToPath, R.ToPath)) {
+      Rules.erase(Rules.begin() + I);
+      break;
+    }
   }
-  if (Index >= 0)
-    Rules[Index] = std::move(R);
-  else {
-    Index = (int)Rules.size();
-    Rules.push_back(std::move(R));
-  }
+  int Index = (int)Rules.size();
+  Rules.push_back(std::move(R));
   CurRule = Index;
   if (!Cmd.trim().empty())
     addCommand(Cmd.trim(), {}, Where);
