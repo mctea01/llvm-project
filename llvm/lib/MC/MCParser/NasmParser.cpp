@@ -1365,7 +1365,11 @@ bool NasmParser::parseDataItem(unsigned Size) {
   }
   if (T.is(AsmToken::Question)) {
     Lex();
-    Out.emitZeros(Size);
+    // Uninitialized data only reserves space in absolute and struc space.
+    if (InAbsolute)
+      AbsCounter += Size;
+    else
+      Out.emitZeros(Size);
     return false;
   }
   // Floating-point constant.

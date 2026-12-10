@@ -1305,6 +1305,18 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
 
 void NasmPreprocessor::trackStandardMacros(const std::vector<Token> &LineToks) {
   std::vector<Token> Toks = trim(LineToks);
+  // The primitive "[bits 16]" form also changes __BITS__ (but "[section]"
+  // leaves __SECT__ alone).
+  if (Toks.size() > 2 && Toks.front().Kind == TK_Op &&
+      Toks.front().Text == "[" && Toks.back().Kind == TK_Op &&
+      Toks.back().Text == "]") {
+    std::vector<Token> Inner =
+        trim(std::vector<Token>(Toks.begin() + 1, Toks.end() - 1));
+    if (!Inner.empty() && Inner[0].Kind == TK_Ident &&
+        StringRef(Inner[0].Text).equals_insensitive("bits"))
+      define("__BITS__", StringRef(join(Inner, 1)).trim());
+    return;
+  }
   if (Toks.empty() || Toks[0].Kind != TK_Ident)
     return;
   std::string First = StringRef(Toks[0].Text).lower();
