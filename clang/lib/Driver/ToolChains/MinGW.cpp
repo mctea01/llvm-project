@@ -938,7 +938,8 @@ static void getMinGWArchNames(const llvm::Triple &T,
 
 toolchains::MinGW::FallbackSysroot
 toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
-                                       std::string &PortableRoot) {
+                                       std::string &PortableRoot,
+                                       std::string &ArchName) {
   llvm::SmallVector<std::string, 3> Archs;
   getMinGWArchNames(T, Archs);
 
@@ -948,12 +949,18 @@ toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
   llvm::sys::path::append(Root, "..", "sysroot", "mingw");
   llvm::sys::path::remove_dots(Root, /*remove_dot_dot=*/true);
   if (llvm::sys::fs::is_directory(Root)) {
-    bool Found = looksLikeMinGWSysroot(std::string(Root));
-    for (const std::string &A : Archs)
-      for (StringRef Suffix : {"-w64-mingw32", "-w64-mingw32ucrt"})
-        Found |= llvm::sys::fs::is_directory(Root + "/" + A + Suffix);
-    if (Found) {
+    for (const std::string &A : Archs) {
+      for (StringRef Suffix : {"-w64-mingw32", "-w64-mingw32ucrt"}) {
+        if (llvm::sys::fs::is_directory(Root + "/" + A + Suffix)) {
+          PortableRoot = std::string(Root);
+          ArchName = A;
+          return FallbackSysroot::Portable;
+        }
+      }
+    }
+    if (looksLikeMinGWSysroot(std::string(Root))) {
       PortableRoot = std::string(Root);
+      ArchName = Archs.front();
       return FallbackSysroot::Portable;
     }
   }
@@ -964,12 +971,15 @@ toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
     llvm::Triple AT(T);
     AT.setArchName(A);
     std::string SubdirName;
-    if (findClangRelativeSysroot(D, AT, AT, SubdirName) || findGcc(AT, AT))
+    if (findClangRelativeSysroot(D, AT, AT, SubdirName) || findGcc(AT, AT)) {
+      ArchName = A;
       return FallbackSysroot::System;
+    }
   }
-  if (looksLikeMinGWSysroot(
-          std::string(llvm::sys::path::parent_path(D.Dir))))
+  if (looksLikeMinGWSysroot(std::string(llvm::sys::path::parent_path(D.Dir)))) {
+    ArchName = Archs.front();
     return FallbackSysroot::System;
+  }
   return FallbackSysroot::None;
 }
 
@@ -1002,20 +1012,16 @@ toolchains::MinGW::GetUnwindLibType(const ArgList &Args) const {
 // An llvm-mingw tree keeps its compiler-rt next to its own clang. Use it
 // when this clang has no MinGW compiler-rt of its own.
 std::string toolchains::MinGW::getCompilerRT(const ArgList &Args,
-                                             StringRef Component,
-                                             FileType Type,
+                                             StringRef Component, FileType Type,
                                              bool IsFortran) const {
-  std::string Path =
-      ToolChain::getCompilerRT(Args, Component, Type, IsFortran);
+  std::string Path = ToolChain::getCompilerRT(Args, Component, Type, IsFortran);
   if (!getDriver().ImplicitMinGW || getVFS().exists(Path))
     return Path;
 
-  std::string OldName =
-      buildCompilerRTBasename(Args, Component, Type, /*AddArch=*/true,
-                              IsFortran);
-  std::string NewName =
-      buildCompilerRTBasename(Args, Component, Type, /*AddArch=*/false,
-                              IsFortran);
+  std::string OldName = buildCompilerRTBasename(Args, Component, Type,
+                                                /*AddArch=*/true, IsFortran);
+  std::string NewName = buildCompilerRTBasename(Args, Component, Type,
+                                                /*AddArch=*/false, IsFortran);
   llvm::SmallString<128> ClangLib(Base);
   llvm::sys::path::append(ClangLib, "lib", "clang");
   std::error_code EC;

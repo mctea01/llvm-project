@@ -95,3 +95,25 @@
 // RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
 // RUN:   %t/s/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
 // RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
+
+// --- The architecture spelling found on disk is kept (i686, not i386), and
+// -m32/-m64 pick the directory to probe.
+// RUN: mkdir -p %t/x/bin %t/x/sysroot/mingw/i686-w64-mingw32/include
+// RUN: mkdir -p %t/x/sysroot/mingw/i686-w64-mingw32/lib
+// RUN: ln -s %clang %t/x/bin/clang
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/x/bin/clang -no-canonical-prefixes --target=i686-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=X86 -DROOT=%t/x %s
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/x/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -m32 -### -c %s 2>&1 | FileCheck --check-prefix=X86 -DROOT=%t/x %s
+// X86: "-cc1" "-triple" "i686-w64-windows-gnu"
+// X86-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/i686-w64-mingw32/include"
+// Only a 32-bit sysroot: -m64 finds nothing and keeps MSVC.
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/x/bin/clang -no-canonical-prefixes --target=i686-pc-windows \
+// RUN:   -m64 -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/m/bin/clang -no-canonical-prefixes --target=i686-pc-windows \
+// RUN:   -m64 -### -c %s 2>&1 | FileCheck --check-prefix=X64 %s
+// X64: "-cc1" "-triple" "x86_64-w64-windows-gnu"

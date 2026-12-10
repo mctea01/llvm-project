@@ -1445,7 +1445,8 @@ bool Driver::loadDefaultConfigFiles(llvm::cl::ExpansionContext &ExpCtx) {
 
 void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
   if (IsCLMode() || IsDXCMode() || !SysRoot.empty() ||
-      Args.hasArg(options::OPT__SLASH_winsysroot, options::OPT__SLASH_vctoolsdir,
+      Args.hasArg(options::OPT__SLASH_winsysroot,
+                  options::OPT__SLASH_vctoolsdir,
                   options::OPT__SLASH_winsdkdir) ||
       Args.getLastArgValue(options::OPT_fuse_ld_EQ)
           .starts_with_insensitive("bfd"))
@@ -1468,15 +1469,19 @@ void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
   llvm::Triple GNU(T);
   GNU.setVendorName("w64");
   GNU.setEnvironment(llvm::Triple::GNU);
+  // Probe with the architecture that -m32/-m64 will select.
   if (const Arg *A = Args.getLastArg(options::OPT_m32, options::OPT_m64)) {
-    if (A->getOption().matches(options::OPT_m32) && T.isArch64Bit())
-      GNU.setArch(T.get32BitArchVariant().getArch());
+    llvm::Triple V = A->getOption().matches(options::OPT_m32)
+                         ? T.get32BitArchVariant()
+                         : T.get64BitArchVariant();
+    if (V.getArch() != llvm::Triple::UnknownArch && V.getArch() != T.getArch())
+      GNU.setArch(V.getArch());
   }
 
   // 3. <prefix>/sysroot/mingw, 4. a system mingw-w64 installation.
-  std::string MinGWRoot;
+  std::string MinGWRoot, ArchName;
   toolchains::MinGW::FallbackSysroot Found =
-      toolchains::MinGW::findFallbackSysroot(*this, GNU, MinGWRoot);
+      toolchains::MinGW::findFallbackSysroot(*this, GNU, MinGWRoot, ArchName);
   if (Found == toolchains::MinGW::FallbackSysroot::None)
     return;
 
@@ -1485,8 +1490,9 @@ void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
       toolchains::MSVCToolChain::PortableSysrootState::Incomplete)
     Diag(diag::warn_drv_portable_msvc_sysroot_incomplete) << MSVCRoot;
 
-  // Keep the original arch; -m32/-m64 are applied later as usual.
-  GNU.setArch(T.getArch(), T.getSubArch());
+  // Use the spelling found on disk (e.g. i686, not i386), already adjusted
+  // for -m32/-m64, so that the MinGW toolchain finds the same directories.
+  GNU.setArchName(ArchName);
   TargetTriple = GNU.str();
   if (Found == toolchains::MinGW::FallbackSysroot::Portable)
     SysRoot = MinGWRoot;
