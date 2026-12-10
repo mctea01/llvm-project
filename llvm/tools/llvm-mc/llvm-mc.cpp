@@ -200,6 +200,25 @@ static cl::opt<std::string> MainFileName(
     cl::desc("Specifies the name we should consider the input file"),
     cl::cat(MCCategory));
 
+static cl::opt<bool>
+    NasmSyntax("nasm", cl::desc("Parse the input as NASM-syntax assembly"),
+               cl::cat(MCCategory));
+
+static cl::list<std::string> NasmDefines(
+    "nasm-define",
+    cl::desc("With --nasm, define a preprocessor macro (NAME or NAME=VALUE)"),
+    cl::cat(MCCategory));
+
+static cl::list<std::string>
+    NasmUndefines("nasm-undefine",
+                  cl::desc("With --nasm, undefine a preprocessor macro"),
+                  cl::cat(MCCategory));
+
+static cl::opt<bool> NasmPreprocessOnly(
+    "nasm-preprocess-only",
+    cl::desc("With --nasm, print the preprocessed source and stop"),
+    cl::cat(MCCategory));
+
 static cl::opt<bool> LexMasmIntegers(
     "masm-integers",
     cl::desc("Enable binary and hex masm integers (0b110 and 0ABCh)"),
@@ -354,7 +373,8 @@ static int AssembleInput(const char *ProgName, const Target *TheTarget,
                          MCAsmInfo &MAI, MCSubtargetInfo &STI,
                          MCInstrInfo &MCII, MCTargetOptions const &MCOptions) {
   std::unique_ptr<MCAsmParser> Parser(
-      createMCAsmParser(SrcMgr, Ctx, Str, MAI));
+      NasmSyntax ? createMCNasmParser(SrcMgr, Ctx, Str, MAI)
+                 : createMCAsmParser(SrcMgr, Ctx, Str, MAI));
   std::unique_ptr<MCTargetAsmParser> TAP(
       TheTarget->createMCAsmParser(STI, *Parser, MCII));
 
@@ -372,6 +392,14 @@ static int AssembleInput(const char *ProgName, const Target *TheTarget,
   Parser->getLexer().setLexMasmIntegers(LexMasmIntegers);
   Parser->getLexer().setLexMasmHexFloats(LexMasmHexFloats);
   Parser->getLexer().setLexMotorolaIntegers(LexMotorolaIntegers);
+  if (NasmSyntax) {
+    for (const std::string &D : NasmDefines)
+      Parser->addCommandLineOption("-D" + D);
+    for (const std::string &U : NasmUndefines)
+      Parser->addCommandLineOption("-U" + U);
+    if (NasmPreprocessOnly)
+      Parser->addCommandLineOption("-E");
+  }
 
   int Res = Parser->Run(NoInitialTextSection);
 

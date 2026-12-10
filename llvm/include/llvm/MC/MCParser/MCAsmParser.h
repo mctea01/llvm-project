@@ -223,6 +223,13 @@ public:
 
   virtual bool isParsingMasm() const { return false; }
 
+  /// True when parsing NASM syntax (see createMCNasmParser).
+  virtual bool isParsingNasm() const { return false; }
+
+  /// NASM: true after DEFAULT REL, so memory operands without a base or
+  /// index register are RIP-relative in 64-bit mode.
+  virtual bool isNasmDefaultRel() const { return false; }
+
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
   /// MASM: apply an option given on the assembler command line, written as
@@ -401,6 +408,10 @@ LLVM_ABI MCAsmParser *createMCAsmParser(SourceMgr &, MCContext &, MCStreamer &,
 LLVM_ABI MCAsmParser *createMCMasmParser(SourceMgr &, MCContext &, MCStreamer &,
                                          const MCAsmInfo &, struct tm,
                                          unsigned CB = 0);
+
+/// Create an MCAsmParser instance for parsing NASM-style assembly.
+LLVM_ABI MCAsmParser *createMCNasmParser(SourceMgr &, MCContext &, MCStreamer &,
+                                         const MCAsmInfo &);
 
 } // end namespace llvm
 

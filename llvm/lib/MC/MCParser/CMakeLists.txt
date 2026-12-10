@@ -11,6 +11,9 @@ add_llvm_component_library(LLVMMCParser
   MCAsmParserExtension.cpp
   MCTargetAsmParser.cpp
   MasmParser.cpp
+  NasmLexer.cpp
+  NasmParser.cpp
+  NasmPreprocessor.cpp
   WasmAsmParser.cpp
   XCOFFAsmParser.cpp
 

@@ -1278,6 +1278,16 @@ private:
   unsigned IdentifyMasmOperator(StringRef Name);
   bool ParseMasmOperator(unsigned OpKind, int64_t &Val);
   bool ParseRoundingModeOp(SMLoc Start, OperandVector &Operands);
+  bool parseNasmOperand(OperandVector &Operands, StringRef Name);
+  bool parseNasmMemory(OperandVector &Operands, StringRef Name, unsigned Size,
+                       SMLoc Start);
+  struct NasmEARegister {
+    MCRegister Reg;
+    int64_t Scale;
+    bool ExplicitScale;
+  };
+  bool parseNasmAddressTerm(bool Negate, SmallVectorImpl<NasmEARegister> &Regs,
+                            const MCExpr *&Disp, SMLoc &End);
   bool parseCFlagsOp(OperandVector &Operands);
   bool ParseIntelNamedOperator(StringRef Name, IntelExprStateMachine &SM,
                                bool &ParseError, SMLoc &End);
@@ -1559,6 +1569,15 @@ bool X86AsmParser::MatchRegisterByName(MCRegister &RegNo, StringRef RegName,
   // If the match failed, try the register name as lowercase.
   if (!RegNo)
     RegNo = MatchRegisterName(RegName.lower());
+
+  // NASM spells the x87 stack registers st0 to st7.
+  if (!RegNo && getParser().isParsingNasm() && RegName.size() == 3 &&
+      RegName.take_front(2).equals_insensitive("st") && RegName[2] >= '0' &&
+      RegName[2] <= '7') {
+    static const MCPhysReg STRegs[] = {X86::ST0, X86::ST1, X86::ST2, X86::ST3,
+                                       X86::ST4, X86::ST5, X86::ST6, X86::ST7};
+    RegNo = STRegs[RegName[2] - '0'];
+  }
 
   // The "flags" and "mxcsr" registers cannot be referenced directly.
   // Treat it as an identifier instead.
@@ -1907,6 +1926,8 @@ bool X86AsmParser::VerifyAndAdjustOperands(OperandVector &OrigOperands,
 }
 
 bool X86AsmParser::parseOperand(OperandVector &Operands, StringRef Name) {
+  if (getParser().isParsingNasm())
+    return parseNasmOperand(Operands, Name);
   if (isParsingIntelSyntax())
     return parseIntelOperand(Operands, Name);
 
@@ -3057,6 +3078,439 @@ bool X86AsmParser::parseIntelOperand(OperandVector &Operands, StringRef Name) {
   return false;
 }
 
+//===----------------------------------------------------------------------===//
+// NASM operands
+//===----------------------------------------------------------------------===//
+
+static unsigned nasmSizeKeyword(StringRef L) {
+  return StringSwitch<unsigned>(L)
+      .Case("byte", 8)
+      .Case("word", 16)
+      .Case("dword", 32)
+      .Case("qword", 64)
+      .Case("mmword", 64)
+      .Case("tword", 80)
+      .Case("oword", 128)
+      .Case("xmmword", 128)
+      .Case("yword", 256)
+      .Case("ymmword", 256)
+      .Case("zword", 512)
+      .Case("zmmword", 512)
+      .Default(0);
+}
+
+static bool isNasmBranch(StringRef Name) {
+  std::string L = Name.lower();
+  return StringRef(L).starts_with("j") || L == "call" || L == "loop" ||
+         L == "loope" || L == "loopz" || L == "loopne" || L == "loopnz" ||
+         L == "xbegin";
+}
+
+// Fold "L op R" for the multiplicative NASM operators, with NASM semantics
+// for constants ("/" and "%" are unsigned, "//" and "%%" are signed).
+static const MCExpr *foldNasmMul(const MCExpr *L, const MCExpr *R,
+                                 AsmToken::TokenKind K, bool Signed,
+                                 MCContext &Ctx, MCAssembler *Asm,
+                                 StringRef &Err) {
+  int64_t A, B;
+  if (L->evaluateAsAbsolute(A, Asm) && R->evaluateAsAbsolute(B, Asm)) {
+    if (K != AsmToken::Star && B == 0) {
+      Err = "division by zero";
+      return nullptr;
+    }
+    int64_t V;
+    if (K == AsmToken::Star)
+      V = int64_t(uint64_t(A) * uint64_t(B));
+    else if (K == AsmToken::Slash)
+      V = Signed ? A / B : int64_t(uint64_t(A) / uint64_t(B));
+    else
+      V = Signed ? A % B : int64_t(uint64_t(A) % uint64_t(B));
+    return MCConstantExpr::create(V, Ctx);
+  }
+  if (K == AsmToken::Star)
+    return MCBinaryExpr::createMul(L, R, Ctx);
+  if (K == AsmToken::Slash)
+    return MCBinaryExpr::createDiv(L, R, Ctx);
+  return MCBinaryExpr::createMod(L, R, Ctx);
+}
+
+// Parse one term of a NASM effective address: a product of factors, at most
+// one of which is a register. Registers are collected with their scale and
+// everything else is added to Disp.
+bool X86AsmParser::parseNasmAddressTerm(bool Negate,
+                                        SmallVectorImpl<NasmEARegister> &Regs,
+                                        const MCExpr *&Disp, SMLoc &End) {
+  MCAsmParser &Parser = getParser();
+  MCContext &Ctx = getContext();
+  MCAssembler *Asm = getStreamer().getAssemblerPtr();
+  MCRegister Reg;
+  SMLoc RegLoc;
+  const MCExpr *Val = nullptr;
+  AsmToken::TokenKind Op = AsmToken::Star;
+  bool Signed = false;
+  bool First = true;
+  StringRef Err;
+  while (true) {
+    SMLoc Loc = getTok().getLoc();
+    MCRegister R;
+    SMLoc RS, RE;
+    if (getTok().is(AsmToken::Identifier) &&
+        !ParseRegister(R, RS, RE, /*RestoreOnFailure=*/true)) {
+      if (Reg)
+        return Error(Loc, "invalid effective address: two registers "
+                          "multiplied");
+      if (!First && Op != AsmToken::Star)
+        return Error(Loc, "invalid effective address: register in a "
+                          "division");
+      Reg = R;
+      RegLoc = RS;
+      End = RE;
+    } else {
+      if (Parser.hasPendingError())
+        return true;
+      const MCExpr *F;
+      if (Parser.parsePrimaryExpr(F, End, nullptr))
+        return true;
+      if (!Val) {
+        if (Reg && Op != AsmToken::Star)
+          return Error(Loc, "invalid effective address: register in a "
+                            "division");
+        Val = F;
+      } else {
+        if (Reg && Op != AsmToken::Star)
+          return Error(Loc, "invalid effective address: register in a "
+                            "division");
+        Val = foldNasmMul(Val, F, Op, Signed, Ctx, Asm, Err);
+        if (!Val)
+          return Error(Loc, Err);
+      }
+    }
+    First = false;
+    AsmToken::TokenKind K = getTok().getKind();
+    if (K != AsmToken::Star && K != AsmToken::Slash && K != AsmToken::Percent)
+      break;
+    Op = K;
+    Signed = getTok().getString().size() == 2;
+    Lex();
+  }
+
+  if (Reg) {
+    int64_t Scale = 1;
+    if (Val && !Val->evaluateAsAbsolute(Scale, Asm))
+      return Error(RegLoc, "invalid effective address: scale is not a "
+                           "constant");
+    if (Negate)
+      Scale = -Scale;
+    for (auto &P : Regs)
+      if (P.Reg == Reg) {
+        P.Scale += Scale;
+        P.ExplicitScale |= Val != nullptr;
+        return false;
+      }
+    Regs.push_back({Reg, Scale, Val != nullptr});
+    return false;
+  }
+
+  int64_t A, B;
+  if (!Disp) {
+    if (!Negate)
+      Disp = Val;
+    else if (Val->evaluateAsAbsolute(A, Asm))
+      Disp = MCConstantExpr::create(int64_t(0 - uint64_t(A)), Ctx);
+    else
+      Disp = MCUnaryExpr::createMinus(Val, Ctx);
+    return false;
+  }
+  if (Disp->evaluateAsAbsolute(A, Asm) && Val->evaluateAsAbsolute(B, Asm)) {
+    Disp = MCConstantExpr::create(
+        int64_t(Negate ? uint64_t(A) - uint64_t(B) : uint64_t(A) + uint64_t(B)),
+        Ctx);
+    return false;
+  }
+  Disp = Negate ? MCBinaryExpr::createSub(Disp, Val, Ctx)
+                : MCBinaryExpr::createAdd(Disp, Val, Ctx);
+  return false;
+}
+
+static bool isVectorIndexReg(MCRegister R) {
+  return getX86MCRegisterClass(X86::VR128XRegClassID).contains(R) ||
+         getX86MCRegisterClass(X86::VR256XRegClassID).contains(R) ||
+         getX86MCRegisterClass(X86::VR512RegClassID).contains(R);
+}
+
+// Parse a NASM memory reference "[...]"; the current token is '['.
+bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
+                                   unsigned Size, SMLoc Start) {
+  MCAsmParser &Parser = getParser();
+  MCContext &Ctx = getContext();
+  Lex(); // '['
+
+  MCRegister SegReg;
+  bool Rel = false, Abs = false, NoSplit = false;
+  while (getTok().is(AsmToken::Identifier)) {
+    std::string L = getTok().getIdentifier().lower();
+    if (L == "rel" || L == "abs") {
+      Rel = L == "rel";
+      Abs = L == "abs";
+      Lex();
+      continue;
+    }
+    if (L == "nosplit") {
+      NoSplit = true;
+      Lex();
+      continue;
+    }
+    if (unsigned DS = nasmSizeKeyword(L)) {
+      if (DS == 8)
+        ForcedDispEncoding = DispEncoding_Disp8;
+      else if (DS == 16 || DS == 32)
+        ForcedDispEncoding = DispEncoding_Disp32;
+      else if (DS != 64)
+        return TokError("invalid displacement size");
+      Lex();
+      continue;
+    }
+    if (getLexer().peekTok().is(AsmToken::Colon)) {
+      MCRegister R;
+      SMLoc RS, RE;
+      if (ParseRegister(R, RS, RE, /*RestoreOnFailure=*/true))
+        break;
+      if (!getX86MCRegisterClass(X86::SEGMENT_REGRegClassID).contains(R))
+        return Error(RS, "invalid segment register");
+      SegReg = R;
+      Lex(); // ':'
+      continue;
+    }
+    break;
+  }
+
+  SmallVector<NasmEARegister, 4> Regs;
+  const MCExpr *Disp = nullptr;
+  SMLoc End;
+  bool Negate = false;
+  if (getTok().is(AsmToken::Plus)) {
+    Lex();
+  } else if (getTok().is(AsmToken::Minus)) {
+    Negate = true;
+    Lex();
+  }
+  while (true) {
+    if (parseNasmAddressTerm(Negate, Regs, Disp, End))
+      return true;
+    if (getTok().is(AsmToken::Plus))
+      Negate = false;
+    else if (getTok().is(AsmToken::Minus))
+      Negate = true;
+    else
+      break;
+    Lex();
+  }
+  if (getTok().isNot(AsmToken::RBrac))
+    return TokError("expected `]' at end of memory reference");
+  End = getTok().getEndLoc();
+  Lex();
+
+  // Turn the register vector into base, index and scale.
+  SmallVector<NasmEARegister, 4> Live;
+  for (auto &P : Regs) {
+    if (P.Scale < 0)
+      return Error(Start, "invalid effective address: negative register "
+                          "scale");
+    if (P.Scale != 0)
+      Live.push_back(P);
+  }
+  auto ValidScale = [](int64_t S) {
+    return S == 1 || S == 2 || S == 4 || S == 8;
+  };
+  MCRegister BaseReg, IndexReg;
+  int64_t Scale = 1;
+  if (Live.size() == 1) {
+    MCRegister R = Live[0].Reg;
+    int64_t S = Live[0].Scale;
+    if (isVectorIndexReg(R)) {
+      IndexReg = R;
+      Scale = S;
+    } else if (S == 1 && !NoSplit) {
+      BaseReg = R;
+    } else if ((S == 3 || S == 5 || S == 9) && !NoSplit) {
+      BaseReg = IndexReg = R;
+      Scale = S - 1;
+    } else if (S == 2 && !NoSplit) {
+      BaseReg = IndexReg = R;
+      Scale = 1;
+    } else {
+      IndexReg = R;
+      Scale = S;
+    }
+  } else if (Live.size() == 2) {
+    NasmEARegister A = Live[0], B = Live[1];
+    // The base is a general register with scale 1; with two candidates, a
+    // register written with an explicit scale ("r10*1") is the index.
+    bool AOk = A.Scale == 1 && !isVectorIndexReg(A.Reg);
+    bool BOk = B.Scale == 1 && !isVectorIndexReg(B.Reg);
+    if (!AOk && !BOk)
+      return Error(Start, "invalid effective address");
+    if (!AOk || (BOk && A.ExplicitScale && !B.ExplicitScale))
+      std::swap(A, B);
+    BaseReg = A.Reg;
+    IndexReg = B.Reg;
+    Scale = B.Scale;
+    // ESP and RSP can only be a base register.
+    if (Scale == 1 && (IndexReg == X86::ESP || IndexReg == X86::RSP))
+      std::swap(BaseReg, IndexReg);
+  } else if (Live.size() > 2) {
+    return Error(Start, "invalid effective address: too many registers");
+  }
+  if (IndexReg && !ValidScale(Scale))
+    return Error(Start, "invalid effective address: impossible scale");
+  if ((BaseReg == X86::SI || BaseReg == X86::DI) &&
+      (IndexReg == X86::BX || IndexReg == X86::BP))
+    std::swap(BaseReg, IndexReg);
+  if (IndexReg == X86::RIP || IndexReg == X86::EIP)
+    return Error(Start, "rip can only be used as a base register");
+
+  StringRef ErrMsg;
+  if ((BaseReg || IndexReg) &&
+      CheckBaseRegAndIndexRegAndScale(BaseReg, IndexReg, Scale, is64BitMode(),
+                                      ErrMsg))
+    return Error(Start, ErrMsg);
+
+  if (!Disp)
+    Disp = MCConstantExpr::create(0, Ctx);
+
+  // DEFAULT REL and [REL ...] make base-less, index-less references
+  // RIP-relative in 64-bit mode, except with an FS or GS override.
+  if (is64BitMode() && !BaseReg && !IndexReg && !Abs &&
+      (Rel || Parser.isNasmDefaultRel()) && SegReg != X86::FS &&
+      SegReg != X86::GS)
+    BaseReg = X86::RIP;
+
+  if (CheckDispOverflow(BaseReg, IndexReg, Disp, Start))
+    return true;
+
+  if (BaseReg || IndexReg || SegReg)
+    Operands.push_back(X86Operand::CreateMem(
+        getPointerWidth(), SegReg, Disp, BaseReg, IndexReg, unsigned(Scale),
+        Start, End, Size, /*DefaultBaseReg=*/MCRegister(),
+        /*SymName=*/StringRef(), /*OpDecl=*/nullptr, /*FrontendSize=*/0,
+        /*UseUpRegs=*/false, /*MaybeDirectBranchDest=*/false));
+  else
+    Operands.push_back(X86Operand::CreateMem(
+        getPointerWidth(), Disp, Start, End, Size, /*SymName=*/StringRef(),
+        /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
+        /*MaybeDirectBranchDest=*/false));
+  return false;
+}
+
+bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
+  MCAsmParser &Parser = getParser();
+  SMLoc Start = getTok().getLoc();
+
+  // Size and distance keywords.
+  unsigned Size = 0;
+  bool To = false;
+  while (getTok().is(AsmToken::Identifier)) {
+    std::string L = getTok().getIdentifier().lower();
+    if (unsigned S = nasmSizeKeyword(L)) {
+      Size = S;
+    } else if (L == "strict" || L == "short") {
+      // NASM's optimizer decides the size of jumps and immediates; the
+      // relaxation in MC does the same, so these only document intent.
+    } else if (L == "near") {
+      if (isNasmBranch(Name))
+        ForcedDispEncoding = DispEncoding_Disp32;
+    } else if (L == "far") {
+      return TokError("far jumps and calls are not supported");
+    } else if (L == "to") {
+      To = true;
+    } else {
+      break;
+    }
+    Lex();
+  }
+
+  // AVX-512 rounding control as a separate operand.
+  if (getTok().is(AsmToken::LCurly))
+    return ParseRoundingModeOp(Start, Operands);
+
+  // NASM accepts "movsx r64, r/m32" for MOVSXD.
+  auto FixMovsx = [&]() {
+    X86Operand &Mnemonic = static_cast<X86Operand &>(*Operands[0]);
+    X86Operand &Op = static_cast<X86Operand &>(*Operands.back());
+    if (Operands.size() == 3 && Mnemonic.isToken() &&
+        Mnemonic.getToken().equals_insensitive("movsx") &&
+        ((Op.isMem() && Op.Mem.Size == 32) ||
+         (Op.isReg() &&
+          getX86MCRegisterClass(X86::GR32RegClassID).contains(Op.getReg()))))
+      Mnemonic.setTokenValue("movsxd");
+  };
+
+  if (getTok().is(AsmToken::LBrac)) {
+    if (parseNasmMemory(Operands, Name, Size, Start))
+      return true;
+    FixMovsx();
+    return false;
+  }
+
+  // Register operand.
+  MCRegister Reg;
+  SMLoc RS, RE;
+  if (getTok().is(AsmToken::Identifier) &&
+      !ParseRegister(Reg, RS, RE, /*RestoreOnFailure=*/true)) {
+    if (Reg == X86::RIP || Reg == X86::EIP)
+      return Error(RS, "rip can only be used as a base register");
+    if (getTok().is(AsmToken::Colon))
+      return Error(RS, "segment overrides go inside the brackets in NASM, "
+                       "as in [fs:rax]");
+    Operands.push_back(X86Operand::CreateReg(Reg, RS, RE));
+    FixMovsx();
+    // "fadd to st1" means "fadd st1, st0".
+    if (To)
+      Operands.push_back(X86Operand::CreateReg(X86::ST0, RS, RE));
+    return false;
+  }
+  if (Parser.hasPendingError())
+    return true;
+  if (To)
+    return Error(Start, "`to' must be followed by an FPU register");
+
+  // Immediate, or the target of a direct branch.
+  const MCExpr *Val;
+  SMLoc End;
+  if (Parser.parseExpression(Val, End))
+    return true;
+  if (isNasmBranch(Name)) {
+    Operands.push_back(X86Operand::CreateMem(
+        getPointerWidth(), Val, Start, End, Size, /*SymName=*/StringRef(),
+        /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
+        /*MaybeDirectBranchDest=*/true));
+    return false;
+  }
+  if (Size && Operands.size() == 1) {
+    // "push word 5": the size picks the operand size of the push.
+    X86Operand &Mnemonic = static_cast<X86Operand &>(*Operands[0]);
+    // The Intel matcher has no sized push mnemonics, so emit the operand
+    // size prefix in front of the default-sized push.
+    if (Mnemonic.isToken() && Mnemonic.getToken().equals_insensitive("push") &&
+        ((Size == 16 && !is16BitMode()) || (Size == 32 && is16BitMode()))) {
+      int64_t V;
+      if (!Val->evaluateAsAbsolute(V) || !isInt<8>(V))
+        return Error(Start, "only a constant between -128 and 127 can be "
+                            "pushed with a size override");
+      getStreamer().emitIntValue(0x66, 1);
+    }
+  }
+  if (Size > 8 && Operands.size() >= 2) {
+    // "mov [rax], dword 1": an immediate size gives an unsized memory
+    // operand its size.
+    X86Operand &Prev = static_cast<X86Operand &>(*Operands.back());
+    if (Prev.isMem() && Prev.Mem.Size == 0)
+      Prev.Mem.Size = Size;
+  }
+  Operands.push_back(X86Operand::CreateImm(Val, Start, End));
+  return false;
+}
+
 bool X86AsmParser::parseATTOperand(OperandVector &Operands) {
   MCAsmParser &Parser = getParser();
   switch (getLexer().getKind()) {
@@ -3925,13 +4379,27 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     X86Operand &Op1 = (X86Operand &)*Operands[1];
     X86Operand &Op2 = (X86Operand &)*Operands[2];
     SMLoc Loc = Op1.getEndLoc();
+    // NASM encodes "mov r16, sreg" with an operand size prefix and
+    // "mov sreg, r16" without one.
+    if (getParser().isParsingNasm()) {
+      if (Op1.isReg() && Op2.isReg() &&
+          getX86MCRegisterClass(X86::SEGMENT_REGRegClassID)
+              .contains(Op1.getReg()) &&
+          getX86MCRegisterClass(X86::GR16RegClassID).contains(Op2.getReg()) &&
+          !is16BitMode())
+        Operands[2] =
+            X86Operand::CreateReg(getX86SubSuperRegister(Op2.getReg(), 32),
+                                  Op2.getStartLoc(), Op2.getEndLoc());
+    }
     // Moving a 32 or 16 bit value into a segment register has the same
     // behavior. Modify such instructions to always take shorter form.
-    if (Op1.isReg() && Op2.isReg() &&
-        getX86MCRegisterClass(X86::SEGMENT_REGRegClassID)
-            .contains(Op2.getReg()) &&
-        (getX86MCRegisterClass(X86::GR16RegClassID).contains(Op1.getReg()) ||
-         getX86MCRegisterClass(X86::GR32RegClassID).contains(Op1.getReg()))) {
+    else if (Op1.isReg() && Op2.isReg() &&
+             getX86MCRegisterClass(X86::SEGMENT_REGRegClassID)
+                 .contains(Op2.getReg()) &&
+             (getX86MCRegisterClass(X86::GR16RegClassID)
+                  .contains(Op1.getReg()) ||
+              getX86MCRegisterClass(X86::GR32RegClassID)
+                  .contains(Op1.getReg()))) {
       // Change instruction name to match new instruction.
       if (Name != "mov" && Name[3] == (is16BitMode() ? 'l' : 'w')) {
         Name = is16BitMode() ? "movw" : "movl";

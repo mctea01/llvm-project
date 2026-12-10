@@ -67,6 +67,7 @@ class AsmLexer {
   bool LexMasmIntegers = false;
   bool LexMasmStrings = false;
   bool LexMotorolaIntegers = false;
+  bool LexNasmSyntax = false;
   bool UseMasmDefaultRadix = false;
   unsigned DefaultRadix = 10;
   bool LexHLASMIntegers = false;
@@ -74,6 +75,7 @@ class AsmLexer {
   AsmCommentConsumer *CommentConsumer = nullptr;
 
   LLVM_ABI AsmToken LexToken();
+  AsmToken LexNasmToken();
 
   void SetError(SMLoc errLoc, const std::string &err) {
     ErrLoc = errLoc;
@@ -178,6 +180,11 @@ public:
   /// Set whether to lex masm-style string literals, such as 'Can''t find file'
   /// and "This ""value"" not found".
   void setLexMasmStrings(bool V) { LexMasmStrings = V; }
+
+  /// Set whether to tokenize the NASM dialect (';' comments, NASM numbers,
+  /// strings, identifiers and operators).
+  void setLexNasmSyntax(bool V) { LexNasmSyntax = V; }
+  bool isLexingNasmSyntax() const { return LexNasmSyntax; }
 
   /// Set whether to lex Motorola-style integer literals, such as $deadbeef or
   /// %01010110.

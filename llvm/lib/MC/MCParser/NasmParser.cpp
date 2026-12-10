@@ -1,0 +1,2126 @@
+//===- NasmParser.cpp - Parser for NASM-syntax assembly files -------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// This class implements the parser for assembly files written in the syntax of
+// the Netwide Assembler (NASM). The input is first run through the NASM
+// preprocessor; the resulting lines are parsed here and handed to the target
+// parser (the X86 parser in its NASM mode) for instructions.
+//
+//===----------------------------------------------------------------------===//
+
+#include "NasmPreprocessor.h"
+#include "NasmSupport.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/ELF.h"
+#include "llvm/BinaryFormat/MachO.h"
+#include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectFileInfo.h"
+#include "llvm/MC/MCParser/AsmLexer.h"
+#include "llvm/MC/MCParser/MCAsmParser.h"
+#include "llvm/MC/MCParser/MCParsedAsmOperand.h"
+#include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCSectionCOFF.h"
+#include "llvm/MC/MCSectionELF.h"
+#include "llvm/MC/MCSectionMachO.h"
+#include "llvm/MC/MCStreamer.h"
+#include "llvm/MC/MCSubtargetInfo.h"
+#include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/MCSymbolELF.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/raw_ostream.h"
+#include <optional>
+
+using namespace llvm;
+
+namespace {
+
+unsigned dataSize(StringRef L) {
+  return StringSwitch<unsigned>(L)
+      .Case("db", 1)
+      .Case("dw", 2)
+      .Case("dd", 4)
+      .Case("dq", 8)
+      .Case("dt", 10)
+      .Case("do", 16)
+      .Case("dy", 32)
+      .Case("dz", 64)
+      .Default(0);
+}
+
+unsigned reserveSize(StringRef L) {
+  return StringSwitch<unsigned>(L)
+      .Case("resb", 1)
+      .Case("resw", 2)
+      .Case("resd", 4)
+      .Case("resq", 8)
+      .Case("rest", 10)
+      .Case("reso", 16)
+      .Case("resy", 32)
+      .Case("resz", 64)
+      .Default(0);
+}
+
+bool isPseudoOp(StringRef L) {
+  return dataSize(L) || reserveSize(L) || L == "times" || L == "equ" ||
+         L == "incbin";
+}
+
+bool isDirectiveName(StringRef L) {
+  return StringSwitch<bool>(L)
+      .Cases({"section", "segment", "global", "extern", "common", "static"},
+             true)
+      .Cases({"bits", "use16", "use32", "use64", "default", "cpu"}, true)
+      .Cases({"align", "alignb", "org", "absolute", "struc", "endstruc"}, true)
+      .Cases({"istruc", "at", "iend", "sectalign", "warning", "list"}, true)
+      .Cases({"map", "float", "group", "required", "uppercase"}, true)
+      .Default(false);
+}
+
+bool isSegmentRegister(StringRef L) {
+  return L == "es" || L == "cs" || L == "ss" || L == "ds" || L == "fs" ||
+         L == "gs";
+}
+
+/// Strip the "__?" and "?__" of NASM 2.15 spellings of special names.
+std::string canonicalSpecial(StringRef Name) {
+  std::string L = Name.lower();
+  if (L.size() > 6 && StringRef(L).starts_with("__?") &&
+      StringRef(L).ends_with("?__"))
+    return "__" + L.substr(3, L.size() - 6) + "__";
+  return L;
+}
+
+const fltSemantics *floatSemantics(unsigned Size) {
+  switch (Size) {
+  case 2:
+    return &APFloat::IEEEhalf();
+  case 4:
+    return &APFloat::IEEEsingle();
+  case 8:
+    return &APFloat::IEEEdouble();
+  case 10:
+    return &APFloat::x87DoubleExtended();
+  case 16:
+    return &APFloat::IEEEquad();
+  default:
+    return nullptr;
+  }
+}
+
+class NasmParser : public MCAsmParser {
+  SourceMgr::DiagHandlerTy SavedDiagHandler;
+  void *SavedDiagContext;
+  NasmPreprocessor PP;
+  std::vector<std::string> CommandLineDefines;
+  std::vector<std::string> CommandLineUndefines;
+  unsigned PPBuffer = 0;
+  std::vector<SMLoc> LineMap;
+  bool ParsingMSInlineAsm = false;
+  bool PreprocessOnly = false;
+  bool DefaultRel = false;
+  bool Bracketed = false;
+  std::string LocalBase;
+
+  enum ObjFormat { OF_COFF, OF_ELF, OF_MachO, OF_Other } Format = OF_Other;
+
+  // ABSOLUTE and STRUC state: labels become constants and RES* advances the
+  // counter instead of emitting bytes.
+  bool InAbsolute = false;
+  unsigned CurBits = 32;
+  bool PendingAddrPrefix = false;
+  int64_t AbsCounter = 0;
+  bool InStruc = false;
+  std::string StrucName;
+  int64_t StrucStart = 0;
+  SMLoc StrucLoc;
+
+  struct IStrucState {
+    std::string Name;
+    MCSymbol *Start;
+    SMLoc Loc;
+  };
+  std::optional<IStrucState> IStruc;
+
+  /// Label for "$" in the current statement.
+  MCSymbol *LineStartSym = nullptr;
+  DenseMap<const MCSection *, bool> SeenSections;
+
+public:
+  NasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
+             const MCAsmInfo &MAI);
+  ~NasmParser() override;
+
+  bool Run(bool NoInitialTextSection, bool NoFinalize = false) override;
+
+  void addDirectiveHandler(StringRef, ExtensionDirectiveHandler) override {}
+  void addAliasForDirective(StringRef, StringRef) override {}
+  unsigned getAssemblerDialect() override { return 1; }
+  void setAssemblerDialect(unsigned) override {}
+  void setParsingMSInlineAsm(bool V) override { ParsingMSInlineAsm = V; }
+  bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
+  bool isParsingNasm() const override { return true; }
+  bool isNasmDefaultRel() const override { return DefaultRel; }
+  bool defineMacro(StringRef Name, StringRef Value) override {
+    CommandLineDefines.push_back((Name + "=" + Value).str());
+    return false;
+  }
+  bool addCommandLineOption(StringRef Option) override;
+
+  bool parseMSInlineAsm(std::string &, unsigned &, unsigned &,
+                        SmallVectorImpl<std::pair<void *, bool>> &,
+                        SmallVectorImpl<std::string> &,
+                        SmallVectorImpl<std::string> &, const MCInstrInfo *,
+                        MCInstPrinter *, MCAsmParserSemaCallback &) override {
+    return true;
+  }
+
+  void Note(SMLoc L, const Twine &Msg, SMRange Range = {}) override;
+  bool Warning(SMLoc L, const Twine &Msg, SMRange Range = {}) override;
+  bool printError(SMLoc L, const Twine &Msg, SMRange Range = {}) override;
+
+  const AsmToken &Lex() override;
+  bool parseIdentifier(StringRef &Res) override;
+  StringRef parseStringToEndOfStatement() override;
+  bool parseEscapedString(std::string &Data) override;
+  bool parseAngleBracketString(std::string &Data) override { return true; }
+  void eatToEndOfStatement() override;
+  bool parseExpression(const MCExpr *&Res, SMLoc &EndLoc) override;
+  bool parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
+                        AsmTypeInfo *TypeInfo = nullptr) override;
+  bool parseParenExpression(const MCExpr *&Res, SMLoc &EndLoc) override;
+  bool parseAbsoluteExpression(int64_t &Res) override;
+  bool checkForValidSection() override;
+
+private:
+  static void DiagHandler(const SMDiagnostic &Diag, void *Context);
+  void printMessage(SMLoc Loc, SourceMgr::DiagKind Kind, const Twine &Msg,
+                    SMRange Range = {}) const {
+    SrcMgr.PrintMessage(Loc, Kind, Msg, Range);
+  }
+
+  void definePredefinedMacros();
+  void jumpTo(const char *Ptr);
+  bool isEndOfDirective() const {
+    return Bracketed ? getTok().is(AsmToken::RBrac)
+                     : getTok().is(AsmToken::EndOfStatement);
+  }
+  bool endDirective();
+
+  // Symbols.
+  std::string qualify(StringRef Name) const;
+  static bool isLocalName(StringRef Name) {
+    return Name.starts_with(".") && !Name.starts_with("..");
+  }
+  bool defineLabel(StringRef Name, SMLoc Loc);
+  MCSymbol *currentLocationSymbol();
+
+  // Expressions.
+  bool parseBinary(int MinPrec, const MCExpr *&Res, SMLoc &EndLoc);
+  bool parseUnary(const MCExpr *&Res, SMLoc &EndLoc);
+  bool parseFloatConstant(unsigned Size, APInt &Bits);
+  bool parseFloatFunction(StringRef Name, const MCExpr *&Res, SMLoc &EndLoc);
+  bool parseWrt(const MCExpr *&Res, SMLoc &EndLoc);
+  const MCExpr *foldBinary(StringRef Op, const MCExpr *L, const MCExpr *R,
+                           SMLoc Loc);
+  bool evaluateNow(const MCExpr *E, int64_t &V) const;
+
+  // Statements.
+  bool parseStatement();
+  bool parseStatementBody();
+  bool parseInstructionStatement();
+  bool parseBracketDirective();
+  bool parseDirective(StringRef Name, SMLoc Loc);
+  bool parseEqu(StringRef Name, SMLoc Loc);
+  bool parseData(unsigned Size, SMLoc Loc);
+  bool parseDataItem(unsigned Size);
+  bool emitDataBytes(StringRef Bytes, unsigned Size);
+  bool parseReserve(unsigned Size, SMLoc Loc);
+  bool parseTimes(SMLoc Loc);
+  bool parseIncbin(SMLoc Loc);
+
+  // Directives.
+  bool parseSection(SMLoc Loc);
+  bool switchToCOFFSection(StringRef Name, SMLoc Loc);
+  bool switchToELFSection(StringRef Name, SMLoc Loc);
+  bool switchToMachOSection(StringRef Name, StringRef SecName, SMLoc Loc);
+  void enterSection(MCSection *Sec, std::optional<uint64_t> AlignV,
+                    uint64_t DefaultAlign);
+  bool parseSectionAlign(std::optional<uint64_t> &AlignV);
+  bool parseGlobal(StringRef Kind);
+  bool parseCommon();
+  bool parseBits(unsigned Bits, SMLoc Loc);
+  bool parseAlign(bool IsAlignB, SMLoc Loc);
+  bool parseAbsolute(SMLoc Loc);
+  bool parseStruc(SMLoc Loc);
+  bool parseEndStruc(SMLoc Loc);
+  bool parseIStruc(SMLoc Loc);
+  bool parseAt(SMLoc Loc);
+  bool parseIEnd(SMLoc Loc);
+};
+
+} // end anonymous namespace
+
+NasmParser::NasmParser(SourceMgr &SM, MCContext &Ctx, MCStreamer &Out,
+                       const MCAsmInfo &MAI)
+    : MCAsmParser(Ctx, Out, SM, MAI), PP(SM) {
+  SavedDiagHandler = SrcMgr.getDiagHandler();
+  SavedDiagContext = SrcMgr.getDiagContext();
+  SrcMgr.setDiagHandler(DiagHandler, this);
+  Lexer.setLexNasmSyntax(true);
+  switch (Ctx.getObjectFileType()) {
+  case MCContext::IsCOFF:
+    Format = OF_COFF;
+    break;
+  case MCContext::IsELF:
+    Format = OF_ELF;
+    break;
+  case MCContext::IsMachO:
+    Format = OF_MachO;
+    break;
+  default:
+    Format = OF_Other;
+    break;
+  }
+}
+
+NasmParser::~NasmParser() {
+  SrcMgr.setDiagHandler(SavedDiagHandler, SavedDiagContext);
+}
+
+bool NasmParser::addCommandLineOption(StringRef Option) {
+  if (Option == "-E") {
+    PreprocessOnly = true;
+    return false;
+  }
+  if (Option.consume_front("-D")) {
+    CommandLineDefines.push_back(Option.str());
+    return false;
+  }
+  if (Option.consume_front("-U")) {
+    CommandLineUndefines.push_back(Option.str());
+    return false;
+  }
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Diagnostics
+//===----------------------------------------------------------------------===//
+
+void NasmParser::DiagHandler(const SMDiagnostic &Diag, void *Context) {
+  auto *P = static_cast<NasmParser *>(Context);
+  const SourceMgr &SM = *Diag.getSourceMgr();
+  auto Forward = [&](const SMDiagnostic &D) {
+    if (P->SavedDiagHandler)
+      P->SavedDiagHandler(D, P->SavedDiagContext);
+    else
+      D.print(nullptr, errs());
+  };
+  unsigned Buf =
+      Diag.getLoc().isValid() ? SM.FindBufferContainingLoc(Diag.getLoc()) : 0;
+  if (!P->PPBuffer || Buf != P->PPBuffer || Diag.getLineNo() <= 0 ||
+      unsigned(Diag.getLineNo()) > P->LineMap.size()) {
+    Forward(Diag);
+    return;
+  }
+  // Map the location in the preprocessed text back to the source line.
+  SMLoc Orig = P->LineMap[Diag.getLineNo() - 1];
+  unsigned OrigBuf = SM.FindBufferContainingLoc(Orig);
+  StringRef OrigText = SM.getMemoryBuffer(OrigBuf)->getBuffer();
+  const char *LineStart = Orig.getPointer();
+  const char *LineEnd = LineStart;
+  while (LineEnd < OrigText.end() && *LineEnd != '\n' && *LineEnd != '\r')
+    ++LineEnd;
+  int Col = std::max(Diag.getColumnNo(), 0);
+  const char *Ptr = std::min(LineStart + Col, LineEnd);
+  SMDiagnostic NewDiag = SM.GetMessage(SMLoc::getFromPointer(Ptr),
+                                       Diag.getKind(), Diag.getMessage());
+  Forward(NewDiag);
+}
+
+void NasmParser::Note(SMLoc L, const Twine &Msg, SMRange Range) {
+  printMessage(L, SourceMgr::DK_Note, Msg, Range);
+}
+
+bool NasmParser::Warning(SMLoc L, const Twine &Msg, SMRange Range) {
+  if (getTargetParser().getTargetOptions().MCNoWarn)
+    return false;
+  if (getTargetParser().getTargetOptions().MCFatalWarnings)
+    return Error(L, Msg, Range);
+  printMessage(L, SourceMgr::DK_Warning, Msg, Range);
+  return false;
+}
+
+bool NasmParser::printError(SMLoc L, const Twine &Msg, SMRange Range) {
+  HadError = true;
+  printMessage(L, SourceMgr::DK_Error, Msg, Range);
+  return true;
+}
+
+//===----------------------------------------------------------------------===//
+// Tokens
+//===----------------------------------------------------------------------===//
+
+const AsmToken &NasmParser::Lex() {
+  if (Lexer.getTok().is(AsmToken::Error))
+    Error(Lexer.getErrLoc(), Lexer.getErr());
+  return Lexer.Lex();
+}
+
+void NasmParser::jumpTo(const char *Ptr) {
+  Lexer.setBuffer(SrcMgr.getMemoryBuffer(PPBuffer)->getBuffer(), Ptr);
+  Lex();
+}
+
+bool NasmParser::parseIdentifier(StringRef &Res) {
+  if (getTok().isNot(AsmToken::Identifier))
+    return true;
+  Res = getTok().getIdentifier();
+  Lex();
+  return false;
+}
+
+StringRef NasmParser::parseStringToEndOfStatement() {
+  const char *Start = getTok().getLoc().getPointer();
+  while (Lexer.isNot(AsmToken::EndOfStatement) && Lexer.isNot(AsmToken::Eof))
+    Lexer.Lex();
+  const char *End = getTok().getLoc().getPointer();
+  return StringRef(Start, End - Start);
+}
+
+bool NasmParser::parseEscapedString(std::string &Data) {
+  if (getTok().isNot(AsmToken::String))
+    return TokError("expected string");
+  std::string Err;
+  if (nasm::unquoteString(getTok().getString(), Data, Err))
+    return TokError(Err);
+  Lex();
+  return false;
+}
+
+void NasmParser::eatToEndOfStatement() {
+  while (Lexer.isNot(AsmToken::EndOfStatement) && Lexer.isNot(AsmToken::Eof))
+    Lexer.Lex();
+  if (Lexer.is(AsmToken::EndOfStatement))
+    Lexer.Lex();
+}
+
+bool NasmParser::checkForValidSection() {
+  if (!ParsingMSInlineAsm && !getStreamer().getCurrentFragment()) {
+    Out.initSections(getTargetParser().getSTI());
+    return Error(getTok().getLoc(),
+                 "expected section directive before assembly directive");
+  }
+  return false;
+}
+
+bool NasmParser::endDirective() {
+  if (Bracketed && parseToken(AsmToken::RBrac, "expected ']'"))
+    return true;
+  return parseEOL();
+}
+
+//===----------------------------------------------------------------------===//
+// Symbols
+//===----------------------------------------------------------------------===//
+
+std::string NasmParser::qualify(StringRef Name) const {
+  if (isLocalName(Name))
+    return LocalBase + Name.str();
+  return Name.str();
+}
+
+bool NasmParser::defineLabel(StringRef Name, SMLoc Loc) {
+  std::string Full = qualify(Name);
+  if (isLocalName(Name) && LocalBase.empty())
+    Warning(Loc, "local label `" + Name + "' has no preceding non-local label");
+  if (!Name.starts_with("."))
+    LocalBase = Name.str();
+  MCSymbol *Sym = getContext().getOrCreateSymbol(Full);
+  if (Sym->isDefined() || Sym->isVariable())
+    return Error(Loc, "label `" + Full + "' inconsistently redefined");
+  if (InAbsolute) {
+    Out.emitAssignment(Sym, MCConstantExpr::create(AbsCounter, getContext()));
+    return false;
+  }
+  if (checkForValidSection())
+    return true;
+  getTargetParser().doBeforeLabelEmit(Sym, Loc);
+  Out.emitLabel(Sym, Loc);
+  getTargetParser().onLabelParsed(Sym);
+  return false;
+}
+
+MCSymbol *NasmParser::currentLocationSymbol() {
+  if (!LineStartSym) {
+    LineStartSym = getContext().createTempSymbol();
+    Out.emitLabel(LineStartSym);
+  }
+  return LineStartSym;
+}
+
+//===----------------------------------------------------------------------===//
+// Expressions
+//===----------------------------------------------------------------------===//
+
+bool NasmParser::evaluateNow(const MCExpr *E, int64_t &V) const {
+  return E->evaluateAsAbsolute(V, Out.getAssemblerPtr());
+}
+
+static int binaryPrecedence(const AsmToken &T) {
+  switch (T.getKind()) {
+  case AsmToken::PipePipe:
+    return 1;
+  case AsmToken::Caret:
+    return T.getString().size() == 2 ? 2 : 6;
+  case AsmToken::AmpAmp:
+    return 3;
+  case AsmToken::Equal:
+  case AsmToken::EqualEqual:
+  case AsmToken::ExclaimEqual:
+  case AsmToken::LessGreater:
+  case AsmToken::Less:
+  case AsmToken::LessEqual:
+  case AsmToken::Greater:
+  case AsmToken::GreaterEqual:
+    return 4;
+  case AsmToken::Pipe:
+    return 5;
+  case AsmToken::Amp:
+    return 7;
+  case AsmToken::LessLess:
+  case AsmToken::GreaterGreater:
+    return 8;
+  case AsmToken::Plus:
+  case AsmToken::Minus:
+    return 9;
+  case AsmToken::Star:
+  case AsmToken::Slash:
+  case AsmToken::Percent:
+    return 10;
+  default:
+    return 0;
+  }
+}
+
+const MCExpr *NasmParser::foldBinary(StringRef Op, const MCExpr *L,
+                                     const MCExpr *R, SMLoc Loc) {
+  MCContext &C = getContext();
+  int64_t A, B;
+  if (L->evaluateAsAbsolute(A) && R->evaluateAsAbsolute(B)) {
+    uint64_t UA = A, UB = B;
+    int64_t V = 0;
+    if (Op == "||")
+      V = A || B;
+    else if (Op == "^^")
+      V = !A != !B;
+    else if (Op == "&&")
+      V = A && B;
+    else if (Op == "=" || Op == "==")
+      V = A == B;
+    else if (Op == "!=" || Op == "<>")
+      V = A != B;
+    else if (Op == "<")
+      V = A < B;
+    else if (Op == "<=")
+      V = A <= B;
+    else if (Op == ">")
+      V = A > B;
+    else if (Op == ">=")
+      V = A >= B;
+    else if (Op == "|")
+      V = A | B;
+    else if (Op == "^")
+      V = A ^ B;
+    else if (Op == "&")
+      V = A & B;
+    else if (Op == "<<" || Op == "<<<")
+      V = UB >= 64 ? 0 : int64_t(UA << UB);
+    else if (Op == ">>")
+      V = UB >= 64 ? 0 : int64_t(UA >> UB);
+    else if (Op == ">>>")
+      V = UB >= 64 ? (A < 0 ? -1 : 0) : (A >> B);
+    else if (Op == "+")
+      V = int64_t(UA + UB);
+    else if (Op == "-")
+      V = int64_t(UA - UB);
+    else if (Op == "*")
+      V = int64_t(UA * UB);
+    else {
+      if (B == 0) {
+        Error(Loc, "division by zero");
+        return MCConstantExpr::create(0, C);
+      }
+      if (Op == "/")
+        V = int64_t(UA / UB);
+      else if (Op == "//")
+        V = (A == INT64_MIN && B == -1) ? A : A / B;
+      else if (Op == "%")
+        V = int64_t(UA % UB);
+      else
+        V = B == -1 ? 0 : A % B;
+    }
+    return MCConstantExpr::create(V, C);
+  }
+  auto Cmp = [&](MCBinaryExpr::Opcode Opc) {
+    // MC comparisons yield -1 for true; NASM yields 1.
+    return MCUnaryExpr::createMinus(MCBinaryExpr::create(Opc, L, R, C), C);
+  };
+  if (Op == "||")
+    return MCBinaryExpr::createLOr(L, R, C);
+  if (Op == "^^")
+    return MCBinaryExpr::createNE(MCUnaryExpr::createLNot(L, C),
+                                  MCUnaryExpr::createLNot(R, C), C);
+  if (Op == "&&")
+    return MCBinaryExpr::createLAnd(L, R, C);
+  if (Op == "=" || Op == "==")
+    return Cmp(MCBinaryExpr::EQ);
+  if (Op == "!=" || Op == "<>")
+    return Cmp(MCBinaryExpr::NE);
+  if (Op == "<")
+    return Cmp(MCBinaryExpr::LT);
+  if (Op == "<=")
+    return Cmp(MCBinaryExpr::LTE);
+  if (Op == ">")
+    return Cmp(MCBinaryExpr::GT);
+  if (Op == ">=")
+    return Cmp(MCBinaryExpr::GTE);
+  if (Op == "|")
+    return MCBinaryExpr::createOr(L, R, C);
+  if (Op == "^")
+    return MCBinaryExpr::createXor(L, R, C);
+  if (Op == "&")
+    return MCBinaryExpr::createAnd(L, R, C);
+  if (Op == "<<" || Op == "<<<")
+    return MCBinaryExpr::createShl(L, R, C);
+  if (Op == ">>")
+    return MCBinaryExpr::createLShr(L, R, C);
+  if (Op == ">>>")
+    return MCBinaryExpr::createAShr(L, R, C);
+  if (Op == "+")
+    return MCBinaryExpr::createAdd(L, R, C);
+  if (Op == "-")
+    return MCBinaryExpr::createSub(L, R, C);
+  if (Op == "*")
+    return MCBinaryExpr::createMul(L, R, C);
+  if (Op == "/" || Op == "//")
+    return MCBinaryExpr::createDiv(L, R, C);
+  return MCBinaryExpr::createMod(L, R, C);
+}
+
+bool NasmParser::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
+  SMLoc Loc = getTok().getLoc();
+  if (parseBinary(0, Res, EndLoc))
+    return true;
+  if (getTok().isNot(AsmToken::Question))
+    return false;
+  // Conditional operator: the condition must be a constant.
+  int64_t Cond;
+  if (!Res->evaluateAsAbsolute(Cond))
+    return Error(Loc, "condition of `?:' must be a constant");
+  Lex();
+  const MCExpr *A, *B;
+  if (parseExpression(A, EndLoc))
+    return true;
+  if (parseToken(AsmToken::Colon, "expected `:' in conditional expression"))
+    return true;
+  if (parseExpression(B, EndLoc))
+    return true;
+  Res = Cond ? A : B;
+  return false;
+}
+
+bool NasmParser::parseBinary(int MinPrec, const MCExpr *&Res, SMLoc &EndLoc) {
+  if (parseUnary(Res, EndLoc))
+    return true;
+  while (true) {
+    const AsmToken &T = getTok();
+    int Prec = binaryPrecedence(T);
+    if (Prec == 0 || Prec <= MinPrec)
+      return false;
+    std::string Op = T.getString().str();
+    if (T.is(AsmToken::Equal))
+      Op = "==";
+    SMLoc OpLoc = T.getLoc();
+    Lex();
+    const MCExpr *RHS;
+    if (parseBinary(Prec, RHS, EndLoc))
+      return true;
+    Res = foldBinary(Op, Res, RHS, OpLoc);
+  }
+}
+
+bool NasmParser::parseUnary(const MCExpr *&Res, SMLoc &EndLoc) {
+  MCContext &C = getContext();
+  switch (getTok().getKind()) {
+  case AsmToken::Minus:
+  case AsmToken::Plus:
+  case AsmToken::Tilde:
+  case AsmToken::Exclaim: {
+    AsmToken::TokenKind K = getTok().getKind();
+    Lex();
+    if (parseUnary(Res, EndLoc))
+      return true;
+    int64_t V;
+    bool Abs = Res->evaluateAsAbsolute(V);
+    switch (K) {
+    case AsmToken::Minus:
+      Res = Abs ? static_cast<const MCExpr *>(
+                      MCConstantExpr::create(int64_t(0 - uint64_t(V)), C))
+                : MCUnaryExpr::createMinus(Res, C);
+      break;
+    case AsmToken::Tilde:
+      Res = Abs ? static_cast<const MCExpr *>(MCConstantExpr::create(~V, C))
+                : MCUnaryExpr::createNot(Res, C);
+      break;
+    case AsmToken::Exclaim:
+      Res = Abs ? static_cast<const MCExpr *>(MCConstantExpr::create(!V, C))
+                : MCUnaryExpr::createLNot(Res, C);
+      break;
+    default:
+      break;
+    }
+    return false;
+  }
+  default:
+    return parsePrimaryExpr(Res, EndLoc, nullptr);
+  }
+}
+
+bool NasmParser::parseFloatConstant(unsigned Size, APInt &Bits) {
+  const fltSemantics *Sem = floatSemantics(Size);
+  if (!Sem)
+    return TokError("no " + Twine(Size * 8) +
+                    "-bit floating-point format is supported");
+  bool Negative = false;
+  if (getTok().is(AsmToken::Minus) || getTok().is(AsmToken::Plus)) {
+    Negative = getTok().is(AsmToken::Minus);
+    Lex();
+  }
+  APFloat F(*Sem);
+  const AsmToken &T = getTok();
+  if (T.is(AsmToken::Identifier)) {
+    std::string N = canonicalSpecial(T.getIdentifier());
+    if (N == "__infinity__")
+      F = APFloat::getInf(*Sem);
+    else if (N == "__nan__" || N == "__qnan__")
+      F = APFloat::getQNaN(*Sem);
+    else if (N == "__snan__")
+      F = APFloat::getSNaN(*Sem);
+    else
+      return TokError("expected floating-point constant");
+  } else if (T.is(AsmToken::Real) || T.is(AsmToken::Integer)) {
+    std::string Text;
+    nasm::normalizeFloat(T.getString(), Text);
+    auto Status = F.convertFromString(Text, APFloat::rmNearestTiesToEven);
+    if (!Status)
+      return TokError("invalid floating-point constant `" + T.getString() +
+                      "'");
+  } else {
+    return TokError("expected floating-point constant");
+  }
+  Lex();
+  if (Negative)
+    F.changeSign();
+  Bits = F.bitcastToAPInt();
+  return false;
+}
+
+bool NasmParser::parseFloatFunction(StringRef Name, const MCExpr *&Res,
+                                    SMLoc &EndLoc) {
+  unsigned Size = StringSwitch<unsigned>(Name)
+                      .Case("__float16__", 2)
+                      .Case("__float32__", 4)
+                      .Case("__float64__", 8)
+                      .Cases({"__float80m__", "__float80e__"}, 10)
+                      .Cases({"__float128l__", "__float128h__"}, 16)
+                      .Default(0);
+  Lex(); // Function name.
+  if (parseToken(AsmToken::LParen, "expected `(' after " + Name))
+    return true;
+  APInt Bits;
+  if (parseFloatConstant(Size, Bits))
+    return true;
+  EndLoc = getTok().getEndLoc();
+  if (parseToken(AsmToken::RParen, "expected `)'"))
+    return true;
+  Bits = Bits.zext(128);
+  uint64_t V;
+  if (Name == "__float80e__")
+    V = Bits.extractBitsAsZExtValue(16, 64);
+  else if (Name == "__float128h__")
+    V = Bits.extractBitsAsZExtValue(64, 64);
+  else
+    V = Bits.extractBitsAsZExtValue(64, 0);
+  Res = MCConstantExpr::create(V, getContext());
+  return false;
+}
+
+bool NasmParser::parseWrt(const MCExpr *&Res, SMLoc &EndLoc) {
+  // "sym wrt ..plt" and similar: attach a relocation specifier.
+  if (getTok().isNot(AsmToken::Identifier) ||
+      !getTok().getIdentifier().equals_insensitive("wrt"))
+    return false;
+  Lex();
+  if (getTok().isNot(AsmToken::Identifier))
+    return TokError("expected special symbol after `wrt'");
+  StringRef Special = getTok().getIdentifier();
+  SMLoc SpecLoc = getTok().getLoc();
+  EndLoc = getTok().getEndLoc();
+  Lex();
+  std::string S = Special.lower();
+  if (S == "..sym")
+    return false;
+  StringRef Name = StringSwitch<StringRef>(S)
+                       .Case("..imagebase", "imgrel")
+                       .Case("..plt", "plt")
+                       .Case("..got", "got")
+                       .Case("..gotpcrel", "gotpcrel")
+                       .Case("..gotoff", "gotoff")
+                       .Case("..gottpoff", "gottpoff")
+                       .Case("..tlsie", "gottpoff")
+                       .Case("..tpoff", "tpoff")
+                       .Case("..tlvp", "tlvp")
+                       .Default("");
+  std::optional<uint32_t> Spec;
+  if (!Name.empty())
+    Spec = MAI.getSpecifierForName(Name);
+  if (!Spec)
+    return Error(SpecLoc, "`wrt " + Special +
+                              "' is not supported for this output format");
+  const auto *Ref = dyn_cast<MCSymbolRefExpr>(Res);
+  if (!Ref || Ref->getSpecifier())
+    return Error(SpecLoc, "`wrt' requires a plain symbol reference");
+  Res = MCSymbolRefExpr::create(&Ref->getSymbol(), *Spec, getContext(),
+                                Ref->getLoc());
+  return false;
+}
+
+bool NasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
+                                  AsmTypeInfo *TypeInfo) {
+  MCContext &C = getContext();
+  const AsmToken &T = getTok();
+  SMLoc Loc = T.getLoc();
+  switch (T.getKind()) {
+  case AsmToken::Integer:
+    Res = MCConstantExpr::create(T.getAPIntVal().getZExtValue(), C);
+    EndLoc = T.getEndLoc();
+    Lex();
+    return false;
+  case AsmToken::String: {
+    std::string S, Err;
+    if (nasm::unquoteString(T.getString(), S, Err))
+      return Error(Loc, Err);
+    if (S.size() > 8)
+      Warning(Loc, "character constant too long");
+    Res = MCConstantExpr::create(nasm::charConstantValue(S), C);
+    EndLoc = T.getEndLoc();
+    Lex();
+    return false;
+  }
+  case AsmToken::Dollar: {
+    bool IsSectionStart = T.getString() == "$$";
+    EndLoc = T.getEndLoc();
+    Lex();
+    if (InAbsolute) {
+      Res = MCConstantExpr::create(IsSectionStart ? StrucStart : AbsCounter, C);
+      return false;
+    }
+    if (checkForValidSection())
+      return true;
+    if (IsSectionStart) {
+      MCSymbol *Begin = getStreamer().getCurrentSectionOnly()->getBeginSymbol();
+      if (!Begin)
+        return Error(Loc, "`$$' is not supported in this section");
+      Res = MCSymbolRefExpr::create(Begin, C);
+      return false;
+    }
+    Res = MCSymbolRefExpr::create(currentLocationSymbol(), C);
+    return false;
+  }
+  case AsmToken::LParen:
+    Lex();
+    return parseParenExpression(Res, EndLoc);
+  case AsmToken::Minus:
+  case AsmToken::Plus:
+  case AsmToken::Tilde:
+  case AsmToken::Exclaim:
+    return parseUnary(Res, EndLoc);
+  case AsmToken::Real:
+    return Error(Loc, "floating-point constant encountered in integer "
+                      "expression");
+  case AsmToken::Identifier: {
+    StringRef Name = T.getIdentifier();
+    std::string Special = canonicalSpecial(Name);
+    if (StringRef(Special).starts_with("__float") &&
+        StringRef(Special).ends_with("__"))
+      return parseFloatFunction(Special, Res, EndLoc);
+    std::string Full = qualify(Name);
+    EndLoc = T.getEndLoc();
+    Lex();
+    MCSymbol *Sym = C.getOrCreateSymbol(Full);
+    // Substitute constants now so that instruction selection sees them.
+    if (Sym->isVariable()) {
+      int64_t V;
+      if (Sym->getVariableValue()->evaluateAsAbsolute(
+              V, getStreamer().getAssemblerPtr())) {
+        Res = MCConstantExpr::create(V, C);
+        return false;
+      }
+    }
+    Res = MCSymbolRefExpr::create(Sym, C, Loc);
+    return parseWrt(Res, EndLoc);
+  }
+  default:
+    return Error(Loc, "expression expected");
+  }
+}
+
+bool NasmParser::parseParenExpression(const MCExpr *&Res, SMLoc &EndLoc) {
+  if (parseExpression(Res, EndLoc))
+    return true;
+  EndLoc = getTok().getEndLoc();
+  return parseToken(AsmToken::RParen, "expected `)' in expression");
+}
+
+bool NasmParser::parseAbsoluteExpression(int64_t &Res) {
+  const MCExpr *E;
+  SMLoc StartLoc = getTok().getLoc(), EndLoc;
+  if (parseExpression(E, EndLoc))
+    return true;
+  if (!evaluateNow(E, Res))
+    return Error(StartLoc, "expression must be a constant",
+                 SMRange(StartLoc, EndLoc));
+  return false;
+}
+
+//===----------------------------------------------------------------------===//
+// Driver
+//===----------------------------------------------------------------------===//
+
+void NasmParser::definePredefinedMacros() {
+  const Triple &TT = getContext().getTargetTriple();
+  bool Is64 = TT.isArch64Bit();
+  std::string Fmt;
+  switch (Format) {
+  case OF_COFF:
+    Fmt = Is64 ? "win64" : "win32";
+    break;
+  case OF_ELF:
+    Fmt = TT.isX32() ? "elfx32" : (Is64 ? "elf64" : "elf32");
+    break;
+  case OF_MachO:
+    Fmt = Is64 ? "macho64" : "macho32";
+    break;
+  default:
+    Fmt = "bin";
+    break;
+  }
+  unsigned Bits = 32;
+  if (Is64)
+    Bits = 64;
+  if (TT.getEnvironment() == Triple::CODE16)
+    Bits = 16;
+  PP.define("__OUTPUT_FORMAT__", Fmt);
+  CurBits = Bits;
+  PP.define("__BITS__", std::to_string(Bits));
+  PP.define("__SECT__", "[section .text]");
+  PP.define("__NASM_MAJOR__", "2");
+  PP.define("__NASM_MINOR__", "16");
+  PP.define("__NASM_SUBMINOR__", "1");
+  PP.define("___NASM_PATCHLEVEL__", "0");
+  PP.define("__NASM_VERSION_ID__", "0x02100100");
+  PP.define("__NASM_VER__", "\"2.16.01\"");
+  PP.define("__PASS__", "2");
+  PP.define("__LLVM_NASM__", "1");
+  for (const std::string &D : CommandLineDefines)
+    PP.defineFromCommandLine(D);
+  for (const std::string &U : CommandLineUndefines)
+    PP.undefineFromCommandLine(U);
+}
+
+bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
+  definePredefinedMacros();
+  std::string Text;
+  // Keep assembling after preprocessor errors to report more of them.
+  bool PPFailed = PP.run(SrcMgr.getMainFileID(), Text, LineMap);
+  if (PreprocessOnly) {
+    outs() << Text;
+    return PPFailed;
+  }
+  StringRef MainName =
+      SrcMgr.getMemoryBuffer(SrcMgr.getMainFileID())->getBufferIdentifier();
+  PPBuffer = SrcMgr.AddNewSourceBuffer(
+      MemoryBuffer::getMemBufferCopy(Text, MainName), SMLoc());
+  Lexer.setBuffer(SrcMgr.getMemoryBuffer(PPBuffer)->getBuffer());
+
+  if (!NoInitialTextSection) {
+    // NASM starts in .text and creates no other section until it is used,
+    // so do not let the COFF streamer create .data and .bss up front.
+    if (Format == OF_COFF) {
+      MCSection *Text = getContext().getObjectFileInfo()->getTextSection();
+      Out.switchSection(Text);
+      Text->ensureMinAlignment(Align(16));
+    } else {
+      Out.initSections(getTargetParser().getSTI());
+    }
+  }
+
+  Lex();
+  HadError = PPFailed;
+  getTargetParser().onBeginOfFile();
+
+  while (Lexer.isNot(AsmToken::Eof)) {
+    bool HasError = parseStatement();
+    if (HasError && !hasPendingError() && Lexer.getTok().is(AsmToken::Error))
+      Lex();
+    printPendingErrors();
+    if (HasError && !getLexer().justConsumedEOL())
+      eatToEndOfStatement();
+  }
+
+  getTargetParser().onEndOfFile();
+  printPendingErrors();
+
+  if (InStruc)
+    printError(StrucLoc, "`struc' without matching `endstruc'");
+  if (IStruc)
+    printError(IStruc->Loc, "`istruc' without matching `iend'");
+
+  if (!HadError && !NoFinalize) {
+    if (auto *TS = Out.getTargetStreamer())
+      TS->emitConstantPools();
+    Out.finish(Lexer.getLoc());
+  }
+  return HadError || getContext().hadError();
+}
+
+//===----------------------------------------------------------------------===//
+// Statements
+//===----------------------------------------------------------------------===//
+
+bool NasmParser::parseStatement() {
+  LineStartSym = nullptr;
+  Bracketed = false;
+  const AsmToken &T = getTok();
+  if (T.is(AsmToken::EndOfStatement)) {
+    Lex();
+    return false;
+  }
+  if (T.is(AsmToken::Eof))
+    return false;
+
+  // Place a label for '$' at the start of statements that use it.
+  {
+    const char *P = T.getLoc().getPointer();
+    StringRef Rest(P, strcspn(P, "\n"));
+    if (!InAbsolute && Rest.contains('$') && getStreamer().getCurrentFragment())
+      currentLocationSymbol();
+  }
+
+  if (T.is(AsmToken::LBrac))
+    return parseBracketDirective();
+
+  if (T.is(AsmToken::Identifier)) {
+    StringRef Name = T.getIdentifier();
+    std::string L = Name.lower();
+    SMLoc Loc = T.getLoc();
+    AsmToken Next = Lexer.peekTok();
+
+    if (Next.is(AsmToken::Colon) && !isSegmentRegister(L)) {
+      Lex(); // Label.
+      Lex(); // ':'
+      if (getTok().is(AsmToken::Identifier) &&
+          getTok().getIdentifier().equals_insensitive("equ"))
+        return parseEqu(Name, Loc);
+      if (defineLabel(Name, Loc))
+        return true;
+      return parseStatementBody();
+    }
+    if (isDirectiveName(L)) {
+      Lex();
+      return parseDirective(L, Loc);
+    }
+    if (!isPseudoOp(L) && Next.is(AsmToken::Identifier) &&
+        isPseudoOp(Next.getIdentifier().lower())) {
+      Lex(); // Label without a colon.
+      if (getTok().getIdentifier().equals_insensitive("equ"))
+        return parseEqu(Name, Loc);
+      if (defineLabel(Name, Loc))
+        return true;
+      return parseStatementBody();
+    }
+  }
+  return parseStatementBody();
+}
+
+bool NasmParser::parseStatementBody() {
+  const AsmToken &T = getTok();
+  if (T.is(AsmToken::EndOfStatement)) {
+    Lex();
+    return false;
+  }
+  if (T.isNot(AsmToken::Identifier))
+    return TokError("label or instruction expected at start of line");
+  std::string L = T.getIdentifier().lower();
+  SMLoc Loc = T.getLoc();
+  if (unsigned Size = dataSize(L)) {
+    Lex();
+    return parseData(Size, Loc);
+  }
+  if (unsigned Size = reserveSize(L)) {
+    Lex();
+    return parseReserve(Size, Loc);
+  }
+  if (L == "times") {
+    Lex();
+    return parseTimes(Loc);
+  }
+  if (L == "incbin") {
+    Lex();
+    return parseIncbin(Loc);
+  }
+  if (L == "equ")
+    return TokError("`equ' without a preceding label");
+  if (isDirectiveName(L)) {
+    Lex();
+    return parseDirective(L, Loc);
+  }
+  return parseInstructionStatement();
+}
+
+bool NasmParser::parseInstructionStatement() {
+  const AsmToken ID = getTok();
+  SMLoc IDLoc = ID.getLoc();
+  if (InAbsolute)
+    return Error(IDLoc, "attempt to assemble code in [ABSOLUTE] space");
+  if (checkForValidSection())
+    return true;
+  std::string Opcode = ID.getIdentifier().lower();
+  Lex();
+  // Operand and address size prefixes: emit the prefix byte when it differs
+  // from the current mode, then assemble the rest of the line.
+  if (Opcode.size() == 3 && (Opcode[0] == 'o' || Opcode[0] == 'a') &&
+      (Opcode.substr(1) == "16" || Opcode.substr(1) == "32" ||
+       Opcode.substr(1) == "64")) {
+    unsigned Size = std::stoi(Opcode.substr(1));
+    if (Size == 64 && CurBits != 64)
+      return Error(IDLoc, "`" + Opcode + "' is only valid in 64-bit mode");
+    if (Opcode[0] == 'o') {
+      if (Size == 64)
+        Out.emitIntValue(0x48, 1);
+      else if ((Size == 16) != (CurBits == 16))
+        Out.emitIntValue(0x66, 1);
+    } else if (Size != 64 && Size != CurBits) {
+      if (CurBits == 64 && Size == 16)
+        return Error(IDLoc, "16-bit addressing is not available in 64-bit "
+                            "mode");
+      // A memory operand with registers of that size already gets the
+      // prefix from the encoder; emit it only for implicit operands.
+      PendingAddrPrefix = true;
+    }
+    if (getTok().is(AsmToken::EndOfStatement)) {
+      Lex();
+      return false;
+    }
+    if (getTok().isNot(AsmToken::Identifier))
+      return TokError("instruction expected after prefix");
+    return parseInstructionStatement();
+  }
+  SmallVector<AsmRewrite, 4> Rewrites;
+  ParseInstructionInfo IInfo(&Rewrites);
+  SmallVector<std::unique_ptr<MCParsedAsmOperand>, 8> Operands;
+  bool ParseError =
+      getTargetParser().parseInstruction(IInfo, Opcode, ID, Operands);
+  if (getShowParsedOperands()) {
+    SmallString<256> Str;
+    raw_svector_ostream OS(Str);
+    OS << "parsed instruction: [";
+    for (unsigned I = 0; I != Operands.size(); ++I) {
+      if (I != 0)
+        OS << ", ";
+      Operands[I]->print(OS, MAI);
+    }
+    OS << "]";
+    printMessage(IDLoc, SourceMgr::DK_Note, OS.str());
+  }
+  if (ParseError || hasPendingError()) {
+    PendingAddrPrefix = false;
+    return true;
+  }
+  if (PendingAddrPrefix) {
+    // An explicit memory operand with registers of the prefixed size gets
+    // the prefix from the encoder; otherwise emit it here.
+    PendingAddrPrefix = false;
+    const char *P = IDLoc.getPointer();
+    if (!StringRef(P, strcspn(P, "\n")).contains('['))
+      Out.emitIntValue(0x67, 1);
+  }
+  uint64_t ErrorInfo;
+  unsigned Opc = 0;
+  if (getTargetParser().matchAndEmitInstruction(IDLoc, Opc, Operands, Out,
+                                                ErrorInfo, false))
+    return true;
+  // A prefix such as "lock" or a segment override parsed as a separate
+  // instruction leaves the rest of the line for the next one.
+  if (!Lexer.justConsumedEOL() && getTok().is(AsmToken::Identifier))
+    return parseInstructionStatement();
+  return false;
+}
+
+bool NasmParser::parseBracketDirective() {
+  Lex(); // '['
+  if (getTok().isNot(AsmToken::Identifier))
+    return TokError("expected directive name after `['");
+  std::string L = getTok().getIdentifier().lower();
+  SMLoc Loc = getTok().getLoc();
+  Lex();
+  Bracketed = true;
+  if (!isDirectiveName(L)) {
+    // Unknown primitive directives are ignored, as NASM does for output
+    // formats that do not understand them.
+    Warning(Loc, "unrecognized directive [" + L + "] ignored");
+    while (getTok().isNot(AsmToken::RBrac) &&
+           getTok().isNot(AsmToken::EndOfStatement))
+      Lex();
+    return endDirective();
+  }
+  return parseDirective(L, Loc);
+}
+
+bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {
+  if (L == "section" || L == "segment")
+    return parseSection(Loc);
+  if (L == "global" || L == "extern" || L == "static")
+    return parseGlobal(L);
+  if (L == "common")
+    return parseCommon();
+  if (L == "bits") {
+    int64_t Bits;
+    SMLoc BLoc = getTok().getLoc();
+    if (parseAbsoluteExpression(Bits))
+      return true;
+    if (Bits != 16 && Bits != 32 && Bits != 64)
+      return Error(BLoc, "`bits' must be 16, 32 or 64");
+    return parseBits(Bits, Loc);
+  }
+  if (L == "use16" || L == "use32" || L == "use64")
+    return parseBits(L == "use16" ? 16 : (L == "use32" ? 32 : 64), Loc);
+  if (L == "default") {
+    while (!isEndOfDirective()) {
+      if (getTok().isNot(AsmToken::Identifier))
+        return TokError("expected `rel' or `abs'");
+      std::string Mode = getTok().getIdentifier().lower();
+      if (Mode == "rel")
+        DefaultRel = true;
+      else if (Mode == "abs")
+        DefaultRel = false;
+      else if (Mode != "bnd" && Mode != "nobnd")
+        return TokError("unknown `default' mode `" + Mode + "'");
+      Lex();
+      if (getTok().is(AsmToken::Comma))
+        Lex();
+    }
+    return endDirective();
+  }
+  if (L == "cpu" || L == "warning" || L == "list" || L == "map" ||
+      L == "float" || L == "group" || L == "required" || L == "uppercase") {
+    while (!isEndOfDirective() && getTok().isNot(AsmToken::EndOfStatement))
+      Lex();
+    return endDirective();
+  }
+  if (L == "align" || L == "alignb")
+    return parseAlign(L == "alignb", Loc);
+  if (L == "sectalign") {
+    if (getTok().is(AsmToken::Identifier)) {
+      Lex(); // "on" or "off".
+      return endDirective();
+    }
+    int64_t A;
+    if (parseAbsoluteExpression(A))
+      return true;
+    if (A <= 0 || !isPowerOf2_64(A))
+      return Error(Loc, "`sectalign' requires a power of two");
+    if (!InAbsolute && !checkForValidSection())
+      getStreamer().getCurrentSectionOnly()->ensureMinAlignment(Align(A));
+    return endDirective();
+  }
+  if (L == "org")
+    return Error(Loc, "`org' is only supported in the flat binary output "
+                      "format");
+  if (L == "absolute")
+    return parseAbsolute(Loc);
+  if (L == "struc")
+    return parseStruc(Loc);
+  if (L == "endstruc")
+    return parseEndStruc(Loc);
+  if (L == "istruc")
+    return parseIStruc(Loc);
+  if (L == "at")
+    return parseAt(Loc);
+  if (L == "iend")
+    return parseIEnd(Loc);
+  return Error(Loc, "unknown directive `" + L + "'");
+}
+
+bool NasmParser::parseEqu(StringRef Name, SMLoc Loc) {
+  Lex(); // 'equ'
+  const MCExpr *E;
+  SMLoc EndLoc;
+  if (parseExpression(E, EndLoc) || parseEOL())
+    return true;
+  std::string Full = qualify(Name);
+  MCSymbol *Sym = getContext().getOrCreateSymbol(Full);
+  int64_t V;
+  if (evaluateNow(E, V))
+    E = MCConstantExpr::create(V, getContext());
+  if (Sym->isDefined() || Sym->isVariable()) {
+    int64_t Old;
+    if (Sym->isVariable() && isa<MCConstantExpr>(E) &&
+        Sym->getVariableValue()->evaluateAsAbsolute(Old) &&
+        Old == cast<MCConstantExpr>(E)->getValue())
+      return false;
+    return Error(Loc, "symbol `" + Full + "' redefined");
+  }
+  Out.emitAssignment(Sym, E);
+  return false;
+}
+
+bool NasmParser::emitDataBytes(StringRef Bytes, unsigned Size) {
+  if (InAbsolute)
+    return TokError("attempt to initialize memory in [ABSOLUTE] space");
+  Out.emitBytes(Bytes);
+  if (unsigned Rem = Bytes.size() % Size)
+    Out.emitZeros(Size - Rem);
+  if (Bytes.empty())
+    Out.emitZeros(Size);
+  return false;
+}
+
+bool NasmParser::parseDataItem(unsigned Size) {
+  const AsmToken &T = getTok();
+  SMLoc Loc = T.getLoc();
+  // A string standing alone is a sequence of bytes.
+  if (T.is(AsmToken::String)) {
+    AsmToken Next = Lexer.peekTok();
+    if (Next.is(AsmToken::Comma) || Next.is(AsmToken::EndOfStatement)) {
+      std::string S, Err;
+      if (nasm::unquoteString(T.getString(), S, Err))
+        return Error(Loc, Err);
+      Lex();
+      return emitDataBytes(S, Size);
+    }
+  }
+  if (T.is(AsmToken::Question)) {
+    Lex();
+    Out.emitZeros(Size);
+    return false;
+  }
+  // Floating-point constant.
+  bool IsFloat = T.is(AsmToken::Real);
+  if ((T.is(AsmToken::Minus) || T.is(AsmToken::Plus)) &&
+      Lexer.peekTok().is(AsmToken::Real))
+    IsFloat = true;
+  if (T.is(AsmToken::Identifier)) {
+    std::string N = canonicalSpecial(T.getIdentifier());
+    IsFloat |= N == "__infinity__" || N == "__nan__" || N == "__qnan__" ||
+               N == "__snan__";
+  }
+  if (IsFloat) {
+    APInt Bits;
+    if (parseFloatConstant(Size, Bits))
+      return true;
+    SmallString<64> Bytes;
+    for (unsigned I = 0; I < Size; ++I)
+      Bytes.push_back(char(Bits.extractBitsAsZExtValue(8, I * 8)));
+    Out.emitBytes(Bytes);
+    return false;
+  }
+
+  const MCExpr *E;
+  SMLoc EndLoc;
+  if (parseExpression(E, EndLoc))
+    return true;
+
+  // "N dup (items)" repeats the items.
+  if (getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("dup")) {
+    int64_t Count;
+    if (!evaluateNow(E, Count) || Count < 0)
+      return Error(Loc, "`dup' count must be a non-negative constant");
+    Lex();
+    if (parseToken(AsmToken::LParen, "expected `(' after `dup'"))
+      return true;
+    const char *Body = getTok().getLoc().getPointer();
+    for (int64_t I = 0; I < std::max<int64_t>(Count, 1); ++I) {
+      if (I > 0)
+        jumpTo(Body);
+      while (true) {
+        if (Count == 0) {
+          // Skip the items without emitting them.
+          int Depth = 1;
+          while (Depth && getTok().isNot(AsmToken::EndOfStatement)) {
+            if (getTok().is(AsmToken::LParen))
+              ++Depth;
+            else if (getTok().is(AsmToken::RParen))
+              --Depth;
+            if (Depth)
+              Lex();
+          }
+          break;
+        }
+        if (parseDataItem(Size))
+          return true;
+        if (getTok().is(AsmToken::Comma)) {
+          Lex();
+          continue;
+        }
+        break;
+      }
+    }
+    return parseToken(AsmToken::RParen, "expected `)' after `dup' items");
+  }
+
+  if (InAbsolute)
+    return Error(Loc, "attempt to initialize memory in [ABSOLUTE] space");
+  if (Size <= 8) {
+    Out.emitValue(E, Size, Loc);
+    return false;
+  }
+  return Error(Loc, "integer supplied as " + Twine(Size * 8) + "-bit data");
+}
+
+bool NasmParser::parseData(unsigned Size, SMLoc Loc) {
+  if (!InAbsolute && checkForValidSection())
+    return true;
+  if (getTok().is(AsmToken::EndOfStatement))
+    return Warning(Loc, "no operand for data declaration"), parseEOL();
+  while (true) {
+    if (parseDataItem(Size))
+      return true;
+    if (getTok().isNot(AsmToken::Comma))
+      break;
+    Lex();
+  }
+  return parseEOL();
+}
+
+bool NasmParser::parseReserve(unsigned Size, SMLoc Loc) {
+  const MCExpr *E;
+  SMLoc EndLoc;
+  if (parseExpression(E, EndLoc) || parseEOL())
+    return true;
+  int64_t Count;
+  bool Abs = evaluateNow(E, Count);
+  if (Abs && Count < 0)
+    return Error(Loc, "negative reserve count");
+  if (InAbsolute) {
+    if (!Abs)
+      return Error(Loc, "reserve count in [ABSOLUTE] space must be a "
+                        "constant");
+    AbsCounter += Count * Size;
+    return false;
+  }
+  if (checkForValidSection())
+    return true;
+  MCSection *Sec = getStreamer().getCurrentSectionOnly();
+  if (!Sec->isBssSection())
+    Warning(Loc, "uninitialized space declared in non-BSS section `" +
+                     Sec->getName() + "': zeroing");
+  if (Abs) {
+    Out.emitZeros(Count * Size);
+    return false;
+  }
+  const MCExpr *Bytes = MCBinaryExpr::createMul(
+      E, MCConstantExpr::create(Size, getContext()), getContext());
+  Out.emitFill(*Bytes, 0, Loc);
+  return false;
+}
+
+bool NasmParser::parseTimes(SMLoc Loc) {
+  const MCExpr *CountE;
+  SMLoc EndLoc;
+  if (parseExpression(CountE, EndLoc))
+    return true;
+  int64_t Count;
+  if (evaluateNow(CountE, Count)) {
+    if (Count < 0)
+      return Error(Loc, "`times' count must not be negative");
+    if (Count == 0) {
+      eatToEndOfStatement();
+      return false;
+    }
+    const char *Body = getTok().getLoc().getPointer();
+    for (int64_t I = 0; I < Count; ++I) {
+      if (I > 0) {
+        jumpTo(Body);
+        LineStartSym = nullptr;
+      }
+      if (parseStatementBody())
+        return true;
+    }
+    return false;
+  }
+  // A count known only after layout ("times 510-($-$$) db 0") is supported
+  // for a single constant data item.
+  if (InAbsolute)
+    return Error(Loc, "non-constant argument supplied to `times'");
+  if (getTok().is(AsmToken::Identifier)) {
+    std::string L = getTok().getIdentifier().lower();
+    unsigned Size = dataSize(L) ? dataSize(L) : reserveSize(L);
+    if (Size && Size <= 8) {
+      bool IsReserve = reserveSize(L) != 0;
+      Lex();
+      int64_t Value = 0;
+      if (IsReserve) {
+        int64_t N;
+        if (parseAbsoluteExpression(N))
+          return true;
+        if (N != 1)
+          return Error(Loc, "non-constant `times' supports only a single "
+                            "reserved unit");
+      } else if (getTok().is(AsmToken::String)) {
+        std::string S, Err;
+        nasm::unquoteString(getTok().getString(), S, Err);
+        if (S.size() > Size)
+          return Error(Loc, "non-constant `times' supports only a single "
+                            "data item");
+        Value = nasm::charConstantValue(S);
+        Lex();
+      } else if (parseAbsoluteExpression(Value)) {
+        return true;
+      }
+      if (getTok().isNot(AsmToken::EndOfStatement))
+        return Error(Loc, "non-constant `times' supports only a single data "
+                          "item");
+      if (checkForValidSection())
+        return true;
+      Out.emitFill(*CountE, Size, Value, Loc);
+      return parseEOL();
+    }
+  }
+  return Error(Loc, "non-constant argument supplied to `times'");
+}
+
+bool NasmParser::parseIncbin(SMLoc Loc) {
+  std::string File;
+  if (parseEscapedString(File))
+    return true;
+  int64_t Skip = 0, Count = -1;
+  if (getTok().is(AsmToken::Comma)) {
+    Lex();
+    if (parseAbsoluteExpression(Skip))
+      return true;
+    if (getTok().is(AsmToken::Comma)) {
+      Lex();
+      if (parseAbsoluteExpression(Count))
+        return true;
+    }
+  }
+  if (parseEOL() || checkForValidSection())
+    return true;
+  SmallVector<std::string, 4> Candidates{File};
+  for (const std::string &Dir : SrcMgr.getIncludeDirs()) {
+    SmallString<256> P(Dir);
+    sys::path::append(P, File);
+    Candidates.push_back(std::string(P));
+  }
+  for (const std::string &C : Candidates) {
+    auto Buf = MemoryBuffer::getFile(C, /*IsText=*/false);
+    if (!Buf)
+      continue;
+    StringRef Bytes = (*Buf)->getBuffer();
+    if (Skip < 0 || uint64_t(Skip) > Bytes.size())
+      return Error(Loc, "`incbin' offset is past the end of the file");
+    Bytes = Bytes.drop_front(Skip);
+    if (Count >= 0)
+      Bytes = Bytes.take_front(Count);
+    Out.emitBytes(Bytes);
+    return false;
+  }
+  return Error(Loc, "unable to open `incbin' file `" + File + "'");
+}
+
+//===----------------------------------------------------------------------===//
+// Sections and symbols
+//===----------------------------------------------------------------------===//
+
+bool NasmParser::parseSectionAlign(std::optional<uint64_t> &AlignV) {
+  Lex(); // "align"
+  if (parseToken(AsmToken::Equal, "expected `=' after `align'"))
+    return true;
+  int64_t A;
+  SMLoc Loc = getTok().getLoc();
+  if (parseAbsoluteExpression(A))
+    return true;
+  if (A <= 0 || !isPowerOf2_64(A))
+    return Error(Loc, "section alignment must be a power of two");
+  AlignV = A;
+  return false;
+}
+
+void NasmParser::enterSection(MCSection *Sec, std::optional<uint64_t> AlignV,
+                              uint64_t DefaultAlign) {
+  bool First = !SeenSections.count(Sec);
+  SeenSections[Sec] = true;
+  getStreamer().switchSection(Sec);
+  if (AlignV) {
+    if (First)
+      Sec->setAlignment(Align(*AlignV));
+    else
+      Sec->ensureMinAlignment(Align(*AlignV));
+  } else if (First) {
+    Sec->ensureMinAlignment(Align(DefaultAlign));
+  }
+}
+
+bool NasmParser::parseSection(SMLoc Loc) {
+  std::string Name;
+  if (getTok().is(AsmToken::String)) {
+    if (parseEscapedString(Name))
+      return true;
+  } else if (getTok().is(AsmToken::Identifier)) {
+    // A section name runs to the next blank, as in ".note.GNU-stack".
+    const char *Begin = getTok().getLoc().getPointer();
+    const char *End = getTok().getEndLoc().getPointer();
+    Lex();
+    while (getTok().isNot(AsmToken::EndOfStatement) &&
+           getTok().isNot(AsmToken::Eof) && getTok().isNot(AsmToken::Comma) &&
+           getTok().getLoc().getPointer() == End) {
+      End = getTok().getEndLoc().getPointer();
+      Lex();
+    }
+    Name = std::string(Begin, End);
+  } else {
+    return TokError("expected section name");
+  }
+  InAbsolute = false;
+  if (Format == OF_MachO && getTok().is(AsmToken::Comma)) {
+    Lex();
+    StringRef Sec;
+    if (parseIdentifier(Sec))
+      return TokError("expected Mach-O section name after `,'");
+    return switchToMachOSection(Name, Sec, Loc);
+  }
+  switch (Format) {
+  case OF_COFF:
+    return switchToCOFFSection(Name, Loc);
+  case OF_ELF:
+    return switchToELFSection(Name, Loc);
+  case OF_MachO:
+    return switchToMachOSection(Name, "", Loc);
+  default:
+    return Error(Loc, "sections are not supported for this output format");
+  }
+}
+
+bool NasmParser::switchToCOFFSection(StringRef Name, SMLoc Loc) {
+  enum Kind { Code, Data, RData, Bss, Info };
+  Kind K = Code;
+  uint64_t DefAlign = 16;
+  if (Name == ".text") {
+    K = Code;
+  } else if (Name == ".data") {
+    K = Data;
+    DefAlign = 4;
+  } else if (Name == ".rdata") {
+    K = RData;
+    DefAlign = 8;
+  } else if (Name == ".bss") {
+    K = Bss;
+    DefAlign = 4;
+  } else if (Name == ".pdata") {
+    K = RData;
+    DefAlign = 4;
+  } else if (Name == ".xdata") {
+    K = RData;
+    DefAlign = 8;
+  } else if (Name == ".drectve" || Name == ".comment") {
+    K = Info;
+    DefAlign = 1;
+  }
+  std::optional<uint64_t> AlignV;
+  while (!isEndOfDirective()) {
+    if (getTok().isNot(AsmToken::Identifier))
+      return TokError("expected section attribute");
+    std::string A = getTok().getIdentifier().lower();
+    if (A == "align") {
+      if (parseSectionAlign(AlignV))
+        return true;
+      continue;
+    }
+    if (A == "code" || A == "text")
+      K = Code;
+    else if (A == "data")
+      K = Data;
+    else if (A == "rdata")
+      K = RData;
+    else if (A == "bss")
+      K = Bss;
+    else if (A == "info")
+      K = Info;
+    else
+      Warning(getTok().getLoc(),
+              "unknown section attribute `" + A + "' ignored");
+    Lex();
+  }
+  if (endDirective())
+    return true;
+  unsigned Char = 0;
+  switch (K) {
+  case Code:
+    Char = COFF::IMAGE_SCN_CNT_CODE | COFF::IMAGE_SCN_MEM_EXECUTE |
+           COFF::IMAGE_SCN_MEM_READ;
+    break;
+  case Data:
+    Char = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+           COFF::IMAGE_SCN_MEM_WRITE;
+    break;
+  case RData:
+    Char = COFF::IMAGE_SCN_CNT_INITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ;
+    break;
+  case Bss:
+    Char = COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA | COFF::IMAGE_SCN_MEM_READ |
+           COFF::IMAGE_SCN_MEM_WRITE;
+    break;
+  case Info:
+    Char = COFF::IMAGE_SCN_LNK_INFO | COFF::IMAGE_SCN_LNK_REMOVE;
+    break;
+  }
+  enterSection(getContext().getCOFFSection(Name, Char), AlignV, DefAlign);
+  return false;
+}
+
+bool NasmParser::switchToELFSection(StringRef Name, SMLoc Loc) {
+  unsigned Type = ELF::SHT_PROGBITS;
+  unsigned Flags = ELF::SHF_ALLOC;
+  uint64_t DefAlign = 1;
+  if (Name == ".text") {
+    Flags = ELF::SHF_ALLOC | ELF::SHF_EXECINSTR;
+    DefAlign = 16;
+  } else if (Name == ".rodata" || Name.starts_with(".rodata.")) {
+    DefAlign = 4;
+  } else if (Name == ".data" || Name.starts_with(".data.")) {
+    Flags |= ELF::SHF_WRITE;
+    DefAlign = 4;
+  } else if (Name == ".bss" || Name.starts_with(".bss.")) {
+    Type = ELF::SHT_NOBITS;
+    Flags |= ELF::SHF_WRITE;
+    DefAlign = 4;
+  } else if (Name == ".tdata") {
+    Flags |= ELF::SHF_WRITE | ELF::SHF_TLS;
+    DefAlign = 4;
+  } else if (Name == ".tbss") {
+    Type = ELF::SHT_NOBITS;
+    Flags |= ELF::SHF_WRITE | ELF::SHF_TLS;
+    DefAlign = 4;
+  } else if (Name == ".comment") {
+    Flags = 0;
+  } else if (Name == ".preinit_array") {
+    Type = ELF::SHT_PREINIT_ARRAY;
+    Flags |= ELF::SHF_WRITE;
+    DefAlign = 8;
+  } else if (Name == ".init_array") {
+    Type = ELF::SHT_INIT_ARRAY;
+    Flags |= ELF::SHF_WRITE;
+    DefAlign = 8;
+  } else if (Name == ".fini_array") {
+    Type = ELF::SHT_FINI_ARRAY;
+    Flags |= ELF::SHF_WRITE;
+    DefAlign = 8;
+  }
+  std::optional<uint64_t> AlignV;
+  while (!isEndOfDirective()) {
+    if (getTok().isNot(AsmToken::Identifier))
+      return TokError("expected section attribute");
+    std::string A = getTok().getIdentifier().lower();
+    if (A == "align") {
+      if (parseSectionAlign(AlignV))
+        return true;
+      continue;
+    }
+    if (A == "alloc")
+      Flags |= ELF::SHF_ALLOC;
+    else if (A == "noalloc")
+      Flags &= ~ELF::SHF_ALLOC;
+    else if (A == "exec")
+      Flags |= ELF::SHF_EXECINSTR;
+    else if (A == "noexec")
+      Flags &= ~ELF::SHF_EXECINSTR;
+    else if (A == "write")
+      Flags |= ELF::SHF_WRITE;
+    else if (A == "nowrite")
+      Flags &= ~ELF::SHF_WRITE;
+    else if (A == "tls")
+      Flags |= ELF::SHF_TLS;
+    else if (A == "notls")
+      Flags &= ~ELF::SHF_TLS;
+    else if (A == "progbits")
+      Type = ELF::SHT_PROGBITS;
+    else if (A == "nobits")
+      Type = ELF::SHT_NOBITS;
+    else if (A == "note")
+      Type = ELF::SHT_NOTE;
+    else if (A == "preinit_array")
+      Type = ELF::SHT_PREINIT_ARRAY;
+    else if (A == "init_array")
+      Type = ELF::SHT_INIT_ARRAY;
+    else if (A == "fini_array")
+      Type = ELF::SHT_FINI_ARRAY;
+    else
+      Warning(getTok().getLoc(),
+              "unknown section attribute `" + A + "' ignored");
+    Lex();
+  }
+  if (endDirective())
+    return true;
+  enterSection(getContext().getELFSection(Name, Type, Flags), AlignV, DefAlign);
+  return false;
+}
+
+bool NasmParser::switchToMachOSection(StringRef Name, StringRef SecName,
+                                      SMLoc Loc) {
+  std::string Seg, Sec;
+  unsigned TAA = MachO::S_REGULAR;
+  SectionKind K = SectionKind::getData();
+  uint64_t DefAlign = 1;
+  if (!SecName.empty()) {
+    Seg = Name.str();
+    Sec = SecName.str();
+    if (Seg == "__TEXT") {
+      K = SectionKind::getText();
+      if (Sec == "__text")
+        TAA |=
+            MachO::S_ATTR_PURE_INSTRUCTIONS | MachO::S_ATTR_SOME_INSTRUCTIONS;
+    }
+  } else if (Name == ".text") {
+    Seg = "__TEXT";
+    Sec = "__text";
+    TAA |= MachO::S_ATTR_PURE_INSTRUCTIONS | MachO::S_ATTR_SOME_INSTRUCTIONS;
+    K = SectionKind::getText();
+  } else if (Name == ".data") {
+    Seg = "__DATA";
+    Sec = "__data";
+  } else if (Name == ".rodata") {
+    Seg = "__DATA";
+    Sec = "__const";
+    K = SectionKind::getReadOnly();
+  } else if (Name == ".const") {
+    Seg = "__TEXT";
+    Sec = "__const";
+    K = SectionKind::getReadOnly();
+  } else if (Name == ".cstring") {
+    Seg = "__TEXT";
+    Sec = "__cstring";
+    TAA = MachO::S_CSTRING_LITERALS;
+    K = SectionKind::getMergeable1ByteCString();
+  } else if (Name == ".bss") {
+    Seg = "__DATA";
+    Sec = "__bss";
+    TAA = MachO::S_ZEROFILL;
+    K = SectionKind::getBSS();
+  } else {
+    return Error(Loc, "unknown Mach-O section `" + Name +
+                          "'; use `section SEGMENT,section'");
+  }
+  std::optional<uint64_t> AlignV;
+  while (!isEndOfDirective()) {
+    if (getTok().isNot(AsmToken::Identifier))
+      return TokError("expected section attribute");
+    std::string A = getTok().getIdentifier().lower();
+    if (A == "align") {
+      if (parseSectionAlign(AlignV))
+        return true;
+      continue;
+    }
+    Warning(getTok().getLoc(), "unknown section attribute `" + A + "' ignored");
+    Lex();
+  }
+  if (endDirective())
+    return true;
+  enterSection(getContext().getMachOSection(Seg, Sec, TAA, K), AlignV,
+               DefAlign);
+  return false;
+}
+
+bool NasmParser::parseGlobal(StringRef Kind) {
+  while (true) {
+    if (getTok().isNot(AsmToken::Identifier))
+      return TokError("expected symbol name");
+    StringRef Name = getTok().getIdentifier();
+    SMLoc NameLoc = getTok().getLoc();
+    Lex();
+    MCSymbol *Sym = getContext().getOrCreateSymbol(qualify(Name));
+    if (Kind == "global" && !Out.emitSymbolAttribute(Sym, MCSA_Global))
+      return Error(NameLoc, "unable to make `" + Name + "' global");
+    if (getTok().is(AsmToken::Colon)) {
+      Lex();
+      // Special attributes: type, visibility and size.
+      while (!isEndOfDirective() && getTok().isNot(AsmToken::Comma)) {
+        if (getTok().is(AsmToken::Identifier)) {
+          std::string A = getTok().getIdentifier().lower();
+          if (A == "wrt") {
+            Lex();
+            Lex(); // The special symbol (e.g. ..plt).
+            continue;
+          }
+          MCSymbolAttr Attr = MCSA_Invalid;
+          if (Format == OF_ELF) {
+            Attr = StringSwitch<MCSymbolAttr>(A)
+                       .Case("function", MCSA_ELF_TypeFunction)
+                       .Cases({"data", "object"}, MCSA_ELF_TypeObject)
+                       .Case("notype", MCSA_ELF_TypeNoType)
+                       .Case("ifunc", MCSA_ELF_TypeIndFunction)
+                       .Case("hidden", MCSA_Hidden)
+                       .Case("internal", MCSA_Internal)
+                       .Case("protected", MCSA_Protected)
+                       .Case("weak", MCSA_Weak)
+                       .Default(MCSA_Invalid);
+          } else if (Format == OF_MachO) {
+            Attr = StringSwitch<MCSymbolAttr>(A)
+                       .Case("private_extern", MCSA_PrivateExtern)
+                       .Case("weak", MCSA_WeakReference)
+                       .Default(MCSA_Invalid);
+          }
+          bool Known = Attr != MCSA_Invalid || A == "function" || A == "data" ||
+                       A == "object" || A == "notype" || A == "default" ||
+                       A == "strong";
+          if (Known) {
+            if (Attr != MCSA_Invalid && Kind != "extern")
+              Out.emitSymbolAttribute(Sym, Attr);
+            if (Attr == MCSA_Weak && Kind == "extern")
+              Out.emitSymbolAttribute(Sym, MCSA_Weak);
+            Lex();
+            continue;
+          }
+        }
+        // Anything else is the symbol size (ELF only).
+        const MCExpr *Size;
+        SMLoc EndLoc;
+        if (parseExpression(Size, EndLoc))
+          return true;
+        if (Format == OF_ELF)
+          Out.emitELFSize(Sym, Size);
+      }
+    }
+    if (getTok().isNot(AsmToken::Comma))
+      break;
+    Lex();
+  }
+  return endDirective();
+}
+
+bool NasmParser::parseCommon() {
+  if (getTok().isNot(AsmToken::Identifier))
+    return TokError("expected symbol name");
+  MCSymbol *Sym =
+      getContext().getOrCreateSymbol(qualify(getTok().getIdentifier()));
+  Lex();
+  int64_t Size, AlignV = 1;
+  SMLoc AlignLoc;
+  if (parseAbsoluteExpression(Size))
+    return true;
+  if (getTok().is(AsmToken::Colon)) {
+    Lex();
+    AlignLoc = getTok().getLoc();
+    if (parseAbsoluteExpression(AlignV))
+      return true;
+  }
+  while (!isEndOfDirective())
+    Lex(); // Format-specific attributes such as "near" and "far".
+  if (endDirective())
+    return true;
+  if (AlignV <= 0 || !isPowerOf2_64(AlignV))
+    return Error(AlignLoc, "common alignment must be a power of two");
+  Out.emitCommonSymbol(Sym, Size, Align(AlignV));
+  return false;
+}
+
+bool NasmParser::parseBits(unsigned Bits, SMLoc Loc) {
+  if (Bracketed && parseToken(AsmToken::RBrac, "expected ']'"))
+    return true;
+  if (getTok().isNot(AsmToken::EndOfStatement))
+    return TokError("expected end of line");
+  // The target's .codeNN directive consumes the end of the statement.
+  const char *Dir =
+      Bits == 16 ? ".code16" : (Bits == 32 ? ".code32" : ".code64");
+  ParseStatus S =
+      getTargetParser().parseDirective(AsmToken(AsmToken::Identifier, Dir));
+  if (S.isFailure())
+    return true;
+  if (S.isNoMatch())
+    return Error(Loc, "`bits' is not supported by this target");
+  CurBits = Bits;
+  return false;
+}
+
+bool NasmParser::parseAlign(bool IsAlignB, SMLoc Loc) {
+  int64_t A;
+  if (parseAbsoluteExpression(A))
+    return true;
+  if (A <= 0 || !isPowerOf2_64(A))
+    return Error(Loc, "alignment must be a power of two");
+  int64_t Fill = IsAlignB ? 0 : 0x90;
+  if (getTok().is(AsmToken::Comma)) {
+    Lex();
+    // The padding is described by an instruction or data directive.
+    if (getTok().isNot(AsmToken::Identifier))
+      return TokError("expected padding instruction");
+    std::string P = getTok().getIdentifier().lower();
+    Lex();
+    if (P == "nop")
+      Fill = 0x90;
+    else if (P == "int3")
+      Fill = 0xcc;
+    else if (P == "db") {
+      if (parseAbsoluteExpression(Fill))
+        return true;
+    } else if (P == "resb") {
+      int64_t One;
+      if (parseAbsoluteExpression(One))
+        return true;
+      Fill = 0;
+    } else
+      return Error(Loc, "unsupported padding `" + P + "' for `align'");
+  }
+  if (endDirective())
+    return true;
+  if (InAbsolute) {
+    AbsCounter = alignTo(AbsCounter, A);
+    return false;
+  }
+  if (checkForValidSection())
+    return true;
+  if (getStreamer().getCurrentSectionOnly()->isBssSection())
+    Fill = 0;
+  Out.emitValueToAlignment(Align(A), Fill & 0xff, 1, 0);
+  return false;
+}
+
+bool NasmParser::parseAbsolute(SMLoc Loc) {
+  int64_t V;
+  if (parseAbsoluteExpression(V) || endDirective())
+    return true;
+  InAbsolute = true;
+  AbsCounter = V;
+  StrucStart = V;
+  return false;
+}
+
+bool NasmParser::parseStruc(SMLoc Loc) {
+  if (InStruc)
+    return Error(Loc, "`struc' cannot be nested");
+  if (getTok().isNot(AsmToken::Identifier))
+    return TokError("expected structure name");
+  StringRef Name = getTok().getIdentifier();
+  SMLoc NameLoc = getTok().getLoc();
+  Lex();
+  int64_t Start = 0;
+  if (getTok().is(AsmToken::Comma)) {
+    Lex();
+    if (parseAbsoluteExpression(Start))
+      return true;
+  }
+  if (endDirective())
+    return true;
+  InStruc = true;
+  InAbsolute = true;
+  StrucName = Name.str();
+  StrucStart = Start;
+  AbsCounter = Start;
+  StrucLoc = Loc;
+  return defineLabel(Name, NameLoc);
+}
+
+bool NasmParser::parseEndStruc(SMLoc Loc) {
+  if (endDirective())
+    return true;
+  if (!InStruc)
+    return Error(Loc, "`endstruc' without matching `struc'");
+  InStruc = false;
+  InAbsolute = false;
+  MCSymbol *Size = getContext().getOrCreateSymbol(StrucName + "_size");
+  if (Size->isDefined() || Size->isVariable())
+    return Error(Loc, "symbol `" + Size->getName() + "' redefined");
+  Out.emitAssignment(
+      Size, MCConstantExpr::create(AbsCounter - StrucStart, getContext()));
+  return false;
+}
+
+bool NasmParser::parseIStruc(SMLoc Loc) {
+  if (IStruc)
+    return Error(Loc, "`istruc' cannot be nested");
+  if (getTok().isNot(AsmToken::Identifier))
+    return TokError("expected structure name");
+  std::string Name = getTok().getIdentifier().str();
+  Lex();
+  if (endDirective() || checkForValidSection())
+    return true;
+  MCSymbol *Start = getContext().createTempSymbol();
+  Out.emitLabel(Start);
+  IStruc = IStrucState{Name, Start, Loc};
+  return false;
+}
+
+bool NasmParser::parseAt(SMLoc Loc) {
+  if (!IStruc)
+    return Error(Loc, "`at' outside of `istruc'");
+  const MCExpr *Field;
+  SMLoc EndLoc;
+  if (parseExpression(Field, EndLoc))
+    return true;
+  MCContext &C = getContext();
+  MCSymbol *Cur = C.createTempSymbol();
+  Out.emitLabel(Cur);
+  const MCExpr *Used =
+      MCBinaryExpr::createSub(MCSymbolRefExpr::create(Cur, C),
+                              MCSymbolRefExpr::create(IStruc->Start, C), C);
+  Out.emitFill(*MCBinaryExpr::createSub(Field, Used, C), 0, Loc);
+  if (getTok().is(AsmToken::Comma)) {
+    Lex();
+    return parseStatementBody();
+  }
+  return parseEOL();
+}
+
+bool NasmParser::parseIEnd(SMLoc Loc) {
+  if (endDirective())
+    return true;
+  if (!IStruc)
+    return Error(Loc, "`iend' without matching `istruc'");
+  MCContext &C = getContext();
+  MCSymbol *Cur = C.createTempSymbol();
+  Out.emitLabel(Cur);
+  const MCExpr *Used =
+      MCBinaryExpr::createSub(MCSymbolRefExpr::create(Cur, C),
+                              MCSymbolRefExpr::create(IStruc->Start, C), C);
+  MCSymbol *Size = C.getOrCreateSymbol(IStruc->Name + "_size");
+  Out.emitFill(
+      *MCBinaryExpr::createSub(MCSymbolRefExpr::create(Size, C), Used, C), 0,
+      Loc);
+  IStruc.reset();
+  return false;
+}
+
+/// Create an MCAsmParser instance for NASM-syntax assembly.
+MCAsmParser *llvm::createMCNasmParser(SourceMgr &SM, MCContext &C,
+                                      MCStreamer &Out, const MCAsmInfo &MAI) {
+  return new NasmParser(SM, C, Out, MAI);
+}
