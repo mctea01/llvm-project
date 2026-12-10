@@ -598,8 +598,10 @@ const MCExpr *NasmParser::foldBinary(StringRef Op, const MCExpr *L,
   if (Op == "||")
     return MCBinaryExpr::createLOr(L, R, C);
   if (Op == "^^")
-    return MCBinaryExpr::createNE(MCUnaryExpr::createLNot(L, C),
-                                  MCUnaryExpr::createLNot(R, C), C);
+    return MCUnaryExpr::createMinus(
+        MCBinaryExpr::createNE(MCUnaryExpr::createLNot(L, C),
+                               MCUnaryExpr::createLNot(R, C), C),
+        C);
   if (Op == "&&")
     return MCBinaryExpr::createLAnd(L, R, C);
   if (Op == "=" || Op == "==")
@@ -632,9 +634,32 @@ const MCExpr *NasmParser::foldBinary(StringRef Op, const MCExpr *L,
     return MCBinaryExpr::createSub(L, R, C);
   if (Op == "*")
     return MCBinaryExpr::createMul(L, R, C);
-  if (Op == "/" || Op == "//")
+  if (Op == "//")
     return MCBinaryExpr::createDiv(L, R, C);
-  return MCBinaryExpr::createMod(L, R, C);
+  if (Op == "%%")
+    return MCBinaryExpr::createMod(L, R, C);
+  // MC divides signed. For "/" and "%" by a positive constant B, build the
+  // unsigned quotient: Q = ((L >> 1) / B) << 1 is at most one short, and
+  // the remainder L - Q * B tells whether to add one.
+  int64_t Divisor;
+  if (!R->evaluateAsAbsolute(Divisor) || Divisor <= 0) {
+    Error(Loc, "unsigned `" + Op +
+                   "' of a value known only after layout "
+                   "needs a positive constant divisor");
+    return MCConstantExpr::create(0, C);
+  }
+  const MCExpr *Half =
+      MCBinaryExpr::createLShr(L, MCConstantExpr::create(1, C), C);
+  const MCExpr *Q = MCBinaryExpr::createShl(MCBinaryExpr::createDiv(Half, R, C),
+                                            MCConstantExpr::create(1, C), C);
+  const MCExpr *Rem =
+      MCBinaryExpr::createSub(L, MCBinaryExpr::createMul(Q, R, C), C);
+  // The comparison yields -1 when true.
+  const MCExpr *Carry = MCBinaryExpr::createGTE(Rem, R, C);
+  const MCExpr *Quot = MCBinaryExpr::createSub(Q, Carry, C);
+  if (Op == "/")
+    return Quot;
+  return MCBinaryExpr::createSub(L, MCBinaryExpr::createMul(Quot, R, C), C);
 }
 
 bool NasmParser::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
