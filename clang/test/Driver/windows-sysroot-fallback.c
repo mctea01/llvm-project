@@ -181,3 +181,6 @@
 // RUN:   %t/s/bin/clang -no-canonical-prefixes --target=arm64ec-pc-windows \
 // RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ECMSVC %s
 // ECMSVC: "-cc1" "-triple" "arm64ec-pc-windows-msvc
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/a/bin/clang -no-canonical-prefixes --target=thumbv7-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ARM -DROOT=%t/a %s

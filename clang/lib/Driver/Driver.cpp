@@ -1505,7 +1505,12 @@ void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
   // An arm64ec target sharing an aarch64 sysroot stays arm64ec.
   llvm::Triple OnDisk(GNU);
   OnDisk.setArchName(ArchName);
-  if (OnDisk.getArch() == GNU.getArch() &&
+  // ARM and Thumb share a sysroot (Windows on ARM is Thumb-2 only).
+  auto Family = [](const llvm::Triple &X) {
+    return X.getArch() == llvm::Triple::thumb ? llvm::Triple::arm
+                                              : X.getArch();
+  };
+  if (Family(OnDisk) == Family(GNU) &&
       (OnDisk.getSubArch() == GNU.getSubArch() ||
        GNU.getSubArch() == llvm::Triple::NoSubArch))
     GNU = OnDisk;
