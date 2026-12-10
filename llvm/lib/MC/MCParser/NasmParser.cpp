@@ -1174,6 +1174,11 @@ bool NasmParser::parseInstructionStatement() {
       PendingAddrPrefix = true;
     }
     if (getTok().is(AsmToken::EndOfStatement)) {
+      // A prefix alone on its line is emitted there, as NASM does.
+      if (PendingAddrPrefix) {
+        Out.emitIntValue(0x67, 1);
+        PendingAddrPrefix = false;
+      }
       Lex();
       return false;
     }

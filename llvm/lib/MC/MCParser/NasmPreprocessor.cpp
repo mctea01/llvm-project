@@ -918,7 +918,13 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
   } else if (Kind == "id") {
     Res = !Args.empty() && Args[0].Kind == TK_Ident;
   } else if (Kind == "num") {
-    Res = !Args.empty() && Args[0].Kind == TK_Number;
+    // Leading signs are part of a number ("%ifnum -1").
+    size_t I = 0;
+    while (I < Args.size() && (Args[I].Kind == TK_Space ||
+                               (Args[I].Kind == TK_Op &&
+                                (Args[I].Text == "-" || Args[I].Text == "+"))))
+      ++I;
+    Res = I < Args.size() && Args[I].Kind == TK_Number;
   } else if (Kind == "str") {
     Res = !Args.empty() && Args[0].Kind == TK_String;
   } else if (Kind == "token") {
