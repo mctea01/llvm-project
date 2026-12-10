@@ -30,6 +30,12 @@ section .data
 %ifdef EXTRA
   db EXTRA
 %endif
+%ifidn 'abc', "abc"
+  db 0x11
+%endif
+%ifidni 'ABC', `abc`
+  db 0x12
+%endif
 %ifidni __OUTPUT_FORMAT__, elf64
   db 0x64
 %endif
@@ -46,7 +52,7 @@ section .data
 
 ; CHECK:      Contents of section .data:
 ; CHECK-NEXT:  0000 01020709 03000568 68656c6c 6f21aa77  .......hhello!.w
-; CHECK-NEXT:  0010 64000102 2c0040                      d...,.@
+; CHECK-NEXT:  0010 11126400 01023200 40                 ..d...2.@
 
 ; PP:      TWO equ 2
 ; PP-NEXT: bits 64
@@ -55,4 +61,6 @@ section .data
 ; PP-NEXT:   db 0, 5, 'h'
 ; PP-NEXT:   db 'hello!'
 ; PP-NEXT:   db 0xaa
+; PP-NEXT:   db 0x11
+; PP-NEXT:   db 0x12
 ; PP-NEXT:   db 0x64

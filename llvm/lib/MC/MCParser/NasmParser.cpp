@@ -1479,10 +1479,9 @@ bool NasmParser::parseTimes(SMLoc Loc) {
     }
     const char *Body = getTok().getLoc().getPointer();
     for (int64_t I = 0; I < Count; ++I) {
-      if (I > 0) {
+      // "$" stays at the start of the statement in every repetition.
+      if (I > 0)
         jumpTo(Body);
-        LineStartSym = nullptr;
-      }
       if (parseStatementBody())
         return true;
     }

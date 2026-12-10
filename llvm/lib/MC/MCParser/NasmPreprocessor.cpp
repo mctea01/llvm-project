@@ -866,8 +866,21 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
       error("`%ifidn' expects two comma-separated arguments");
       return true;
     }
-    std::vector<std::string> A = significant(Parts[0]),
-                             B = significant(Parts[1]);
+    // Strings compare by contents, whatever their quotes.
+    auto Spell = [](const std::vector<Token> &Toks) {
+      std::vector<std::string> R;
+      for (const Token &T : Toks) {
+        if (T.Kind == TK_Space)
+          continue;
+        std::string S, E;
+        if (T.Kind == TK_String && !nasm::unquoteString(T.Text, S, E))
+          R.push_back("\x01" + S);
+        else
+          R.push_back(T.Text);
+      }
+      return R;
+    };
+    std::vector<std::string> A = Spell(Parts[0]), B = Spell(Parts[1]);
     if (Kind == "idni") {
       for (auto &S : A)
         S = StringRef(S).lower();
