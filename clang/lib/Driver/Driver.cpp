@@ -1457,10 +1457,16 @@ void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
     return;
   // An explicit --target only takes part when it leaves the environment out
   // (e.g. x86_64-pc-windows); x86_64-pc-windows-msvc keeps MSVC.
-  if (const Arg *A = Args.getLastArg(options::OPT_target))
-    if (llvm::Triple(A->getValue()).getEnvironment() !=
-        llvm::Triple::UnknownEnvironment)
-      return;
+  // Look at every component, since shorthands such as x86_64-windows-msvc
+  // are not in canonical order.
+  if (const Arg *A = Args.getLastArg(options::OPT_target)) {
+    SmallVector<StringRef, 4> Parts;
+    StringRef(A->getValue()).split(Parts, '-');
+    for (StringRef P : Parts)
+      if (llvm::Triple(("unknown-unknown-unknown-" + P).str())
+              .getEnvironment() != llvm::Triple::UnknownEnvironment)
+        return;
+  }
   llvm::Triple T(llvm::Triple::normalize(TargetTriple));
   if (T.getOS() != llvm::Triple::Win32 || !T.isWindowsMSVCEnvironment())
     return;
