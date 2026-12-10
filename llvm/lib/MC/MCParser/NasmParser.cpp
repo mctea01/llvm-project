@@ -1947,10 +1947,13 @@ bool NasmParser::parseGlobal(StringRef Kind) {
                        A == "object" || A == "notype" || A == "default" ||
                        A == "strong";
           if (Known) {
-            if (Attr != MCSA_Invalid && Kind != "extern")
+            // External symbols take only binding and visibility; a type
+            // would make an undefined symbol look defined to some writers.
+            bool ExternOK = Attr == MCSA_Weak || Attr == MCSA_WeakReference ||
+                            Attr == MCSA_Hidden || Attr == MCSA_Internal ||
+                            Attr == MCSA_Protected;
+            if (Attr != MCSA_Invalid && (Kind != "extern" || ExternOK))
               Out.emitSymbolAttribute(Sym, Attr);
-            if (Attr == MCSA_Weak && Kind == "extern")
-              Out.emitSymbolAttribute(Sym, MCSA_Weak);
             Lex();
             continue;
           }

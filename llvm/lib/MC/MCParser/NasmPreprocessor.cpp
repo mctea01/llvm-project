@@ -520,7 +520,11 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
         std::vector<std::vector<Token>> Args;
         if (!trim(Inner).empty())
           Args = splitArgs(Inner);
-        if (const SLMacro *M = findMacro(T.Text, Args.size(), Active)) {
+        const SLMacro *M = findMacro(T.Text, Args.size(), Active);
+        // "F()" also calls a one-parameter macro with an empty argument.
+        if (!M && Args.empty() && (M = findMacro(T.Text, 1, Active)))
+          Args.emplace_back();
+        if (M) {
           // Arguments are expanded before substitution so that pasting
           // sees their final spelling.
           for (std::vector<Token> &A : Args) {

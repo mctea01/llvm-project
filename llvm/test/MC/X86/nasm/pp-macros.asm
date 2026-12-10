@@ -33,3 +33,9 @@ db FOO, foo
 %idefine bar 2
 db BAR, bar, Bar
 ; CHECK-NEXT: db 2, 2, 2
+
+; "F()" passes one empty argument to a one-parameter macro.
+%define F(x) 42
+%define G() 7
+db F(), F( ), G()
+; CHECK-NEXT: db 42, 42, 7
