@@ -525,6 +525,32 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
     if (const SLMacro *M = findMacro(T.Text, -1, Active)) {
       std::vector<Token> Body = M->Body;
       paste(Body);
+      size_t Next = I;
+      // An expansion ending in a macro name can call it with the argument
+      // list that follows: "%define A B" then "A(1)" invokes "B(1)".
+      size_t L = Body.size();
+      while (L > 0 && Body[L - 1].Kind == TK_Space)
+        --L;
+      size_t J = I + 1;
+      while (J < In.size() && In[J].Kind == TK_Space)
+        ++J;
+      if (L > 0 && Body[L - 1].Kind == TK_Ident && J < In.size() &&
+          In[J].Kind == TK_Op && In[J].Text == "(") {
+        int Depth = 0;
+        size_t K = J;
+        for (; K < In.size(); ++K) {
+          if (In[K].Kind != TK_Op)
+            continue;
+          if (In[K].Text == "(")
+            ++Depth;
+          else if (In[K].Text == ")" && --Depth == 0)
+            break;
+        }
+        if (K < In.size()) {
+          Body.insert(Body.end(), In.begin() + I + 1, In.begin() + K + 1);
+          Next = K;
+        }
+      }
       Active.push_back(M);
       bool Err = expand(Body, Out, Active);
       Active.pop_back();
@@ -532,6 +558,7 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
         --ExpansionDepth;
         return true;
       }
+      I = Next;
       continue;
     }
     Out.push_back(T);

@@ -7,6 +7,7 @@
 %include "consts.inc"
 %define ADD(a, b) ((a) + (b))
 %define SQ(x) ((x) * (x))
+%define ALIAS ADD
 %assign i 0
 %xdefine LATE i
 %assign i 5
@@ -16,7 +17,7 @@
 %strcat BOTH NAME, "!"
 bits 64
 section .data
-  db ONE, TWO, ADD(3, 4), SQ(3)
+  db ONE, TWO, ADD(3, 4), SQ(3), ALIAS(1, 2)
   db LATE, NLEN, FIRST
   db BOTH
 %if ONE > 0 && TWO == 2
@@ -44,13 +45,13 @@ section .data
   db __BITS__
 
 ; CHECK:      Contents of section .data:
-; CHECK-NEXT:  0000 01020709 00056868 656c6c6f 21aa7764  ......hhello!.wd
-; CHECK-NEXT:  0010 0001022b 0040                        ...+.@
+; CHECK-NEXT:  0000 01020709 03000568 68656c6c 6f21aa77  .......hhello!.w
+; CHECK-NEXT:  0010 64000102 2c0040                      d...,.@
 
 ; PP:      TWO equ 2
 ; PP-NEXT: bits 64
 ; PP-NEXT: section .data
-; PP-NEXT:   db 1, TWO, ((3) + (4)), ((3) * (3))
+; PP-NEXT:   db 1, TWO, ((3) + (4)), ((3) * (3)), ((1) + (2))
 ; PP-NEXT:   db 0, 5, 'h'
 ; PP-NEXT:   db 'hello!'
 ; PP-NEXT:   db 0xaa

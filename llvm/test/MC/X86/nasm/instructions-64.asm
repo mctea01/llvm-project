@@ -139,8 +139,15 @@ f:
   push strict dword 1
   push word 300
   push strict word 5
+  mov rax, [$rax]
+  mov rax, $rax
+  mov rax, x
+  mov r8, 1
+  mov rax, 0xffffffff
+  mov rbx, 0x80000000
 section .data
 x: dq 0
+$rax: dq 0
 
 ; CHECK: movq x(%rip), %rax
 ; CHECK-SAME: encoding: [0x48,0x8b,0x05,A,A,A,A]
@@ -408,3 +415,15 @@ x: dq 0
 ; CHECK-SAME: encoding: [0x66,0x68,0x2c,0x01]
 ; CHECK: pushw $5
 ; CHECK-SAME: encoding: [0x66,0x68,0x05,0x00]
+; CHECK: movq rax(%rip), %rax
+; CHECK-SAME: encoding: [0x48,0x8b,0x05,A,A,A,A]
+; CHECK: movabsq $rax, %rax
+; CHECK-SAME: encoding: [0x48,0xb8,A,A,A,A,A,A,A,A]
+; CHECK: movabsq $x, %rax
+; CHECK-SAME: encoding: [0x48,0xb8,A,A,A,A,A,A,A,A]
+; CHECK: movl $1, %r8d
+; CHECK-SAME: encoding: [0x41,0xb8,0x01,0x00,0x00,0x00]
+; CHECK: movl $4294967295, %eax
+; CHECK-SAME: encoding: [0xb8,0xff,0xff,0xff,0xff]
+; CHECK: movl $2147483648, %ebx
+; CHECK-SAME: encoding: [0xbb,0x00,0x00,0x00,0x80]

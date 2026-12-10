@@ -4582,6 +4582,30 @@ static bool convertSSEToAVX(MCInst &Inst) {
 }
 
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
+  // NASM gives "mov r64, symbol" a full 64-bit immediate, and turns
+  // "mov r64, imm" with an unsigned 32-bit imm into "mov r32, imm".
+  if (getParser().isParsingNasm() && (Inst.getOpcode() == X86::MOV64ri32 ||
+                                      Inst.getOpcode() == X86::MOV64ri)) {
+    const MCOperand &Op = Inst.getOperand(1);
+    int64_t V = 0;
+    if (Inst.getOpcode() == X86::MOV64ri32 && Op.isExpr() &&
+        !Op.getExpr()->evaluateAsAbsolute(V)) {
+      Inst.setOpcode(X86::MOV64ri);
+      return true;
+    }
+    if ((Op.isImm() && isUInt<32>(Op.getImm())) ||
+        (Op.isExpr() && Op.getExpr()->evaluateAsAbsolute(V) && isUInt<32>(V))) {
+      MCInst New;
+      New.setOpcode(X86::MOV32ri);
+      New.setLoc(Inst.getLoc());
+      New.setFlags(Inst.getFlags());
+      New.addOperand(MCOperand::createReg(
+          getX86SubSuperRegister(Inst.getOperand(0).getReg(), 32)));
+      New.addOperand(Op);
+      Inst = New;
+      return true;
+    }
+  }
   if (NasmAddressSize) {
     unsigned Size = NasmAddressSize;
     NasmAddressSize = 0;

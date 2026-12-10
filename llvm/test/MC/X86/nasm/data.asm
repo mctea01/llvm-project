@@ -43,6 +43,8 @@ p1: istruc point
   at point.name, db 'hi'
 iend
    dd $ - p1
+[section .data]
+   db 0x5a
 section .bss
 buf: resb 16
      resw 2
@@ -77,4 +79,4 @@ start:
 ; CHECK-NEXT:  00a0 a0000000 00000000 01000000 00000000  ................
 ; CHECK-NEXT:  00b0 02100000 00000000 00040000 00080000  ................
 ; CHECK-NEXT:  00c0 00030000 00040000 00686900 00000000  .........hi.....
-; CHECK-NEXT:  00d0 00100000 00                          .....
+; CHECK-NEXT:  00d0 00100000 005a                        .....Z

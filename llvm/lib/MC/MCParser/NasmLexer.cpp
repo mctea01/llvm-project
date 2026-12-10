@@ -332,12 +332,12 @@ AsmToken AsmLexer::LexNasmToken() {
       return Tok(AsmToken::Dollar);
     }
     if (nasm::isIdentStart(*CurPtr) || *CurPtr == '$') {
-      // "$name" is the identifier "name", even if "name" is a keyword.
-      const char *NameStart = CurPtr;
+      // "$name" is the identifier "name", even if "name" is a keyword or a
+      // register. Keep the "$" so that keyword and register matching fail;
+      // the parser drops it when it names the symbol.
       while (nasm::isIdentChar(*CurPtr))
         ++CurPtr;
-      return AsmToken(AsmToken::Identifier,
-                      StringRef(NameStart, CurPtr - NameStart));
+      return Tok(AsmToken::Identifier);
     }
     return Tok(AsmToken::Dollar);
   case '%':

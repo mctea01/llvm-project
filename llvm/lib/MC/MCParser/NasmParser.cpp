@@ -446,13 +446,20 @@ bool NasmParser::endDirective() {
 // Symbols
 //===----------------------------------------------------------------------===//
 
+/// "$name" escapes a keyword or register name; the symbol is "name".
+static StringRef unescapeName(StringRef Name) {
+  return Name.size() > 1 && Name[0] == '$' ? Name.drop_front() : Name;
+}
+
 std::string NasmParser::qualify(StringRef Name) const {
+  Name = unescapeName(Name);
   if (isLocalName(Name))
     return LocalBase + Name.str();
   return Name.str();
 }
 
 bool NasmParser::defineLabel(StringRef Name, SMLoc Loc) {
+  Name = unescapeName(Name);
   std::string Full = qualify(Name);
   if (isLocalName(Name) && LocalBase.empty())
     Warning(Loc, "local label `" + Name + "' has no preceding non-local label");
@@ -1606,6 +1613,7 @@ bool NasmParser::parseSection(SMLoc Loc) {
     Lex();
     while (getTok().isNot(AsmToken::EndOfStatement) &&
            getTok().isNot(AsmToken::Eof) && getTok().isNot(AsmToken::Comma) &&
+           !(Bracketed && getTok().is(AsmToken::RBrac)) &&
            getTok().getLoc().getPointer() == End) {
       End = getTok().getEndLoc().getPointer();
       Lex();
@@ -2032,7 +2040,7 @@ bool NasmParser::parseStruc(SMLoc Loc) {
     return Error(Loc, "`struc' cannot be nested");
   if (getTok().isNot(AsmToken::Identifier))
     return TokError("expected structure name");
-  StringRef Name = getTok().getIdentifier();
+  StringRef Name = unescapeName(getTok().getIdentifier());
   SMLoc NameLoc = getTok().getLoc();
   Lex();
   int64_t Start = 0;
@@ -2072,7 +2080,7 @@ bool NasmParser::parseIStruc(SMLoc Loc) {
     return Error(Loc, "`istruc' cannot be nested");
   if (getTok().isNot(AsmToken::Identifier))
     return TokError("expected structure name");
-  std::string Name = getTok().getIdentifier().str();
+  std::string Name = unescapeName(getTok().getIdentifier()).str();
   Lex();
   if (endDirective() || checkForValidSection())
     return true;
