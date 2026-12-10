@@ -516,6 +516,8 @@ static bool looksLikeMinGWSysroot(const std::string &Directory) {
   return true;
 }
 
+static std::string findMinGWSubdir(StringRef Root, const llvm::Triple &T);
+
 toolchains::MinGW::MinGW(const Driver &D, const llvm::Triple &Triple,
                          const ArgList &Args)
     : ToolChain(D, Triple, Args), CudaInstallation(D, Triple, Args),
@@ -546,6 +548,10 @@ toolchains::MinGW::MinGW(const Driver &D, const llvm::Triple &Triple,
   else
     Base = InstallBase;
 
+  // The MSVC fallback picked <prefix>/sysroot/mingw: use the subdirectory it
+  // matched (e.g. x86_64-w64-mingw32ucrt, or aarch64 for arm64ec).
+  if (D.ImplicitMinGW && !D.SysRoot.empty())
+    SubdirName = findMinGWSubdir(D.SysRoot, getTriple());
   Base += llvm::sys::path::get_separator();
   findGccLibDir(LiteralTriple);
   TripleDirName = SubdirName;
@@ -936,6 +942,22 @@ static void getMinGWArchNames(const llvm::Triple &T,
   }
 }
 
+// Returns the <arch>-w64-mingw32[ucrt] subdirectory of Root that matches T,
+// or an empty string.
+static std::string findMinGWSubdir(StringRef Root, const llvm::Triple &T) {
+  llvm::SmallVector<std::string, 3> Archs;
+  getMinGWArchNames(T, Archs);
+  for (const std::string &A : Archs)
+    for (StringRef Suffix : {"-w64-mingw32", "-w64-mingw32ucrt"}) {
+      std::string Subdir = A + Suffix.str();
+      llvm::SmallString<128> P(Root);
+      llvm::sys::path::append(P, Subdir);
+      if (llvm::sys::fs::is_directory(P))
+        return Subdir;
+    }
+  return "";
+}
+
 toolchains::MinGW::FallbackSysroot
 toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
                                        std::string &PortableRoot,
@@ -949,14 +971,11 @@ toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
   llvm::sys::path::append(Root, "..", "sysroot", "mingw");
   llvm::sys::path::remove_dots(Root, /*remove_dot_dot=*/true);
   if (llvm::sys::fs::is_directory(Root)) {
-    for (const std::string &A : Archs) {
-      for (StringRef Suffix : {"-w64-mingw32", "-w64-mingw32ucrt"}) {
-        if (llvm::sys::fs::is_directory(Root + "/" + A + Suffix)) {
-          PortableRoot = std::string(Root);
-          ArchName = A;
-          return FallbackSysroot::Portable;
-        }
-      }
+    std::string Subdir = findMinGWSubdir(Root, T);
+    if (!Subdir.empty()) {
+      PortableRoot = std::string(Root);
+      ArchName = Subdir.substr(0, Subdir.find('-'));
+      return FallbackSysroot::Portable;
     }
     if (looksLikeMinGWSysroot(std::string(Root))) {
       PortableRoot = std::string(Root);

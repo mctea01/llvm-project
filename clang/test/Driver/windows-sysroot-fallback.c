@@ -117,3 +117,19 @@
 // RUN:   %t/m/bin/clang -no-canonical-prefixes --target=i686-pc-windows \
 // RUN:   -m64 -### -c %s 2>&1 | FileCheck --check-prefix=X64 %s
 // X64: "-cc1" "-triple" "x86_64-w64-windows-gnu"
+
+// --- A ucrt-only llvm-mingw tree; arm64ec shares an aarch64 tree.
+// RUN: mkdir -p %t/u/bin %t/u/sysroot/mingw/x86_64-w64-mingw32ucrt/include
+// RUN: mkdir -p %t/u/sysroot/mingw/aarch64-w64-mingw32/include
+// RUN: ln -s %clang %t/u/bin/clang
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/u/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=UCRT -DROOT=%t/u %s
+// UCRT: "-cc1" "-triple" "x86_64-w64-windows-gnu"
+// UCRT-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/x86_64-w64-mingw32ucrt/include"
+// UCRT: "-L[[ROOT]]/sysroot/mingw/x86_64-w64-mingw32ucrt/lib"
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/u/bin/clang -no-canonical-prefixes --target=arm64ec-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=EC -DROOT=%t/u %s
+// EC: "-cc1" "-triple" "arm64ec-w64-windows-gnu"
+// EC-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/aarch64-w64-mingw32/include"

@@ -1492,7 +1492,12 @@ void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
 
   // Use the spelling found on disk (e.g. i686, not i386), already adjusted
   // for -m32/-m64, so that the MinGW toolchain finds the same directories.
-  GNU.setArchName(ArchName);
+  // An arm64ec target sharing an aarch64 sysroot stays arm64ec.
+  llvm::Triple OnDisk(GNU);
+  OnDisk.setArchName(ArchName);
+  if (OnDisk.getArch() == GNU.getArch() &&
+      OnDisk.getSubArch() == GNU.getSubArch())
+    GNU = OnDisk;
   TargetTriple = GNU.str();
   if (Found == toolchains::MinGW::FallbackSysroot::Portable)
     SysRoot = MinGWRoot;
