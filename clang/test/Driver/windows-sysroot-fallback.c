@@ -172,3 +172,12 @@
 // RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ARM -DROOT=%t/a %s
 // ARM: "-cc1" "-triple" "thumbv7-w64-windows-gnu"
 // ARM-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/armv7-w64-mingw32/include"
+
+// An aarch64 gcc in PATH does not serve arm64ec.
+// RUN: mkdir -p %t/agcc/bin
+// RUN: touch %t/agcc/bin/aarch64-w64-mingw32-gcc
+// RUN: chmod +x %t/agcc/bin/aarch64-w64-mingw32-gcc
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/agcc/bin \
+// RUN:   %t/s/bin/clang -no-canonical-prefixes --target=arm64ec-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ECMSVC %s
+// ECMSVC: "-cc1" "-triple" "arm64ec-pc-windows-msvc

@@ -1011,7 +1011,11 @@ toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
     ArchName = Archs.front();
     return FallbackSysroot::Portable;
   }
+  // The MinGW toolchain looks for an arm64ec gcc only, so an aarch64 gcc
+  // cannot serve an arm64ec target.
   for (const std::string &A : Archs) {
+    if (T.isWindowsArm64EC() && A != Archs.front())
+      continue;
     llvm::Triple AT(T);
     AT.setArchName(A);
     if (findGcc(AT, AT)) {
