@@ -26,3 +26,10 @@ db 8
 %undef foo
 db FOO, foo
 ; CHECK-NEXT: db FOO, foo
+
+; An insensitive definition replaces earlier sensitive ones in every spelling.
+%define BAR 1
+%define Bar 3
+%idefine bar 2
+db BAR, bar, Bar
+; CHECK-NEXT: db 2, 2, 2

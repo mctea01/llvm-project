@@ -407,14 +407,20 @@ void NasmPreprocessor::addMacro(StringRef NameRef, SLMacro M) {
                    [&](const SLMacro &D) { return D.NParams == M.NParams; });
   };
   // A case-sensitive definition only shadows the matching spelling of an
-  // insensitive macro, which stays available for the other spellings.
-  Replace(Macros[Name]);
-  if (M.CaseInsensitive)
-    Replace(IMacros[StringRef(Name).lower()]);
-  if (M.CaseInsensitive)
-    IMacros[StringRef(Name).lower()].push_back(std::move(M));
-  else
-    Macros[Name].push_back(std::move(M));
+  // insensitive macro, which stays available for the other spellings. An
+  // insensitive definition replaces the same-arity ones in every spelling.
+  if (M.CaseInsensitive) {
+    for (auto &E : Macros)
+      if (E.getKey().equals_insensitive(Name))
+        Replace(E.second);
+    std::vector<SLMacro> &Defs = IMacros[StringRef(Name).lower()];
+    Replace(Defs);
+    Defs.push_back(std::move(M));
+  } else {
+    std::vector<SLMacro> &Defs = Macros[Name];
+    Replace(Defs);
+    Defs.push_back(std::move(M));
+  }
 }
 
 void NasmPreprocessor::removeMacro(StringRef NameRef) {
