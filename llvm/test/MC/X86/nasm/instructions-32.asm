@@ -62,6 +62,7 @@ g:
   daa
   bound eax, [ebx]
   into
+  a16 mov eax, [0x1234]
 section .data
 x: dd g, x, $
   dw 1
@@ -180,3 +181,5 @@ x: dd g, x, $
 ; CHECK-SAME: encoding: [0x62,0x03]
 ; CHECK: into
 ; CHECK-SAME: encoding: [0xce]
+; CHECK: movl 4660, %eax
+; CHECK-SAME: encoding: [0x67,0xa1,0x34,0x12]

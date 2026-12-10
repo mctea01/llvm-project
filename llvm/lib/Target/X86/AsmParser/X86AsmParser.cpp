@@ -123,6 +123,8 @@ class X86AsmParser : public MCTargetAsmParser {
   bool ForcedLongImmediate = false;
   // NASM "push word imm" / "push dword imm": the push size, or 0.
   unsigned NasmPushSize = 0;
+  // NASM A16/A32 on a memory operand without registers: the address size.
+  unsigned NasmAddressSize = 0;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -3399,21 +3401,26 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
     else
       BaseReg = AddrPrefix ? X86::EIP : X86::RIP;
   }
-  if (AddrPrefix && !BaseReg && !IndexReg)
-    getStreamer().emitIntValue(0x67, 1);
+  // Without registers the operand itself carries the address size: moffs
+  // forms are selected by it, and processInstruction checks the rest.
+  unsigned ModeSize = getPointerWidth();
+  if (AddrPrefix && !BaseReg && !IndexReg) {
+    ModeSize = is32BitMode() ? 16 : 32;
+    NasmAddressSize = ModeSize;
+  }
 
   if (CheckDispOverflow(BaseReg, IndexReg, Disp, Start))
     return true;
 
   if (BaseReg || IndexReg || SegReg)
     Operands.push_back(X86Operand::CreateMem(
-        getPointerWidth(), SegReg, Disp, BaseReg, IndexReg, unsigned(Scale),
-        Start, End, Size, /*DefaultBaseReg=*/MCRegister(),
+        ModeSize, SegReg, Disp, BaseReg, IndexReg, unsigned(Scale), Start, End,
+        Size, /*DefaultBaseReg=*/MCRegister(),
         /*SymName=*/StringRef(), /*OpDecl=*/nullptr, /*FrontendSize=*/0,
         /*UseUpRegs=*/false, /*MaybeDirectBranchDest=*/false));
   else
     Operands.push_back(X86Operand::CreateMem(
-        getPointerWidth(), Disp, Start, End, Size, /*SymName=*/StringRef(),
+        ModeSize, Disp, Start, End, Size, /*SymName=*/StringRef(),
         /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
         /*MaybeDirectBranchDest=*/false));
   return false;
@@ -3981,6 +3988,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   ForcedDispEncoding = DispEncoding_Default;
   ForcedLongImmediate = false;
   NasmPushSize = 0;
+  NasmAddressSize = 0;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4574,6 +4582,22 @@ static bool convertSSEToAVX(MCInst &Inst) {
 }
 
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
+  if (NasmAddressSize) {
+    unsigned Size = NasmAddressSize;
+    NasmAddressSize = 0;
+    uint64_t AdSize = MII.get(Inst.getOpcode()).TSFlags & X86II::AdSizeMask;
+    bool Selected = (Size == 16 && AdSize == X86II::AdSize16) ||
+                    (Size == 32 && AdSize == X86II::AdSize32);
+    if (!Selected) {
+      // A ModRM operand without registers is encoded in the mode's address
+      // size; in 64-bit mode the SIB form also works with a 32-bit address.
+      if (!is64BitMode())
+        return Error(Ops[0]->getStartLoc(),
+                     "an address size override on a memory operand without "
+                     "registers is only supported for moffs forms");
+      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_AD_SIZE);
+    }
+  }
   if (NasmPushSize) {
     bool Short = Inst.getOpcode() == X86::PUSH16i8 ||
                  Inst.getOpcode() == X86::PUSH32i8 ||

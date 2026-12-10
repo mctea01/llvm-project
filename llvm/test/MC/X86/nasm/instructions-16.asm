@@ -28,6 +28,8 @@ h:
   mov ax, es
   lgdt [bx]
   jmp short h
+  a32 mov ax, [0x1234]
+  a16 mov ax, [0x1234]
 
 ; CHECK: movw (%bx,%si), %ax
 ; CHECK-SAME: encoding: [0x8b,0x00]
@@ -73,3 +75,7 @@ h:
 ; CHECK-SAME: encoding: [0x0f,0x01,0x17]
 ; CHECK: jmp h
 ; CHECK-SAME: encoding: [0xeb,A]
+; CHECK: movw 4660, %ax
+; CHECK-SAME: encoding: [0x67,0xa1,0x34,0x12,0x00,0x00]
+; CHECK: movw 4660, %ax
+; CHECK-SAME: encoding: [0xa1,0x34,0x12]

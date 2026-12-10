@@ -1310,10 +1310,9 @@ bool NasmParser::emitDataBytes(StringRef Bytes, unsigned Size) {
   if (InAbsolute)
     return TokError("attempt to initialize memory in [ABSOLUTE] space");
   Out.emitBytes(Bytes);
+  // An empty string emits nothing, as in NASM.
   if (unsigned Rem = Bytes.size() % Size)
     Out.emitZeros(Size - Rem);
-  if (Bytes.empty())
-    Out.emitZeros(Size);
   return false;
 }
 
@@ -1323,7 +1322,8 @@ bool NasmParser::parseDataItem(unsigned Size) {
   // A string standing alone is a sequence of bytes.
   if (T.is(AsmToken::String)) {
     AsmToken Next = Lexer.peekTok();
-    if (Next.is(AsmToken::Comma) || Next.is(AsmToken::EndOfStatement)) {
+    if (Next.is(AsmToken::Comma) || Next.is(AsmToken::EndOfStatement) ||
+        Next.is(AsmToken::RParen)) {
       std::string S, Err;
       if (nasm::unquoteString(T.getString(), S, Err))
         return Error(Loc, Err);

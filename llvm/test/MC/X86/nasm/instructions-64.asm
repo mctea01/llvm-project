@@ -132,6 +132,7 @@ f:
   a32 mov ecx, [abs 0x80000000]
   a32 mov ecx, [x]
   a32 lodsb
+  a32 mov eax, [abs 0x1234]
   add ecx, strict dword 1
   add eax, strict dword 1
   imul eax, ebx, strict dword 2
@@ -387,12 +388,14 @@ x: dq 0
 ; CHECK-SAME: encoding: [0x64,0x8b,0x05,A,A,A,A]
 ; CHECK: movl %fs:x, %eax
 ; CHECK-SAME: encoding: [0x64,0x8b,0x04,0x25,A,A,A,A]
-; CHECK: movl 2147483648, %ecx
-; CHECK-SAME: encoding: [0x8b,0x0c,0x25,0x00,0x00,0x00,0x80]
+; CHECK: addr32 movl 2147483648, %ecx
+; CHECK-SAME: encoding: [0x67,0x8b,0x0c,0x25,0x00,0x00,0x00,0x80]
 ; CHECK: movl x(%eip), %ecx
 ; CHECK-SAME: encoding: [0x67,0x8b,0x0d,A,A,A,A]
 ; CHECK: lodsb (%rsi), %al
 ; CHECK-SAME: encoding: [0xac]
+; CHECK: movl 4660, %eax
+; CHECK-SAME: encoding: [0x67,0xa1,0x34,0x12,0x00,0x00]
 ; CHECK: addl $1, %ecx
 ; CHECK-SAME: encoding: [0x81,0xc1,0x01,0x00,0x00,0x00]
 ; CHECK: addl $1, %eax
