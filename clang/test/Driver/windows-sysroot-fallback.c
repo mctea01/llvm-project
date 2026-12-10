@@ -54,6 +54,9 @@
 // RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
 // RUN:   -Xmicrosoft-windows-sys-root %t/empty -### -c %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=MSVC %s
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -fuse-ld=lld-link -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
 // MSVC: "-cc1" "-triple" "x86_64-pc-windows-msvc
 
 // --- 1. A complete <prefix>/sysroot/msvc comes first.
