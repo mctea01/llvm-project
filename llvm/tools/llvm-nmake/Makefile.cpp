@@ -347,8 +347,14 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
   std::string Stem = sys::path::stem(Name).str();
   const InferenceRule *Best = nullptr;
   int BestRank = 0;
+  bool BestHasPath = false;
   std::string BestSource;
-  for (const InferenceRule &R : Rules) {
+  // Later definitions come first, so a makefile rule beats a predefined or
+  // TOOLS.INI one for the same suffixes, and a rule with {paths} beats one
+  // without at the same suffix priority.
+  for (auto It = Rules.rbegin(); It != Rules.rend(); ++It) {
+    const InferenceRule &R = *It;
+    bool HasPath = !R.FromPath.empty() || !R.ToPath.empty();
     if (!StringRef(R.ToExt).equals_insensitive(Ext))
       continue;
     if (!R.ToPath.empty() && !equalsPath(Dir, R.ToPath))
@@ -358,7 +364,8 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
     // dependent may have a higher priority than it.
     if (Rank < 0 || Rank > MaxRank)
       continue;
-    if (Best && Rank >= BestRank)
+    if (Best && (Rank > BestRank ||
+                 (Rank == BestRank && (BestHasPath || !HasPath))))
       continue;
     std::string Src =
         joinPath(R.FromPath.empty() ? (R.ToPath.empty() ? Dir : std::string())
@@ -369,6 +376,7 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
       continue;
     Best = &R;
     BestRank = Rank;
+    BestHasPath = HasPath;
     BestSource = Src;
   }
   if (Best && Source)
@@ -1279,7 +1287,8 @@ private:
       Pos = E;
       return make(MF.getMacro(parenArg()) != nullptr);
     }
-    if (Word == "EXIST") {
+    // Microsoft NMAKE also accepts EXISTS, which SQLite's Makefile.msc uses.
+    if (Word == "EXIST" || Word == "EXISTS") {
       Pos = E;
       return make(fileExists(unquote(parenArg())));
     }

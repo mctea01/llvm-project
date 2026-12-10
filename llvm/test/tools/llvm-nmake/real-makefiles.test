@@ -1,0 +1,30 @@
+# UNSUPPORTED: system-windows
+## Patterns from real makefiles: a {path} rule beats the predefined .c.obj
+## (LAME's Makefile.MSVC), a later rule for the same suffixes beats an
+## earlier one, and EXISTS() is accepted like EXIST() (SQLite's Makefile.msc).
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /n /f r.mak CC=cc | FileCheck %s
+# CHECK: path rule src/a.obj
+# CHECK: later rule b.obj
+# CHECK: found=yes
+
+#--- r.mak
+.c.obj:
+    echo first rule $@
+
+.c.obj:
+    echo later rule $@
+
+{src}.c{src}.obj:
+    echo path rule $@
+
+!IF EXISTS("r.mak")
+FOUND = yes
+!ENDIF
+
+all: src/a.obj b.obj
+    echo found=$(FOUND)
+
+#--- src/a.c
+#--- b.c
