@@ -45,8 +45,8 @@ h:
 ; CHECK-SAME: encoding: [0x67,0x66,0x8b,0x03]
 ; CHECK: pushw $5
 ; CHECK-SAME: encoding: [0x6a,0x05]
-; CHECK: pushw $5
-; CHECK-SAME: encoding: [0x6a,0x05]
+; CHECK: pushl $5
+; CHECK-SAME: encoding: [0x66,0x6a,0x05]
 ; CHECK: pushw %ax
 ; CHECK-SAME: encoding: [0x50]
 ; CHECK: pushl %eax

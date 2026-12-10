@@ -177,6 +177,11 @@ public:
   bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
   bool isParsingNasm() const override { return true; }
   bool isNasmDefaultRel() const override { return DefaultRel; }
+  bool takeNasmAddressSizePrefix() override {
+    bool P = PendingAddrPrefix;
+    PendingAddrPrefix = false;
+    return P;
+  }
   bool defineMacro(StringRef Name, StringRef Value) override {
     CommandLineDefines.push_back((Name + "=" + Value).str());
     return false;
@@ -1166,12 +1171,10 @@ bool NasmParser::parseInstructionStatement() {
     return true;
   }
   if (PendingAddrPrefix) {
-    // An explicit memory operand with registers of the prefixed size gets
-    // the prefix from the encoder; otherwise emit it here.
+    // No memory operand took the prefix (for example a string instruction
+    // with implicit operands), so emit it here.
     PendingAddrPrefix = false;
-    const char *P = IDLoc.getPointer();
-    if (!StringRef(P, strcspn(P, "\n")).contains('['))
-      Out.emitIntValue(0x67, 1);
+    Out.emitIntValue(0x67, 1);
   }
   uint64_t ErrorInfo;
   unsigned Opc = 0;

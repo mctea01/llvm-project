@@ -496,6 +496,15 @@ static bool optimizeToShortImmediateForm(MCInst &MI) {
   return true;
 }
 
+bool X86::useLongImmediateForm(MCInst &MI) {
+  unsigned Long = getOpcodeForLongImmediateForm(MI.getOpcode());
+  if (Long == MI.getOpcode())
+    return false;
+  MI.setOpcode(Long);
+  optimizeToFixedRegisterForm(MI);
+  return true;
+}
+
 bool X86::optimizeToFixedRegisterOrShortImmediateForm(MCInst &MI) {
   // We may optimize twice here.
   bool ShortImm = optimizeToShortImmediateForm(MI);

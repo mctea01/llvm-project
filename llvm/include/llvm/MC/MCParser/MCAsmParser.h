@@ -230,6 +230,12 @@ public:
   /// index register are RIP-relative in 64-bit mode.
   virtual bool isNasmDefaultRel() const { return false; }
 
+  /// NASM: returns true, and clears it, when an A16/A32 prefix is pending
+  /// for the instruction being parsed. The target emits the prefix for a
+  /// memory operand without registers; other operands get it from the
+  /// encoder.
+  virtual bool takeNasmAddressSizePrefix() { return false; }
+
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
   /// MASM: apply an option given on the assembler command line, written as

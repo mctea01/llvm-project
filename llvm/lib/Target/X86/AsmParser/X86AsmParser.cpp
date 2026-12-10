@@ -119,6 +119,11 @@ class X86AsmParser : public MCTargetAsmParser {
 
   DispEncoding ForcedDispEncoding = DispEncoding_Default;
 
+  // NASM "strict" on an immediate: keep the full-width immediate form.
+  bool ForcedLongImmediate = false;
+  // NASM "push word imm" / "push dword imm": the push size, or 0.
+  unsigned NasmPushSize = 0;
+
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
   // Is this instruction explicitly required not to update flags?
@@ -3378,12 +3383,24 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   if (!Disp)
     Disp = MCConstantExpr::create(0, Ctx);
 
-  // DEFAULT REL and [REL ...] make base-less, index-less references
-  // RIP-relative in 64-bit mode, except with an FS or GS override.
+  // An A16/A32 prefix: an operand with registers gets the prefix from the
+  // encoder; one without registers needs it emitted here.
+  bool AddrPrefix = Parser.takeNasmAddressSizePrefix();
+
+  // [REL ...] and DEFAULT REL make base-less, index-less references
+  // RIP-relative in 64-bit mode. An FS or GS override cancels DEFAULT REL
+  // but not an explicit REL, and an absolute constant stays absolute.
   if (is64BitMode() && !BaseReg && !IndexReg && !Abs &&
-      (Rel || Parser.isNasmDefaultRel()) && SegReg != X86::FS &&
-      SegReg != X86::GS)
-    BaseReg = X86::RIP;
+      (Rel ||
+       (Parser.isNasmDefaultRel() && SegReg != X86::FS && SegReg != X86::GS))) {
+    int64_t V;
+    if (Disp->evaluateAsAbsolute(V, getStreamer().getAssemblerPtr()))
+      Warning(Start, "absolute address can not be RIP-relative");
+    else
+      BaseReg = AddrPrefix ? X86::EIP : X86::RIP;
+  }
+  if (AddrPrefix && !BaseReg && !IndexReg)
+    getStreamer().emitIntValue(0x67, 1);
 
   if (CheckDispOverflow(BaseReg, IndexReg, Disp, Start))
     return true;
@@ -3408,14 +3425,15 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
 
   // Size and distance keywords.
   unsigned Size = 0;
-  bool To = false;
+  bool To = false, Strict = false;
   while (getTok().is(AsmToken::Identifier)) {
     std::string L = getTok().getIdentifier().lower();
     if (unsigned S = nasmSizeKeyword(L)) {
       Size = S;
-    } else if (L == "strict" || L == "short") {
-      // NASM's optimizer decides the size of jumps and immediates; the
-      // relaxation in MC does the same, so these only document intent.
+    } else if (L == "strict") {
+      Strict = true;
+    } else if (L == "short") {
+      // Relaxation picks the short form whenever the target is in range.
     } else if (L == "near") {
       if (isNasmBranch(Name))
         ForcedDispEncoding = DispEncoding_Disp32;
@@ -3489,16 +3507,11 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   if (Size && Operands.size() == 1) {
     // "push word 5": the size picks the operand size of the push.
     X86Operand &Mnemonic = static_cast<X86Operand &>(*Operands[0]);
-    // The Intel matcher has no sized push mnemonics, so emit the operand
-    // size prefix in front of the default-sized push.
+    // The Intel matcher has no sized push mnemonics; processInstruction
+    // switches to the push of the requested size.
     if (Mnemonic.isToken() && Mnemonic.getToken().equals_insensitive("push") &&
-        ((Size == 16 && !is16BitMode()) || (Size == 32 && is16BitMode()))) {
-      int64_t V;
-      if (!Val->evaluateAsAbsolute(V) || !isInt<8>(V))
-        return Error(Start, "only a constant between -128 and 127 can be "
-                            "pushed with a size override");
-      getStreamer().emitIntValue(0x66, 1);
-    }
+        ((Size == 16 && !is16BitMode()) || (Size == 32 && is16BitMode())))
+      NasmPushSize = Size;
   }
   if (Size > 8 && Operands.size() >= 2) {
     // "mov [rax], dword 1": an immediate size gives an unsized memory
@@ -3507,6 +3520,10 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
     if (Prev.isMem() && Prev.Mem.Size == 0)
       Prev.Mem.Size = Size;
   }
+  // "strict dword 1" keeps the full-width immediate; processInstruction
+  // replaces the sign-extended imm8 form the matcher picks.
+  if (Strict && Size > 8)
+    ForcedLongImmediate = true;
   Operands.push_back(X86Operand::CreateImm(Val, Start, End));
   return false;
 }
@@ -3962,6 +3979,8 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   // Reset the forced VEX encoding.
   ForcedOpcodePrefix = OpcodePrefix_Default;
   ForcedDispEncoding = DispEncoding_Default;
+  ForcedLongImmediate = false;
+  NasmPushSize = 0;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4555,6 +4574,30 @@ static bool convertSSEToAVX(MCInst &Inst) {
 }
 
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
+  if (NasmPushSize) {
+    bool Short = Inst.getOpcode() == X86::PUSH16i8 ||
+                 Inst.getOpcode() == X86::PUSH32i8 ||
+                 Inst.getOpcode() == X86::PUSH64i8;
+    bool Long = Inst.getOpcode() == X86::PUSH16i ||
+                Inst.getOpcode() == X86::PUSH32i ||
+                Inst.getOpcode() == X86::PUSH64i32;
+    unsigned Size = NasmPushSize;
+    NasmPushSize = 0;
+    if (Short || Long) {
+      unsigned New = Size == 16 ? (Short ? X86::PUSH16i8 : X86::PUSH16i)
+                                : (Short ? X86::PUSH32i8 : X86::PUSH32i);
+      if (New != Inst.getOpcode()) {
+        Inst.setOpcode(New);
+        return true;
+      }
+    }
+  }
+  if (ForcedLongImmediate) {
+    ForcedLongImmediate = false;
+    if (X86::useLongImmediateForm(Inst))
+      return true;
+  }
+
   if (getTargetOptions().X86Sse2Avx && convertSSEToAVX(Inst))
     return true;
 

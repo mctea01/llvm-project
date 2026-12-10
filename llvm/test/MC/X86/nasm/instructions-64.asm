@@ -126,6 +126,18 @@ f:
   mov rax, -1
   and rax, -16
 
+  mov eax, [0x1000]
+  mov eax, [fs:rel x]
+  mov eax, [fs:x]
+  a32 mov ecx, [abs 0x80000000]
+  a32 mov ecx, [x]
+  a32 lodsb
+  add ecx, strict dword 1
+  add eax, strict dword 1
+  imul eax, ebx, strict dword 2
+  push strict dword 1
+  push word 300
+  push strict word 5
 section .data
 x: dq 0
 
@@ -369,3 +381,27 @@ x: dq 0
 ; CHECK-SAME: encoding: [0x48,0xc7,0xc0,0xff,0xff,0xff,0xff]
 ; CHECK: andq $-16, %rax
 ; CHECK-SAME: encoding: [0x48,0x83,0xe0,0xf0]
+; CHECK: movl 4096, %eax
+; CHECK-SAME: encoding: [0x8b,0x04,0x25,0x00,0x10,0x00,0x00]
+; CHECK: movl %fs:x(%rip), %eax
+; CHECK-SAME: encoding: [0x64,0x8b,0x05,A,A,A,A]
+; CHECK: movl %fs:x, %eax
+; CHECK-SAME: encoding: [0x64,0x8b,0x04,0x25,A,A,A,A]
+; CHECK: movl 2147483648, %ecx
+; CHECK-SAME: encoding: [0x8b,0x0c,0x25,0x00,0x00,0x00,0x80]
+; CHECK: movl x(%eip), %ecx
+; CHECK-SAME: encoding: [0x67,0x8b,0x0d,A,A,A,A]
+; CHECK: lodsb (%rsi), %al
+; CHECK-SAME: encoding: [0xac]
+; CHECK: addl $1, %ecx
+; CHECK-SAME: encoding: [0x81,0xc1,0x01,0x00,0x00,0x00]
+; CHECK: addl $1, %eax
+; CHECK-SAME: encoding: [0x05,0x01,0x00,0x00,0x00]
+; CHECK: imull $2, %ebx, %eax
+; CHECK-SAME: encoding: [0x69,0xc3,0x02,0x00,0x00,0x00]
+; CHECK: pushq $1
+; CHECK-SAME: encoding: [0x68,0x01,0x00,0x00,0x00]
+; CHECK: pushw $300
+; CHECK-SAME: encoding: [0x66,0x68,0x2c,0x01]
+; CHECK: pushw $5
+; CHECK-SAME: encoding: [0x66,0x68,0x05,0x00]

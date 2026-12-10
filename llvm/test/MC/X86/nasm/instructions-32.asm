@@ -92,8 +92,8 @@ x: dd g, x, $
 ; CHECK-SAME: encoding: [0x6a,A]
 ; CHECK: pushl $5
 ; CHECK-SAME: encoding: [0x6a,0x05]
-; CHECK: pushl $5
-; CHECK-SAME: encoding: [0x6a,0x05]
+; CHECK: pushw $5
+; CHECK-SAME: encoding: [0x66,0x6a,0x05]
 ; CHECK: pushl $300
 ; CHECK-SAME: encoding: [0x68,0x2c,0x01,0x00,0x00]
 ; CHECK: pushl %ebx
