@@ -22,6 +22,22 @@ add al, byte 1
 ; CHECK-NEXT: 6b c3 03
 ; CHECK-NEXT: 04 01
 
+; DWORD on a 64-bit operand keeps the sign-extended imm32 form; only an
+; unsized or QWORD immediate is shrunk to "mov r32, imm".
+section .text
+mov rax, dword 0xffffffff
+; WARN: :[[#@LINE-1]]:10: warning: signed dword immediate exceeds bounds
+mov rax, dword 5
+mov rax, qword 5
+mov rax, 0xffffffff
+mov qword [rax], dword 0xffffffff
+; WARN: :[[#@LINE-1]]:18: warning: signed dword immediate exceeds bounds
+; CHECK-NEXT: 48 c7 c0 ff ff ff ff
+; CHECK-NEXT: 48 c7 c0 05 00 00 00
+; CHECK-NEXT: b8 05 00 00 00
+; CHECK-NEXT: b8 ff ff ff ff
+; CHECK-NEXT: 48 c7 00 ff ff ff ff
+
 %ifdef ERR
 extern s
 add eax, byte s

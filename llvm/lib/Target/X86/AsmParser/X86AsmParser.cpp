@@ -128,6 +128,8 @@ class X86AsmParser : public MCTargetAsmParser {
   unsigned NasmAddressSize = 0;
   // NASM "jmp short" / "jcc short": keep the 2-byte form, never relax.
   bool NasmShortBranch = false;
+  // NASM "mov r64, dword imm": keep the sign-extended imm32 form.
+  bool NasmDwordImm = false;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -3543,31 +3545,46 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
         ((Size == 16 && !is16BitMode()) || (Size == 32 && is16BitMode())))
       NasmPushSize = Size;
   }
-  bool WideDest = Operands.size() == 1;
+  // The size of the operand the immediate goes with, or 0 if unknown. A
+  // lone immediate (push) is as wide as the stack slot.
+  unsigned DestSize = Operands.size() == 1 ? 64 : 0;
   if (Size && Operands.size() >= 2) {
     // "mov [rax], dword 1": an immediate size gives an unsized memory
     // operand its size.
     X86Operand &Prev = static_cast<X86Operand &>(*Operands.back());
     if (Prev.isMem() && Prev.Mem.Size == 0)
       Prev.Mem.Size = Size;
-    if (Prev.isMem())
-      WideDest = Prev.Mem.Size > 8;
-    else if (Prev.isReg())
-      WideDest =
-          !getX86MCRegisterClass(X86::GR8RegClassID).contains(Prev.getReg());
+    if (Prev.isMem()) {
+      DestSize = Prev.Mem.Size;
+    } else if (Prev.isReg()) {
+      MCRegister R = Prev.getReg();
+      if (getX86MCRegisterClass(X86::GR8RegClassID).contains(R))
+        DestSize = 8;
+      else if (getX86MCRegisterClass(X86::GR16RegClassID).contains(R))
+        DestSize = 16;
+      else if (getX86MCRegisterClass(X86::GR32RegClassID).contains(R))
+        DestSize = 32;
+      else if (getX86MCRegisterClass(X86::GR64RegClassID).contains(R))
+        DestSize = 64;
+    }
   }
-  if (Size == 8) {
-    // "add eax, byte 255": BYTE selects the sign-extended imm8 form, so
-    // the value is taken as a signed byte.
+  // "add eax, byte 255" and "mov rax, dword 0xffffffff": a size smaller than
+  // the operand selects the sign-extended immediate form, so the value is
+  // taken as a signed byte or dword.
+  if ((Size == 8 && DestSize != 8) || (Size == 32 && DestSize == 64)) {
     int64_t V;
     if (Val->evaluateAsAbsolute(V)) {
-      if (V < -128 || V > 127)
+      if (Size == 8 && !isInt<8>(V))
         Warning(Start, "signed byte value exceeds bounds");
-      Val = MCConstantExpr::create(static_cast<int8_t>(V), getContext());
-    } else if (WideDest) {
+      if (Size == 32 && !isInt<32>(V))
+        Warning(Start, "signed dword immediate exceeds bounds");
+      Val = MCConstantExpr::create(
+          Size == 8 ? int64_t(int8_t(V)) : int64_t(int32_t(V)), getContext());
+    } else if (Size == 8 && DestSize) {
       return Error(Start, "a relocatable BYTE immediate is only supported "
                           "with 8-bit operands");
     }
+    NasmDwordImm = Size == 32;
   }
   // "strict dword 1" keeps the full-width immediate; processInstruction
   // replaces the sign-extended imm8 form the matcher picks.
@@ -4032,6 +4049,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmPushSize = 0;
   NasmAddressSize = 0;
   NasmShortBranch = false;
+  NasmDwordImm = false;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4629,8 +4647,9 @@ static bool convertSSEToAVX(MCInst &Inst) {
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
   // NASM gives "mov r64, symbol" a full 64-bit immediate, and turns
   // "mov r64, imm" with an unsigned 32-bit imm into "mov r32, imm".
-  if (getParser().isParsingNasm() && (Inst.getOpcode() == X86::MOV64ri32 ||
-                                      Inst.getOpcode() == X86::MOV64ri)) {
+  if (getParser().isParsingNasm() && !NasmDwordImm &&
+      (Inst.getOpcode() == X86::MOV64ri32 ||
+       Inst.getOpcode() == X86::MOV64ri)) {
     const MCOperand &Op = Inst.getOperand(1);
     int64_t V = 0;
     if (Inst.getOpcode() == X86::MOV64ri32 && Op.isExpr() &&
