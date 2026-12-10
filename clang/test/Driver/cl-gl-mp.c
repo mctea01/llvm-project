@@ -29,6 +29,9 @@
 // RUN: not %clang_cl -### /c /MPx -- %s 2>&1 | FileCheck -check-prefix=MP-BAD %s
 // MP-BAD: invalid integral value 'x' in '/MPx'
 
+// The execution checks below need the X86 backend.
+// REQUIRES: x86-registered-target
+
 // /MP compiles the translation units concurrently; /showFilenames still echoes
 // every name.
 // RUN: rm -rf %t && split-file %s %t
