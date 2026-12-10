@@ -1,0 +1,18 @@
+# UNSUPPORTED: system-windows
+## set "NAME=value" sets NAME; text after the closing quote is ignored and
+## quotes inside the value are kept, as in cmd.exe.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f s.mak | FileCheck %s
+# CHECK:      cfg=release
+# CHECK-NEXT: q=[a b]
+# CHECK-NEXT: inner=[x "y" z]
+
+#--- s.mak
+all:
+    set "NM_CFG=release"
+    echo cfg=$$NM_CFG
+    set "NM_Q=a b" ignored
+    echo "q=[$$NM_Q]"
+    set "NM_I=x "y" z"
+    echo "inner=[$$NM_I]"

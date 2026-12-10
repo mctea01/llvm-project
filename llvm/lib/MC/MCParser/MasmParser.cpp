@@ -1613,7 +1613,7 @@ void MasmParser::recordListing() {
     R.Marker = ListingMarkers++;
   }
 
-if (PreprocessEnabled && !R.Ignored && !R.Generated && !R.CondDirective) {
+  if (PreprocessEnabled && !R.Ignored && !R.Generated && !R.CondDirective) {
     // Directives handled entirely by the preprocessor do not appear in the
     // output; macro calls are replaced by their expansions.
     static const char *const PPWords[] = {
