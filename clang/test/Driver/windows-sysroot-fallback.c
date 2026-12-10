@@ -163,3 +163,12 @@
 // RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/gcc/bin \
 // RUN:   %t/f/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
 // RUN:   -### %s 2>&1 | FileCheck --check-prefix=FLAT -DROOT=%t/f %s
+
+// --- 32-bit ARM uses the armv7 tree.
+// RUN: mkdir -p %t/a/bin %t/a/sysroot/mingw/armv7-w64-mingw32/include
+// RUN: ln -s %clang %t/a/bin/clang
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/a/bin/clang -no-canonical-prefixes --target=arm-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ARM -DROOT=%t/a %s
+// ARM: "-cc1" "-triple" "thumbv7-w64-windows-gnu"
+// ARM-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/armv7-w64-mingw32/include"

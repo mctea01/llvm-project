@@ -1506,7 +1506,8 @@ void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
   llvm::Triple OnDisk(GNU);
   OnDisk.setArchName(ArchName);
   if (OnDisk.getArch() == GNU.getArch() &&
-      OnDisk.getSubArch() == GNU.getSubArch())
+      (OnDisk.getSubArch() == GNU.getSubArch() ||
+       GNU.getSubArch() == llvm::Triple::NoSubArch))
     GNU = OnDisk;
   TargetTriple = GNU.str();
   if (Found == toolchains::MinGW::FallbackSysroot::Portable)

@@ -935,6 +935,9 @@ static void getMinGWArchNames(const llvm::Triple &T,
                               llvm::SmallVectorImpl<std::string> &Archs) {
   if (T.getArch() == llvm::Triple::x86) {
     Archs.assign({"i686", "i586", "i386"});
+  } else if (T.getArch() == llvm::Triple::arm ||
+             T.getArch() == llvm::Triple::thumb) {
+    Archs.assign({std::string(T.getArchName()), "armv7"});
   } else if (T.isWindowsArm64EC()) {
     Archs.assign({"arm64ec", "aarch64"});
   } else {
