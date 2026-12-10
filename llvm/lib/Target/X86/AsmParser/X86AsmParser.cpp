@@ -3543,12 +3543,31 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
         ((Size == 16 && !is16BitMode()) || (Size == 32 && is16BitMode())))
       NasmPushSize = Size;
   }
-  if (Size > 8 && Operands.size() >= 2) {
+  bool WideDest = Operands.size() == 1;
+  if (Size && Operands.size() >= 2) {
     // "mov [rax], dword 1": an immediate size gives an unsized memory
     // operand its size.
     X86Operand &Prev = static_cast<X86Operand &>(*Operands.back());
     if (Prev.isMem() && Prev.Mem.Size == 0)
       Prev.Mem.Size = Size;
+    if (Prev.isMem())
+      WideDest = Prev.Mem.Size > 8;
+    else if (Prev.isReg())
+      WideDest =
+          !getX86MCRegisterClass(X86::GR8RegClassID).contains(Prev.getReg());
+  }
+  if (Size == 8) {
+    // "add eax, byte 255": BYTE selects the sign-extended imm8 form, so
+    // the value is taken as a signed byte.
+    int64_t V;
+    if (Val->evaluateAsAbsolute(V)) {
+      if (V < -128 || V > 127)
+        Warning(Start, "signed byte value exceeds bounds");
+      Val = MCConstantExpr::create(static_cast<int8_t>(V), getContext());
+    } else if (WideDest) {
+      return Error(Start, "a relocatable BYTE immediate is only supported "
+                          "with 8-bit operands");
+    }
   }
   // "strict dword 1" keeps the full-width immediate; processInstruction
   // replaces the sign-extended imm8 form the matcher picks.
