@@ -441,6 +441,9 @@ int main(int argc, char **argv) {
   MCOptions.MCNoExecStack = NoExecStack;
   MCOptions.MCUseDwarfDirectory = MCTargetOptions::EnableDwarfDirectory;
   MCOptions.InstPrinterOptions = InstPrinterOptions;
+  // NASM emits plain R_X86_64_GOTPCREL / R_386_GOT32 for GOT references.
+  if (NasmSyntax)
+    MCOptions.X86RelaxRelocations = false;
   if (OutputAsmVariant.getNumOccurrences())
     MCOptions.OutputAsmVariant = OutputAsmVariant;
 

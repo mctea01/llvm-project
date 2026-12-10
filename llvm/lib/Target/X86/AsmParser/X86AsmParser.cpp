@@ -29,6 +29,7 @@
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
 #include "llvm/MC/MCInstrInfo.h"
+#include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
@@ -125,6 +126,8 @@ class X86AsmParser : public MCTargetAsmParser {
   unsigned NasmPushSize = 0;
   // NASM A16/A32 on a memory operand without registers: the address size.
   unsigned NasmAddressSize = 0;
+  // NASM "jmp short" / "jcc short": keep the 2-byte form, never relax.
+  bool NasmShortBranch = false;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -3400,6 +3403,25 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
       Warning(Start, "absolute address can not be RIP-relative");
     else
       BaseReg = AddrPrefix ? X86::EIP : X86::RIP;
+    // NASM's "wrt ..got" in a RIP-relative operand addresses the symbol's
+    // GOT entry, which is R_X86_64_GOTPCREL rather than GOTPC32.
+    if (BaseReg && Ctx.getObjectFileType() == MCContext::IsELF) {
+      auto ToGotPcRel = [&](const MCExpr *E) -> const MCExpr * {
+        const auto *Ref = dyn_cast<MCSymbolRefExpr>(E);
+        if (!Ref || Ref->getSpecifier() != X86::S_GOT)
+          return nullptr;
+        return MCSymbolRefExpr::create(&Ref->getSymbol(), X86::S_GOTPCREL, Ctx,
+                                       Ref->getLoc());
+      };
+      if (const MCExpr *E = ToGotPcRel(Disp)) {
+        Disp = E;
+      } else if (const auto *B = dyn_cast<MCBinaryExpr>(Disp)) {
+        if (B->getOpcode() == MCBinaryExpr::Add ||
+            B->getOpcode() == MCBinaryExpr::Sub)
+          if (const MCExpr *L = ToGotPcRel(B->getLHS()))
+            Disp = MCBinaryExpr::create(B->getOpcode(), L, B->getRHS(), Ctx);
+      }
+    }
   }
   // Without registers the operand itself carries the address size: moffs
   // forms are selected by it, and processInstruction checks the rest.
@@ -3440,7 +3462,8 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
     } else if (L == "strict") {
       Strict = true;
     } else if (L == "short") {
-      // Relaxation picks the short form whenever the target is in range.
+      if (isNasmBranch(Name))
+        NasmShortBranch = true;
     } else if (L == "near") {
       if (isNasmBranch(Name))
         ForcedDispEncoding = DispEncoding_Disp32;
@@ -3989,6 +4012,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   ForcedLongImmediate = false;
   NasmPushSize = 0;
   NasmAddressSize = 0;
+  NasmShortBranch = false;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4076,12 +4100,14 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
        (PatchedName.starts_with("j") &&
         ParseConditionCode(PatchedName.substr(1)) != X86::COND_INVALID))) {
     StringRef NextTok = Parser.getTok().getString();
-    if (Parser.isParsingMasm() ? NextTok.equals_insensitive("short")
-                               : NextTok == "short") {
+    if (Parser.isParsingMasm() || Parser.isParsingNasm()
+            ? NextTok.equals_insensitive("short")
+            : NextTok == "short") {
       SMLoc NameEndLoc =
           NameLoc.getFromPointer(NameLoc.getPointer() + Name.size());
       // Eat the short keyword.
       Parser.Lex();
+      NasmShortBranch = Parser.isParsingNasm();
       // MS and GAS ignore the short keyword; they both determine the jmp type
       // based on the distance of the label. (NASM does emit different code with
       // and without "short," though.)
@@ -4985,6 +5011,25 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       getSTI().hasFeature(X86::FeatureLVIControlFlowIntegrity))
     applyLVICFIMitigation(Inst, Out);
 
+  if (NasmShortBranch && Out.getAssemblerPtr() &&
+      (Inst.getOpcode() == X86::JMP_1 || Inst.getOpcode() == X86::JCC_1)) {
+    // An explicit SHORT branch is emitted as fixed bytes with a 1-byte
+    // PC-relative fixup, so an out-of-range target is diagnosed instead of
+    // being relaxed to the near form.
+    NasmShortBranch = false;
+    auto &OS = static_cast<MCObjectStreamer &>(Out);
+    uint8_t Op = Inst.getOpcode() == X86::JMP_1
+                     ? 0xEB
+                     : 0x70 + static_cast<uint8_t>(Inst.getOperand(1).getImm());
+    const MCExpr *Disp = Inst.getOperand(0).getExpr();
+    OS.visitUsedExpr(*Disp);
+    OS.ensureHeadroom(2);
+    OS.appendContents(1, Op);
+    OS.getCurrentFragment()->addFixup(
+        MCFixup::create(OS.getCurFragSize(), Disp, FK_Data_1, /*PCRel=*/true));
+    OS.appendContents(1, 0);
+    return;
+  }
   if (!emitEmulatedFPInstruction(Inst, Out))
     Out.emitInstruction(Inst, getSTI());
 

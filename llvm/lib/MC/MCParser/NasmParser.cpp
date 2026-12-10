@@ -1044,7 +1044,16 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   if (!HadError && !NoFinalize) {
     if (auto *TS = Out.getTargetStreamer())
       TS->emitConstantPools();
+    // Layout diagnostics (fixup ranges and the like) point into the
+    // preprocessed text too; send them through the line map while finishing.
+    MCContext &C = getContext();
+    C.setDiagnosticHandler(
+        [this](const SMDiagnostic &D, bool, const SourceMgr &,
+               std::vector<const MDNode *> &) { DiagHandler(D, this); });
     Out.finish(Lexer.getLoc());
+    C.setDiagnosticHandler(
+        [](const SMDiagnostic &D, bool, const SourceMgr &,
+           std::vector<const MDNode *> &) { D.print(nullptr, errs()); });
   }
   return HadError || getContext().hadError();
 }
