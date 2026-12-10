@@ -939,6 +939,10 @@ static void getMinGWArchNames(const llvm::Triple &T,
     Archs.assign({"arm64ec", "aarch64"});
   } else {
     Archs.push_back(std::string(T.getArchName()));
+    // Also the canonical spelling, e.g. aarch64 for arm64.
+    StringRef Canonical = llvm::Triple::getArchTypeName(T.getArch());
+    if (!Canonical.empty() && Canonical != Archs.front())
+      Archs.push_back(std::string(Canonical));
   }
 }
 

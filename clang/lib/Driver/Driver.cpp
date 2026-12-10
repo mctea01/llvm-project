@@ -1444,15 +1444,16 @@ bool Driver::loadDefaultConfigFiles(llvm::cl::ExpansionContext &ExpCtx) {
 }
 
 void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
-  // -fuse-ld=bfd selects another toolchain; lld-link and link are always
-  // MSVC style.
+  // -fuse-ld=bfd selects another toolchain; lld-link, link and ld.lld are
+  // the MSVC toolchain's own linker styles (ld.lld means --msvc-coff).
   StringRef UseLd = Args.getLastArgValue(options::OPT_fuse_ld_EQ);
   if (IsCLMode() || IsDXCMode() || !SysRoot.empty() ||
       Args.hasArg(options::OPT__SLASH_winsysroot,
                   options::OPT__SLASH_vctoolsdir,
                   options::OPT__SLASH_winsdkdir) ||
       UseLd.starts_with_insensitive("bfd") ||
-      UseLd.equals_insensitive("lld-link") || UseLd.equals_insensitive("link"))
+      UseLd.equals_insensitive("lld-link") || UseLd.equals_insensitive("link") ||
+      UseLd.equals_insensitive("ld.lld"))
     return;
   // An explicit --target only takes part when it leaves the environment out
   // (e.g. x86_64-pc-windows); x86_64-pc-windows-msvc keeps MSVC.

@@ -57,6 +57,9 @@
 // RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
 // RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
 // RUN:   -fuse-ld=lld-link -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -fuse-ld=ld.lld -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
 // MSVC: "-cc1" "-triple" "x86_64-pc-windows-msvc
 
 // --- 1. A complete <prefix>/sysroot/msvc comes first.
@@ -136,3 +139,9 @@
 // RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=EC -DROOT=%t/u %s
 // EC: "-cc1" "-triple" "arm64ec-w64-windows-gnu"
 // EC-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/aarch64-w64-mingw32/include"
+// arm64 finds the aarch64 tree and keeps its own spelling.
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/u/bin/clang -no-canonical-prefixes --target=arm64-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ARM64 -DROOT=%t/u %s
+// ARM64: "-cc1" "-triple" "aarch64-w64-windows-gnu"
+// ARM64-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/aarch64-w64-mingw32/include"
