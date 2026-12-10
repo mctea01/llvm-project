@@ -999,9 +999,13 @@ toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
       return FallbackSysroot::System;
     }
   }
-  if (looksLikeMinGWSysroot(std::string(llvm::sys::path::parent_path(D.Dir)))) {
+  // A flat mingw-w64 tree at <clang-bin>/..: use it as the sysroot, so that
+  // its include and lib directories are searched when cross compiling too.
+  std::string InstallBase = std::string(llvm::sys::path::parent_path(D.Dir));
+  if (looksLikeMinGWSysroot(InstallBase)) {
+    PortableRoot = InstallBase;
     ArchName = Archs.front();
-    return FallbackSysroot::System;
+    return FallbackSysroot::Portable;
   }
   return FallbackSysroot::None;
 }

@@ -148,3 +148,14 @@
 // RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=ARM64 -DROOT=%t/u %s
 // ARM64: "-cc1" "-triple" "aarch64-w64-windows-gnu"
 // ARM64-SAME: "-internal-isystem" "[[ROOT]]/sysroot/mingw/aarch64-w64-mingw32/include"
+
+// --- A flat mingw-w64 tree at <clang-bin>/.. is used as the sysroot.
+// RUN: mkdir -p %t/f/bin %t/f/include %t/f/lib
+// RUN: touch %t/f/include/_mingw.h %t/f/lib/libkernel32.a
+// RUN: ln -s %clang %t/f/bin/clang
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \
+// RUN:   %t/f/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=FLAT -DROOT=%t/f %s
+// FLAT: "-cc1" "-triple" "x86_64-w64-windows-gnu"
+// FLAT-SAME: "-internal-isystem" "[[ROOT]]/include"
+// FLAT: "-L[[ROOT]]/lib"
