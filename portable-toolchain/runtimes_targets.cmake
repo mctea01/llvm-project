@@ -195,21 +195,33 @@ foreach(t IN LISTS PORTABLE_GPU_TARGETS)
       endforeach()
     endif()
   endforeach()
-  # 清掉舊版 build fix 留在既有快取裡的 GPU 專用設定（--target 旗標、
-  # -march 連結旗標、nvptx 檢查腳本），改由上面的通用設定處理。
+  # 舊版 build fix 在既有快取留下 GPU 專用設定（--target 旗標、-march 連結
+  # 旗標、會掛上 nvptx_link.py 的檢查腳本）。子建置沿用自己的
+  # CMakeCache.txt，只刪父快取的變數不會清掉子快取，所以這裡改以空值覆寫，
+  # 經由 -D<var>= 傳進子建置。使用者自訂的其他值保持不變。
   foreach(_p BUILTINS RUNTIMES)
     foreach(_lang C CXX ASM)
-      if("${${_p}_${t}_CMAKE_${_lang}_FLAGS}" MATCHES "^[ \t]*--target=[^ \t]+[ \t]*$")
-        unset(${_p}_${t}_CMAKE_${_lang}_FLAGS CACHE)
+      set(_key ${_p}_${t}_CMAKE_${_lang}_FLAGS)
+      if(NOT DEFINED ${_key} OR "${${_key}}" MATCHES "^[ \t]*--target=[^ \t]+[ \t]*$")
+        set(${_key} "" CACHE STRING "" FORCE)
       endif()
     endforeach()
   endforeach()
-  if(_PORTABLE_LAST_NVPTX_ARCH)
-    unset(RUNTIMES_${t}_CMAKE_EXE_LINKER_FLAGS CACHE)
+  set(_key RUNTIMES_${t}_CMAKE_EXE_LINKER_FLAGS)
+  if(NOT DEFINED ${_key} OR "${${_key}}" MATCHES "^[ \t]*-march=sm_[0-9]+[a-z]?[ \t]*$")
+    set(${_key} "" CACHE STRING "" FORCE)
   endif()
-  if("${RUNTIMES_${t}_CMAKE_PROJECT_INCLUDE}" MATCHES "portable-nvptx-check[.]cmake$")
-    unset(RUNTIMES_${t}_CMAKE_PROJECT_INCLUDE CACHE)
+  # 空的 CMAKE_PROJECT_INCLUDE 在部分 CMake 版本會被當成目錄而報錯，
+  # 改指向一個空檔案。
+  set(_key RUNTIMES_${t}_CMAKE_PROJECT_INCLUDE)
+  if(NOT DEFINED ${_key} OR "${${_key}}" MATCHES "portable-nvptx-check[.]cmake$")
+    set(_noop "${CMAKE_BINARY_DIR}/portable-noop-project-include.cmake")
+    if(NOT EXISTS "${_noop}")
+      file(WRITE "${_noop}" "# Intentionally empty.\n")
+    endif()
+    set(${_key} "${_noop}" CACHE FILEPATH "" FORCE)
   endif()
+  unset(_key)
   # libc 與 OpenMP 的 .bc 輸出被 CMake 當成執行檔；它們不是 ELF，安裝時
   # 不能讓 CMake 改寫 RPATH。
   set(RUNTIMES_${t}_CMAKE_BUILD_WITH_INSTALL_RPATH ON CACHE BOOL "")
