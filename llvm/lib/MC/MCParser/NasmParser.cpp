@@ -2127,7 +2127,11 @@ bool NasmParser::parseAt(SMLoc Loc) {
   const MCExpr *Used =
       MCBinaryExpr::createSub(MCSymbolRefExpr::create(Cur, C),
                               MCSymbolRefExpr::create(IStruc->Start, C), C);
-  Out.emitFill(*MCBinaryExpr::createSub(Field, Used, C), 0, Loc);
+  // Field offsets include the structure's origin ("struc S, -8"), so
+  // measure them from the structure symbol as NASM does.
+  const MCExpr *Off = MCBinaryExpr::createSub(
+      Field, MCSymbolRefExpr::create(C.getOrCreateSymbol(IStruc->Name), C), C);
+  Out.emitFill(*MCBinaryExpr::createSub(Off, Used, C), 0, Loc);
   if (getTok().is(AsmToken::Comma)) {
     Lex();
     return parseStatementBody();

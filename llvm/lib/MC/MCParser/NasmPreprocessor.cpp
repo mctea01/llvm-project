@@ -233,15 +233,29 @@ static std::vector<std::vector<Token>> splitArgs(const std::vector<Token> &Toks,
 }
 
 static std::string quoteString(StringRef S) {
-  if (!S.contains('\''))
+  // Plain quotes cannot hold control characters, which would also split the
+  // line; those strings use backquotes with escapes.
+  bool Ctrl = any_of(S, [](char C) {
+    return static_cast<unsigned char>(C) < 0x20 || C == 0x7f;
+  });
+  if (!Ctrl && !S.contains('\''))
     return "'" + S.str() + "'";
-  if (!S.contains('"'))
+  if (!Ctrl && !S.contains('"'))
     return "\"" + S.str() + "\"";
   std::string R = "`";
   for (char C : S) {
-    if (C == '`' || C == '\\')
+    unsigned char U = static_cast<unsigned char>(C);
+    if (C == '`' || C == '\\') {
       R += '\\';
-    R += C;
+      R += C;
+    } else if (U < 0x20 || U == 0x7f) {
+      static const char Hex[] = "0123456789abcdef";
+      R += "\\x";
+      R += Hex[U >> 4];
+      R += Hex[U & 15];
+    } else {
+      R += C;
+    }
   }
   return R + "`";
 }
