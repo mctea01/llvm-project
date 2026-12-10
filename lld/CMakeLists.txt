@@ -185,6 +185,13 @@ if (LLD_DEFAULT_LD_LLD_IS_MINGW)
   add_definitions("-DLLD_DEFAULT_LD_LLD_IS_MINGW=1")
 endif()
 
+option(LLD_DEFAULT_FAT_LTO_OBJECTS
+    "Use the bitcode in fat LTO objects by default when linking MSVC COFF \
+(lld-link and ld.lld --msvc-coff). /fat-lto-objects:no turns it off." OFF)
+if (LLD_DEFAULT_FAT_LTO_OBJECTS)
+  add_definitions("-DLLD_DEFAULT_FAT_LTO_OBJECTS=1")
+endif()
+
 if (MSVC)
   add_definitions(-wd4530) # Suppress 'warning C4530: C++ exception handler used, but unwind semantics are not enabled.'
   add_definitions(-wd4062) # Suppress 'warning C4062: enumerator X in switch of enum Y is not handled' from system header.

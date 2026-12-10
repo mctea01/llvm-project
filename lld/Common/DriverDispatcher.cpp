@@ -73,6 +73,12 @@ static std::optional<bool> isPETarget(llvm::ArrayRef<const char *> args) {
     return isPETargetName(*(it + 1));
   }
 
+  // --msvc-coff (MSVC ABI through the GNU front end) implies a PE target; the
+  // machine is then taken from the input files.
+  for (const char *arg : expandedArgs)
+    if (StringRef(arg) == "--msvc-coff")
+      return true;
+
 #ifdef LLD_DEFAULT_LD_LLD_IS_MINGW
   return true;
 #else

@@ -1,0 +1,35 @@
+;; LLD_DEFAULT_FAT_LTO_OBJECTS=ON: lld-link and ld.lld --msvc-coff use the
+;; bitcode of fat LTO objects without /fat-lto-objects; :no still turns it
+;; off and MinGW mode keeps the upstream default.
+; REQUIRES: x86, default-fat-lto
+
+; RUN: rm -rf %t && split-file %s %t && cd %t
+; RUN: llc a.ll --filetype=obj -o a-fat.o
+; RUN: opt < a.ll --module-summary -o a.bc
+; RUN: llvm-objcopy --add-section=.llvm.lto=a.bc --set-section-flags=.llvm.lto=exclude a-fat.o
+; RUN: llc a.ll --filetype=obj -o a.o
+
+; RUN: lld-link /timestamp:0 /out:default.exe /entry:main a-fat.o
+; RUN: lld-link /timestamp:0 /out:lto.exe /entry:main a.bc
+; RUN: cmp default.exe lto.exe
+
+; RUN: lld-link /timestamp:0 /out:off.exe /entry:main a-fat.o /fat-lto-objects:no
+; RUN: lld-link /timestamp:0 /out:native.exe /entry:main a.o
+; RUN: cmp off.exe native.exe
+
+; RUN: ld.lld -m i386pep --msvc-coff --no-insert-timestamp -e main -o gnu.exe a-fat.o
+; RUN: ld.lld -m i386pep --msvc-coff --no-insert-timestamp -e main -o gnu-lto.exe a.bc
+; RUN: cmp gnu.exe gnu-lto.exe
+
+; RUN: ld.lld -m i386pep --no-insert-timestamp -e main -o mingw.exe a-fat.o
+; RUN: ld.lld -m i386pep --no-insert-timestamp -e main -o mingw-native.exe a.o
+; RUN: cmp mingw.exe mingw-native.exe
+
+;--- a.ll
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define dso_local i32 @main() {
+entry:
+  ret i32 0
+}

@@ -179,6 +179,9 @@ if tar_executable:
     if "GNU tar" in sout.decode():
         config.available_features.add("gnutar")
 
+if config.lld_default_fat_lto:
+    config.available_features.add("default-fat-lto")
+
 # ELF tests expect the default target for ld.lld to be ELF.
 if config.ld_lld_default_mingw:
     config.excludes.append("ELF")

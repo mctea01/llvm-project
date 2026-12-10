@@ -162,3 +162,61 @@
 // RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wl,--gc-sections \
 // RUN:   -### %s 2>&1 | FileCheck --check-prefix=PLAIN-GNU %s
 // PLAIN-GNU: ld.lld{{(.exe)?}}" "-m" "i386pep" "--msvc-coff"
+
+// The driver passes its own library paths, so lld-link is told not to add
+// <prefix>/sysroot/msvc again (also when the user picked another sysroot).
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=NOIMPLICIT %s
+// RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -fuse-ld=lld /winsysroot %t/other -### -- %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOIMPLICIT %s
+// NOIMPLICIT: lld-link{{(.exe)?}}"
+// NOIMPLICIT-SAME: "-portablesysroot:no"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -Wl,--gc-sections -### %s 2>&1 | FileCheck --check-prefix=NOIMPLICIT-GNU %s
+// NOIMPLICIT-GNU: "--msvc-coff"
+// NOIMPLICIT-GNU-SAME: "-Xlink=-portablesysroot:no"
+// RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=PLAIN-NOIMPLICIT %s
+// PLAIN-NOIMPLICIT-NOT: -portablesysroot
+
+// -ffat-lto-objects / -fno-fat-lto-objects at link time select whether the
+// linker uses the bitcode in fat LTO objects; otherwise its default applies.
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -flto -ffat-lto-objects -### %s 2>&1 | FileCheck --check-prefix=FAT %s
+// FAT: lld-link{{(.exe)?}}"
+// FAT-SAME: "-fat-lto-objects"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -ffat-lto-objects -fno-fat-lto-objects -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOFAT %s
+// NOFAT: lld-link{{(.exe)?}}"
+// NOFAT-SAME: "-fat-lto-objects:no"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=FATDEFAULT %s
+// FATDEFAULT-NOT: fat-lto-objects
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -ffat-lto-objects -Wl,--gc-sections -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=FAT-GNU %s
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -fno-fat-lto-objects -Wl,--gc-sections -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOFAT-GNU %s
+// FAT-GNU: "--msvc-coff"
+// FAT-GNU-SAME: "--fat-lto-objects"
+// NOFAT-GNU: "--msvc-coff"
+// NOFAT-GNU-SAME: "--no-fat-lto-objects"
+
+// A bare .obj or .lib name that is not in the current directory is left to
+// the linker's library search (e.g. setargv.obj from the CRT), like clang-cl.
+// RUN: cd %t && %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc setargv.obj ole32.lib -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=BAREOBJ %s
+// BAREOBJ-NOT: error:
+// BAREOBJ: lld-link{{(.exe)?}}"
+// BAREOBJ-SAME: "setargv.obj" "ole32.lib"
+// Paths with a directory, and other targets, are still checked.
+// RUN: cd %t && not %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc sub/setargv.obj -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=MISSING %s
+// RUN: cd %t && not %clang --target=x86_64-linux-gnu setargv.obj -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=MISSING %s
+// MISSING: error: no such file or directory: '{{.*}}setargv.obj'

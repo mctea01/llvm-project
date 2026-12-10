@@ -124,6 +124,10 @@ def winsdkdir : P<"winsdkdir", "Set the location of the Windows SDK">;
 def winsdkversion : P<"winsdkversion", "Specify which SDK version to use">;
 def winsysroot : P<"winsysroot",
     "Adds several subdirectories to the library search paths">;
+defm portablesysroot : B<"portablesysroot",
+    "Use <install root>/sysroot/msvc as the default /winsysroot if it "
+    "exists (default)",
+    "Do not use <install root>/sysroot/msvc">;
 
 def disallowlib : Joined<["/", "-", "/?", "-?"], "disallowlib:">,
     Alias<nodefaultlib>;
@@ -305,7 +309,7 @@ def thinlto_remote_compiler_arg : P<"thinlto-remote-compiler-arg",
   "compilations">;
 defm fat_lto_objects: B<"fat-lto-objects",
     "Use the .llvm.lto section, which contains LLVM bitcode, in fat LTO object files to perform LTO.",
-    "Ignore the .llvm.lto section in relocatable object files (default).">;
+    "Ignore the .llvm.lto section in relocatable object files.">;
 def lto_obj_path : P<
     "lto-obj-path",
     "output native object for merged LTO unit to this path">;
