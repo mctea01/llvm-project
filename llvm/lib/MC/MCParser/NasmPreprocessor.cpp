@@ -392,8 +392,11 @@ void NasmPreprocessor::addMacro(StringRef NameRef, SLMacro M) {
     llvm::erase_if(Defs,
                    [&](const SLMacro &D) { return D.NParams == M.NParams; });
   };
+  // A case-sensitive definition only shadows the matching spelling of an
+  // insensitive macro, which stays available for the other spellings.
   Replace(Macros[Name]);
-  Replace(IMacros[StringRef(Name).lower()]);
+  if (M.CaseInsensitive)
+    Replace(IMacros[StringRef(Name).lower()]);
   if (M.CaseInsensitive)
     IMacros[StringRef(Name).lower()].push_back(std::move(M));
   else
@@ -498,6 +501,16 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
         if (!trim(Inner).empty())
           Args = splitArgs(Inner);
         if (const SLMacro *M = findMacro(T.Text, Args.size(), Active)) {
+          // Arguments are expanded before substitution so that pasting
+          // sees their final spelling.
+          for (std::vector<Token> &A : Args) {
+            std::vector<Token> E;
+            if (expand(A, E, Active)) {
+              --ExpansionDepth;
+              return true;
+            }
+            A = std::move(E);
+          }
           std::vector<Token> Body;
           for (const Token &B : M->Body) {
             auto PIt =
