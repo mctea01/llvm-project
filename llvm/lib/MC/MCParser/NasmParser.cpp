@@ -222,9 +222,12 @@ private:
 
   void definePredefinedMacros();
   void jumpTo(const char *Ptr);
+  // The end of the line also ends a bracketed directive, so a missing `]'
+  // is diagnosed by endDirective instead of scanning past the line.
   bool isEndOfDirective() const {
-    return Bracketed ? getTok().is(AsmToken::RBrac)
-                     : getTok().is(AsmToken::EndOfStatement);
+    return getTok().is(AsmToken::EndOfStatement) ||
+           getTok().is(AsmToken::Eof) ||
+           (Bracketed && getTok().is(AsmToken::RBrac));
   }
   bool endDirective();
 
