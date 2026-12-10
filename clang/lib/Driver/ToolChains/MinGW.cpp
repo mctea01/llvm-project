@@ -924,3 +924,117 @@ void toolchains::MinGW::fixTripleArch(const Driver &D, llvm::Triple &Triple,
       Triple.getArch() == llvm::Triple::thumb)
     Triple = adjustTriple(D, Triple, Args);
 }
+
+static void getMinGWArchNames(const llvm::Triple &T,
+                              llvm::SmallVectorImpl<std::string> &Archs) {
+  if (T.getArch() == llvm::Triple::x86) {
+    Archs.assign({"i686", "i586", "i386"});
+  } else if (T.isWindowsArm64EC()) {
+    Archs.assign({"arm64ec", "aarch64"});
+  } else {
+    Archs.push_back(std::string(T.getArchName()));
+  }
+}
+
+toolchains::MinGW::FallbackSysroot
+toolchains::MinGW::findFallbackSysroot(const Driver &D, const llvm::Triple &T,
+                                       std::string &PortableRoot) {
+  llvm::SmallVector<std::string, 3> Archs;
+  getMinGWArchNames(T, Archs);
+
+  // <prefix>/sysroot/mingw: llvm-mingw (<arch>-w64-mingw32/ subdirectories)
+  // or a flat mingw-w64 tree (include/_mingw.h, lib/libkernel32.a).
+  llvm::SmallString<128> Root(D.Dir);
+  llvm::sys::path::append(Root, "..", "sysroot", "mingw");
+  llvm::sys::path::remove_dots(Root, /*remove_dot_dot=*/true);
+  if (llvm::sys::fs::is_directory(Root)) {
+    bool Found = looksLikeMinGWSysroot(std::string(Root));
+    for (const std::string &A : Archs)
+      for (StringRef Suffix : {"-w64-mingw32", "-w64-mingw32ucrt"})
+        Found |= llvm::sys::fs::is_directory(Root + "/" + A + Suffix);
+    if (Found) {
+      PortableRoot = std::string(Root);
+      return FallbackSysroot::Portable;
+    }
+  }
+
+  // The regular MinGW detection: <clang-bin>/../<triple>, a mingw-w64 tree
+  // at <clang-bin>/.., or a triple-prefixed gcc in PATH.
+  for (const std::string &A : Archs) {
+    llvm::Triple AT(T);
+    AT.setArchName(A);
+    std::string SubdirName;
+    if (findClangRelativeSysroot(D, AT, AT, SubdirName) || findGcc(AT, AT))
+      return FallbackSysroot::System;
+  }
+  if (looksLikeMinGWSysroot(
+          std::string(llvm::sys::path::parent_path(D.Dir))))
+    return FallbackSysroot::System;
+  return FallbackSysroot::None;
+}
+
+// When MinGW replaced the default MSVC target, the CLANG_DEFAULT_* settings
+// were chosen for MSVC; follow the detected sysroot instead: a gcc
+// installation uses libgcc and libstdc++, otherwise (llvm-mingw) compiler-rt,
+// libc++ and libunwind. Explicit -rtlib/-stdlib/-unwindlib still win.
+ToolChain::RuntimeLibType
+toolchains::MinGW::GetRuntimeLibType(const ArgList &Args) const {
+  if (getDriver().ImplicitMinGW && !Args.hasArg(options::OPT_rtlib_EQ))
+    return GccLibDir.empty() ? RLT_CompilerRT : RLT_Libgcc;
+  return ToolChain::GetRuntimeLibType(Args);
+}
+
+ToolChain::CXXStdlibType
+toolchains::MinGW::GetCXXStdlibType(const ArgList &Args) const {
+  if (getDriver().ImplicitMinGW && !Args.hasArg(options::OPT_stdlib_EQ))
+    return GccLibDir.empty() ? CST_Libcxx : CST_Libstdcxx;
+  return ToolChain::GetCXXStdlibType(Args);
+}
+
+ToolChain::UnwindLibType
+toolchains::MinGW::GetUnwindLibType(const ArgList &Args) const {
+  if (getDriver().ImplicitMinGW && !Args.hasArg(options::OPT_unwindlib_EQ))
+    return GetRuntimeLibType(Args) == RLT_CompilerRT ? UNW_CompilerRT
+                                                     : UNW_Libgcc;
+  return ToolChain::GetUnwindLibType(Args);
+}
+
+// An llvm-mingw tree keeps its compiler-rt next to its own clang. Use it
+// when this clang has no MinGW compiler-rt of its own.
+std::string toolchains::MinGW::getCompilerRT(const ArgList &Args,
+                                             StringRef Component,
+                                             FileType Type,
+                                             bool IsFortran) const {
+  std::string Path =
+      ToolChain::getCompilerRT(Args, Component, Type, IsFortran);
+  if (!getDriver().ImplicitMinGW || getVFS().exists(Path))
+    return Path;
+
+  std::string OldName =
+      buildCompilerRTBasename(Args, Component, Type, /*AddArch=*/true,
+                              IsFortran);
+  std::string NewName =
+      buildCompilerRTBasename(Args, Component, Type, /*AddArch=*/false,
+                              IsFortran);
+  llvm::SmallString<128> ClangLib(Base);
+  llvm::sys::path::append(ClangLib, "lib", "clang");
+  std::error_code EC;
+  std::string Best;
+  llvm::VersionTuple BestVer;
+  for (llvm::sys::fs::directory_iterator LI(ClangLib, EC), LE; !EC && LI != LE;
+       LI = LI.increment(EC)) {
+    llvm::VersionTuple V;
+    if (V.tryParse(llvm::sys::path::filename(LI->path())))
+      continue;
+    llvm::SmallString<128> Old(LI->path()), New(LI->path());
+    llvm::sys::path::append(Old, "lib", "windows", OldName);
+    llvm::sys::path::append(New, "lib", getTripleString(), NewName);
+    for (const llvm::SmallString<128> &P : {New, Old}) {
+      if ((Best.empty() || V > BestVer) && getVFS().exists(P)) {
+        Best = std::string(P);
+        BestVer = V;
+      }
+    }
+  }
+  return Best.empty() ? Path : Best;
+}

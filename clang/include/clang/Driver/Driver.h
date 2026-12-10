@@ -194,6 +194,10 @@ public:
   /// sysroot, if present
   std::string SysRoot;
 
+  /// Set when the default MSVC target was replaced by MinGW because no MSVC
+  /// CRT could be found (see applyWindowsSysrootFallback).
+  bool ImplicitMinGW = false;
+
   /// Dynamic loader prefix, if present
   std::string DyldPrefix;
 
@@ -371,6 +375,13 @@ private:
 
   // Before executing jobs, sets up response files for commands that need them.
   void setUpResponseFiles(Compilation &C, Command &Cmd);
+
+  /// Windows sysroot fallback for an implicit MSVC target: when neither
+  /// <prefix>/sysroot/msvc nor an installed Visual Studio is found, switch
+  /// TargetTriple to MinGW if <prefix>/sysroot/mingw or a system mingw-w64
+  /// installation exists. A triple that spells out the msvc environment,
+  /// clang-cl, an explicit --sysroot or MSVC directory options disable it.
+  void applyWindowsSysrootFallback(const llvm::opt::ArgList &Args);
 
   void generatePrefixedToolNames(StringRef Tool, const ToolChain &TC,
                                  SmallVectorImpl<std::string> &Names) const;
