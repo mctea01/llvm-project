@@ -139,8 +139,10 @@ static std::string stripComment(StringRef S) {
 }
 
 // True when the line ends with an unescaped continuation backslash or caret.
+// As in Microsoft NMAKE the character must be the very last one: "\ " with
+// trailing blanks is a literal backslash (TARGET_DIR = .\output\ ).
 static bool continues(StringRef S) {
-  S = S.rtrim(" \t\r");
+  S = S.rtrim("\r");
   if (S.empty())
     return false;
   char Last = S.back();
