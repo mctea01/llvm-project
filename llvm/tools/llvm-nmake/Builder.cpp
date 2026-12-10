@@ -579,8 +579,12 @@ void Builder::runJob(Job &J) {
       // set /a and set /p have their own syntax; cmd.exe runs those.
       if (First.equals_insensitive("set") && Arg.contains('=') &&
           !Arg.starts_with("/")) {
-        if (Arg.size() >= 2 && Arg.front() == '"' && Arg.back() == '"')
-          Arg = Arg.drop_front().drop_back();
+        // set "NAME=value": cmd.exe takes the text between the first and the
+        // last quote and ignores anything after the last one.
+        if (Arg.front() == '"') {
+          size_t Last = Arg.rfind('"');
+          Arg = Last > 0 ? Arg.slice(1, Last) : Arg.drop_front();
+        }
         size_t Eq = Arg.find('=');
         std::string Name = Arg.substr(0, Eq).trim().str();
         std::string Val =
