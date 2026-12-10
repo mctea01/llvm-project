@@ -364,8 +364,8 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
     // dependent may have a higher priority than it.
     if (Rank < 0 || Rank > MaxRank)
       continue;
-    if (Best && (Rank > BestRank ||
-                 (Rank == BestRank && (BestHasPath || !HasPath))))
+    if (Best &&
+        (Rank > BestRank || (Rank == BestRank && (BestHasPath || !HasPath))))
       continue;
     std::string Src =
         joinPath(R.FromPath.empty() ? (R.ToPath.empty() ? Dir : std::string())
