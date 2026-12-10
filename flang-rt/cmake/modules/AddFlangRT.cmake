@@ -253,7 +253,9 @@ function (add_flangrt_library name)
     # When building the flang runtime if LTO is enabled the archive file
     # contains LLVM IR rather than object code. Currently flang is not
     # LTO aware so cannot link this file to compiled Fortran code.
-    if (FLANG_RT_HAS_FNO_LTO_FLAG)
+    # Fat LTO objects (LLVM_ENABLE_FATLTO) also carry object code, so they
+    # can stay LTO enabled.
+    if (FLANG_RT_HAS_FNO_LTO_FLAG AND NOT (LLVM_ENABLE_LTO AND LLVM_ENABLE_FATLTO))
       target_compile_options(${tgtname} PRIVATE -fno-lto)
     endif ()
 

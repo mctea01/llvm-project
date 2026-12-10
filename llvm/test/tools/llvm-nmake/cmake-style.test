@@ -1,0 +1,24 @@
+## Constructs that CMake's NMake Makefiles generator emits: an "include"
+## line without '!', a lone '-' argument and lines continued with '^'.
+## An INCLUDE macro assignment must still define a macro.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo - /f main.mak | FileCheck %s
+
+# CHECK:      from-depend=loaded
+# CHECK-NEXT: include-macro=dir1,dir2
+# CHECK-NEXT: joined=abcdef
+
+#--- main.mak
+INCLUDE = dir1,dir2
+include depend.make
+JOINED = abc^
+def
+
+all:
+	@echo from-depend=$(FROM_DEPEND)
+	@echo include-macro=$(INCLUDE)
+	@echo joined=$(JOINED)
+
+#--- depend.make
+FROM_DEPEND = loaded

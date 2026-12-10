@@ -177,3 +177,15 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
   - DLL：x86_64 的 `libomp.dll`、`c++.dll` 在 `bin`，其他架構在 `bin\<triple>`。
   - libc++ 標頭：`include\c++\v1` 與各目標的 `include\<triple>\c++\v1`（`__config_site`）。MSVC 與直接編譯 GPU 目標時，clang 不會自動加入，需自行寫 `-nostdinc++ -isystem <prefix>\include\<triple>\c++\v1 -isystem <prefix>\include\c++\v1`。GPU 的 LLVM libc 標頭在 `include\<triple>`，會自動加入。
 - GPU 目標的子建置以 `CMAKE_SYSTEM_NAME=Linux` 設定，產出與上游相同的 `.a`/`.o` 檔名。NVPTX 連結成可執行檔需要 CUDA 的 `nvlink`/`ptxas`（`sysroot\cuda`），編譯成 bitcode 則不需要。上游 offload 在 Windows 只有 Level Zero 外掛，沒有 CUDA/AMDGPU 外掛，因此 Windows 主機上無法直接執行 OpenMP offload 程式；裝置端程式庫仍可用於 HIP/CUDA 與交叉編譯。
+- Windows 主機上 GPU 子建置的編譯器辨識：CMake 先以 `-c --target=<triple>` 編譯辨識檔，NVPTX 的 `-c` 需要 `-march` 與 `ptxas`，這一步一定失敗，CMake 便退回 clang 的預設目標（`*-windows-msvc`），把 clang 誤認為 MSVC 相容，導致編譯指令缺 `--target`、libc++ 使用 `/std:c++latest`、C++ 標準功能清單為空。`runtimes_targets.cmake` 在 Windows 主機為 GPU 子建置設定 `CMAKE_<LANG>_COMPILER_ARG1=--target=x86_64-unknown-linux-gnu`，只影響這個退回步驟，實際的編譯與連結指令仍會在其後加上 `--target=<triple>`。
+- 連結 LLVM libc 的 `libc.bc`/`libm.bc` 時物件很多，clang 會改用回應檔呼叫 `clang-nvlink-wrapper`。原本 clang 以 NVIDIA 工具的 `--options-file` 形式傳遞（且缺 `=`），wrapper 看不懂而失去 `--lto-emit-llvm` 等參數，出現「must pass in an explicit nvptx64 gpu architecture to 'nvlink'」。已移植上游修正（llvm/llvm-project#220249）：wrapper 改用 `@file`，ptxas/fatbinary 改用 `--options-file=`。
+
+### LTO 與 fat LTO 物件
+
+MSVC 目標的 builtins 與所有 runtimes 預設以 Full LTO 建置並產生 fat LTO 物件（原生碼 + `.llvm.lto` bitcode）：
+
+- 由 `PORTABLE_RUNTIMES_LTO`（`Full`、`Thin`、`OFF`，預設 `Full`）與 `PORTABLE_RUNTIMES_FAT_LTO`（預設 `ON`）控制，傳給各目標子建置的 `LLVM_ENABLE_LTO` 與 `LLVM_ENABLE_FATLTO`。
+- `HandleLLVMOptions.cmake` 的 `LLVM_ENABLE_FATLTO` 現在也支援 Windows 上的 Clang：clang-cl 以 `/clang:-ffat-lto-objects` 編譯，lld-link 連結 DLL（`c++.dll`、`libomp.dll`、ASan DLL 等）時加上 `/fat-lto-objects`，讓 DLL 本身也走 LTO。
+- compiler-rt（含 builtins）與 flang-rt 原本強制 `-fno-lto`，以便不用 LTO 的程式也能連結。開啟 fat LTO 時改為 `-flto=<mode>` 加 fat LTO 物件，兩種連結都能使用。
+- 安裝的靜態庫（`clang_rt.builtins.lib`、`libc++.lib` 等）因此可直接用於一般連結；連結器帶 `/fat-lto-objects`（lld-link）或 `--fat-lto-objects`（ld.lld）時則使用其中的 bitcode 參與 LTO。
+- GPU 目標的程式庫本身就是 bitcode（各 runtime 自行加 `-flto`），NVPTX 無法產生原生物件（需要 `ptxas`），所以 GPU 目標不套用 fat LTO。
