@@ -18,6 +18,7 @@
 | Fat LTO | `lld/CMakeLists.txt`、`lld/COFF/Driver.cpp`、`lld/MinGW/Driver.cpp`、`clang/lib/Driver/ToolChains/MSVC.cpp` | 建置選項 `LLD_DEFAULT_FAT_LTO_OBJECTS=ON`（本設定已開啟）讓 lld-link 與 `ld.lld --msvc-coff` 預設使用 fat LTO 物件中的 bitcode；單次關閉用 `/fat-lto-objects:no`、`--no-fat-lto-objects` 或 clang 連結時的 `-fno-fat-lto-objects`。clang 連結時的 `-ffat-lto-objects`/`-fno-fat-lto-objects` 會轉送給連結器。MinGW 模式維持上游預設（關閉） |
 | MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
+| ASan CRT | `clang/lib/Driver/ToolChains/MSVC.cpp`、`clang/lib/Driver/SanitizerArgs.cpp` | ASan thunk 依最後一個 `/MD`/`/MT`（含 d）選擇，`-fms-runtime-lib=` 優先；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`/`/MDd` 一樣報錯 |
 
 ## MSVC 命令列工具
 
@@ -177,12 +178,32 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
 - 可用 `-DPORTABLE_MSVC_TARGETS=...`、`-DPORTABLE_GPU_TARGETS=...`（空字串為關閉）、`-DPORTABLE_GPU_FLANG_RT=OFF`、`-DPORTABLE_MSVC_SYSROOT=<dir>` 調整。這些 `-D` 必須寫在 `-C build_llvm_full.cmake` **之前**，cmake 依序處理參數，寫在後面時快取腳本已用預設值算完。
 - 安裝配置一律分目標目錄（`LLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON`）：
   - compiler-rt：`lib\clang\<ver>\lib\<triple>\clang_rt.*.lib`（含 ASan DLL）。clang 依 `--target` 的完整 triple 找這個目錄，指定其他架構時請寫成 `--target=aarch64-pc-windows-msvc` 這種含 `pc` 的形式；`-rtlib=compiler-rt` 會連結 `clang_rt.builtins.lib`。
-  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。
+  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。/MT 用的靜態 libc++ 在 `lib\<triple>\mt`（見下方 CRT 相容性）。
   - DLL：x86_64 的 `libomp.dll`、`c++.dll` 在 `bin`，其他架構在 `bin\<triple>`。
   - libc++ 標頭：`include\c++\v1` 與各目標的 `include\<triple>\c++\v1`（`__config_site`）。MSVC 與直接編譯 GPU 目標時，clang 不會自動加入，需自行寫 `-nostdinc++ -isystem <prefix>\include\<triple>\c++\v1 -isystem <prefix>\include\c++\v1`。GPU 的 LLVM libc 標頭在 `include\<triple>`，會自動加入。
 - GPU 目標的子建置以 `CMAKE_SYSTEM_NAME=Linux` 設定，產出與上游相同的 `.a`/`.o` 檔名。NVPTX 連結成可執行檔需要 CUDA 的 `nvlink`/`ptxas`（`sysroot\cuda`），編譯成 bitcode 則不需要。上游 offload 在 Windows 只有 Level Zero 外掛，沒有 CUDA/AMDGPU 外掛，因此 Windows 主機上無法直接執行 OpenMP offload 程式；裝置端程式庫仍可用於 HIP/CUDA 與交叉編譯。
 - Windows 主機上 GPU 子建置的編譯器辨識：CMake 先以 `-c --target=<triple>` 編譯辨識檔，NVPTX 的 `-c` 需要 `-march` 與 `ptxas`，這一步一定失敗，CMake 便退回 clang 的預設目標（`*-windows-msvc`），把 clang 誤認為 MSVC 相容，導致編譯指令缺 `--target`、libc++ 使用 `/std:c++latest`、C++ 標準功能清單為空。`runtimes_targets.cmake` 在 Windows 主機為 GPU 子建置設定 `CMAKE_<LANG>_COMPILER_ARG1=--target=x86_64-unknown-linux-gnu`，只影響這個退回步驟，實際的編譯與連結指令仍會在其後加上 `--target=<triple>`。
 - 連結 LLVM libc 的 `libc.bc`/`libm.bc` 時物件很多，clang 會改用回應檔呼叫 `clang-nvlink-wrapper`。原本 clang 以 NVIDIA 工具的 `--options-file` 形式傳遞（且缺 `=`），wrapper 看不懂而失去 `--lto-emit-llvm` 等參數，出現「must pass in an explicit nvptx64 gpu architecture to 'nvlink'」。已移植上游修正（llvm/llvm-project#220249）：wrapper 改用 `@file`，ptxas/fatbinary 改用 `--options-file=`。
+
+### CRT（/MT、/MD、/MTd、/MDd）相容性
+
+`clang` 與 clang-cl 在 MSVC 目標預設都是 /MT（`clang` 可用 `-fms-runtime-lib=static|static_dbg|dll|dll_dbg` 選擇）。各 runtime 的建置方式與可搭配的 CRT：
+
+| Runtime | 建置方式 | /MT | /MTd | /MD | /MDd |
+|---|---|---|---|---|---|
+| builtins（`clang_rt.builtins.lib`） | `/Zl`，不綁 CRT | 可 | 可 | 可 | 可 |
+| OpenMP（`libomp.dll`） | /MD DLL，只有 C API | 可 | 可 | 可 | 可 |
+| flang-rt | 上游四種 CRT 各一份，driver 自動選 | 可 | 可 | 可 | 可 |
+| libc++ `c++.dll`（`lib\<triple>\c++.lib`） | /MD DLL | 不建議 | 否 | 可 | 不建議 |
+| libc++ 靜態（`lib\<triple>\mt\libc++.lib`） | /MT 靜態，`mt` multilib | 可 | 不建議 | 否 | 否 |
+| ASan（`clang_rt.asan_dynamic.dll` + thunk） | /MT、`/Zl`，依 CRT 選 thunk | 可 | 否（上游限制，會報錯） | 可 | 否（會報錯） |
+| UBSan standalone | `/Zl` | 可 | 可 | 可 | 可 |
+| profile、fuzzer | 上游強制 /MT，未加 `/Zl` | 可 | 不建議 | 不建議 | 不建議 |
+
+- 「不建議」：可以連結，但會把兩套 CRT 一起連進來（lld-link 不會像 MSVC link 一樣發出 LNK4098），或 exe 與 DLL 各用一個 heap，跨邊界釋放記憶體會出錯。
+- libc++：/MD 程式連結 `c++.lib` 並附上 `c++.dll`；/MT 程式加 `-fmultilib-flag=mt`（clang-cl 寫 `/clang:-fmultilib-flag=mt`）或 `/libpath:<prefix>\lib\<triple>\mt`，連結 `libc++.lib`，標頭的 `__config_site` 用 `include\<triple>\mt\c++\v1`。/MD 的靜態 `libc++.lib` 不再建置：它以 `_DLL` 編譯、帶 `/DEFAULTLIB:msvcrt`，用在 /MT 程式會混用兩套 CRT（fat LTO 的 bitcode 也記錄同樣的 dependent-lib）。
+- ASan：thunk 依最後一個 `/MD`、`/MDd`、`/MT`、`/MTd` 決定，`-fms-runtime-lib=` 優先，與編譯時的 CRT 一致；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`、`/MDd` 一樣會報錯。
+- `verify-runtimes.ps1` 會分別以 /MD 與 /MT 連結 libc++、OpenMP 與 ASan。
 
 ### LTO 與 fat LTO 物件
 

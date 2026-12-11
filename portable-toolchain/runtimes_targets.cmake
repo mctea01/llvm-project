@@ -20,6 +20,10 @@
 # armv7/thumbv7-pc-windows-msvc 未列入：compiler-rt 的 builtins 對 MSVC ARM32 沒有
 # 原始碼清單，Windows SDK 10.0.26100 起也不再提供 ARM32 程式庫。
 
+# -C 快取腳本沒有 cmake_minimum_required，CMake 3.x 下 if(... IN_LIST ...) 需要
+# CMP0057（CMake 4 起固定為 NEW）。
+cmake_policy(SET CMP0057 NEW)
+
 set(PORTABLE_MSVC_SYSROOT "${CMAKE_INSTALL_PREFIX}/sysroot/msvc" CACHE PATH
   "xwin winsysroot used to build the MSVC runtimes (empty: use INCLUDE/LIB of the host environment)")
 set(PORTABLE_MSVC_TARGETS
@@ -41,6 +45,7 @@ set(LLVM_ENABLE_PER_TARGET_RUNTIME_DIR ON CACHE BOOL "" FORCE)
 
 set(_runtime_targets "")
 set(_builtin_targets "")
+set(_mt_targets "")
 
 # ---------------------------------------------------------------------------
 # MSVC 目標
@@ -107,6 +112,21 @@ foreach(t IN LISTS PORTABLE_MSVC_TARGETS)
     # 就在 lib/<triple>/。
     if(NOT t MATCHES "^x86_64-")
       set(RUNTIMES_${t}_CMAKE_INSTALL_BINDIR "bin/${t}" CACHE STRING "")
+    endif()
+    # CRT：runtimes 一律明確用 /MD（不依賴 CMake 預設值）。compiler-rt 會自行
+    # 改成 /MT 或 /Zl，flang-rt 自己建 /MT、/MTd、/MD、/MDd 四種。
+    set(RUNTIMES_${t}_CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
+    if("libcxx" IN_LIST _rt)
+      # 主建置的 libc++ 只建 c++.dll（/MD）。/MD 的靜態 libc++.lib 用在 /MT
+      # 程式會把兩套 CRT 一起連進來，所以不建；/MT 程式改用下面的 mt
+      # multilib：lib/<triple>/mt/libc++.lib（/MT 靜態）。
+      set(RUNTIMES_${t}_LIBCXX_ENABLE_SHARED ON CACHE BOOL "" FORCE)
+      set(RUNTIMES_${t}_LIBCXX_ENABLE_STATIC OFF CACHE BOOL "" FORCE)
+      list(APPEND _mt_targets ${t})
+      set(RUNTIMES_${t}+mt_LLVM_ENABLE_RUNTIMES "libcxx" CACHE STRING "" FORCE)
+      set(RUNTIMES_${t}+mt_CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "" FORCE)
+      set(RUNTIMES_${t}+mt_LIBCXX_ENABLE_SHARED OFF CACHE BOOL "" FORCE)
+      set(RUNTIMES_${t}+mt_LIBCXX_ENABLE_STATIC ON CACHE BOOL "" FORCE)
     endif()
   endif()
 
@@ -270,3 +290,13 @@ unset(_PORTABLE_LAST_NVPTX_ARCH CACHE)
 # FORCE：舊的建置目錄快取裡可能還留著 "default;x86_64-pc-windows-msvc"。
 set(LLVM_RUNTIME_TARGETS "${_runtime_targets}" CACHE STRING "" FORCE)
 set(LLVM_BUILTIN_TARGETS "${_builtin_targets}" CACHE STRING "" FORCE)
+
+# /MT 靜態 libc++：每個 MSVC 目標多一個 "mt" multilib 子建置，安裝到
+# lib/<triple>/mt/ 與 include/<triple>/mt/c++/v1/，並產生
+# lib/<triple>/multilib.yaml，可用 -fmultilib-flag=mt 讓 clang 自動加入該目錄。
+if(_mt_targets)
+  set(LLVM_RUNTIME_MULTILIBS "mt" CACHE STRING "" FORCE)
+  set(LLVM_RUNTIME_MULTILIB_mt_TARGETS "${_mt_targets}" CACHE STRING "" FORCE)
+else()
+  set(LLVM_RUNTIME_MULTILIBS "" CACHE STRING "" FORCE)
+endif()
