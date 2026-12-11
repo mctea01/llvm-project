@@ -22,6 +22,7 @@
 #include "llvm/ADT/StringRef.h"
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -107,9 +108,12 @@ public:
   // The lines processed by run(), when TranslatorOptions::Listing is set.
   std::vector<ListingLine> getListing() const;
 
+  Translator(const Translator &) = delete;
+  Translator &operator=(const Translator &) = delete;
+
 private:
   struct Impl;
-  Impl *P;
+  std::unique_ptr<Impl> P;
 };
 
 } // namespace armasm

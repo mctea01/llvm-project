@@ -253,6 +253,10 @@ struct Translator::Impl {
   StringMap<Macro> Macros;
   StringMap<int64_t> Consts;
   StringSet<> KnownSyms;
+  StringSet<> RegAliases; // names given by RN, DN, QN and SN, lower case
+  // The EQU constants of a first pass over the source. armasm64 assembles
+  // in two passes, so an operand may use a constant defined further down.
+  StringMap<int64_t> ForwardConsts;
   StringSet<> UsedNames; // names written to the output as symbols
   StringSet<> Imported;  // names declared with IMPORT or EXTERN
   StringSet<> DefinedLabels;
@@ -1439,7 +1443,7 @@ struct Translator::Impl {
         return std::nullopt;
       }
       if (Op == "-")
-        return Value::mkInt(-A->I);
+        return Value::mkInt(int64_t(0 - uint64_t(A->I)));
       if (Op == "+")
         return A;
       return Value::mkInt(~A->I); // "~" and NOT
@@ -1506,17 +1510,21 @@ struct Translator::Impl {
     uint64_t UX = X;
     if (Rel)
       return Value::mkBool(relation(Op, X < Y ? -1 : X > Y ? 1 : 0));
+    // 64-bit arithmetic wraps around, as in armasm64.
+    uint64_t UY = Y;
     if (Op == "+")
-      return Value::mkInt(X + Y);
+      return Value::mkInt(int64_t(UX + UY));
     if (Op == "-")
-      return Value::mkInt(X - Y);
+      return Value::mkInt(int64_t(UX - UY));
     if (Op == "*")
-      return Value::mkInt(X * Y);
+      return Value::mkInt(int64_t(UX * UY));
     if (Op == "/" || Op == "%" || Op == "MOD") {
       if (Y == 0) {
         Err = "division by zero";
         return std::nullopt;
       }
+      if (Y == -1) // INT64_MIN / -1 overflows
+        return Value::mkInt(Op == "/" ? int64_t(0 - UX) : 0);
       return Value::mkInt(Op == "/" ? X / Y : X % Y);
     }
     if (Op == "&" || Op == "AND")
@@ -1801,11 +1809,16 @@ struct Translator::Impl {
         bool AfterDot = B > 0 && S[B - 1] == '.';
         Value *V = AfterColon || AfterDot ? nullptr : findVar(Tok);
         auto C = AfterColon || AfterDot ? Consts.end() : Consts.find(Tok);
+        auto FC = AfterColon || AfterDot || C != Consts.end()
+                      ? ForwardConsts.end()
+                      : ForwardConsts.find(Tok);
         if (V && V->Kind != Value::Str) {
           R += V->Kind == Value::Int ? std::to_string(V->I)
                                      : std::string(V->B ? "1" : "0");
         } else if (C != Consts.end()) {
           R += std::to_string(C->second);
+        } else if (FC != ForwardConsts.end()) {
+          R += std::to_string(FC->second);
         } else {
           noteUse(Tok);
           R += Tok;
@@ -1889,9 +1902,26 @@ struct Translator::Impl {
     flush();
   }
 
+  // True if the text is a register: a general, FP or SIMD register, an SVE
+  // vector or predicate register, with or without an arrangement suffix such
+  // as .4s, or a name given to a register by RN, DN, QN or SN.
+  bool isRegisterName(StringRef T) const {
+    StringRef Base = T.split('.').first;
+    if (registerNumber(Base) >= 0 || RegAliases.contains(Base.lower()))
+      return true;
+    std::string L = Base.lower();
+    StringRef R = L;
+    if (R.size() > 1 && StringRef("bhsdqvzp").contains(R[0])) {
+      unsigned N;
+      if (!R.drop_front().getAsInteger(10, N) && N < (R[0] == 'p' ? 16 : 32))
+        return true;
+    }
+    return false;
+  }
+
   // True if the operand text names a symbol rather than a register or a
   // number.
-  static bool isSymbolOperand(StringRef T) {
+  bool isSymbolOperand(StringRef T) const {
     T = T.trim();
     if (T.empty())
       return false;
@@ -1902,22 +1932,13 @@ struct Translator::Impl {
     for (char C : T)
       if (!isIdentChar(C) && C != '.' && C != '$')
         return false;
-    if (registerNumber(T) >= 0)
-      return false;
-    // SIMD and FP registers.
-    char R = toLower(T.front());
-    if (StringRef("bhsdqv").contains(R) && T.size() > 1) {
-      unsigned N;
-      if (!T.drop_front().getAsInteger(10, N) && N < 32)
-        return false;
-    }
-    return true;
+    return !isRegisterName(T);
   }
 
   // armasm64 takes a bare symbol as the low 12 bits of its address in the
   // offset of a load or store and in the immediate of an ADD, the halves of
   // an ADRP pair. GNU syntax spells that :lo12:.
-  static std::string addPageOffsets(StringRef Op, const std::string &Ops) {
+  std::string addPageOffsets(StringRef Op, const std::string &Ops) const {
     std::string L = StringRef(Op).lower();
     StringRef M = L;
     if (M == "add" || M == "adds") {
@@ -2115,8 +2136,9 @@ struct Translator::Impl {
           continue;
         }
         Align = evalInt(A.substr(Eq + 1).trim());
-        if (Align && (*Align < 0 || *Align > 31)) {
-          error("AREA ALIGN must be between 0 and 31");
+        // COFF sections align to at most 8192 bytes.
+        if (Align && (*Align < 0 || *Align > 13)) {
+          error("AREA ALIGN must be between 0 and 13");
           Align.reset();
         }
       } else if (StringRef(U).starts_with("ASSOC")) {
@@ -2526,9 +2548,7 @@ struct Translator::Impl {
         if (Act) {
           auto V = evalNow(St.Rest);
           C.Active = V && truth(*V);
-          C.Taken = C.Active;
-          if (V && V->Kind == Value::Int)
-            ; // numbers are accepted as conditions
+          C.Taken = C.Active; // a number is true when it is not 0
         }
         Conds.push_back(C);
         continue;
@@ -2759,6 +2779,11 @@ struct Translator::Impl {
         error("ALIGN value must be a power of two");
         return Flow::Normal;
       }
+      if (N > 8192) {
+        error("ALIGN value must be at most 8192, the largest COFF section "
+              "alignment");
+        return Flow::Normal;
+      }
       int64_t Offset = 0;
       if (A.size() > 1 && !A[1].empty())
         Offset = evalInt(A[1]).value_or(0);
@@ -2812,6 +2837,7 @@ struct Translator::Impl {
         return Flow::Normal;
       }
       KnownSyms.insert(St.Label);
+      RegAliases.insert(StringRef(St.Label).lower());
       emit(St.Label + " .req " + St.Rest);
     } else if (Op == "LTORG") {
       emitLabel(St.Label);
@@ -2907,7 +2933,10 @@ struct Translator::Impl {
       emitLabel(St.Label);
       doReloc(St);
     } else if (auto It = Macros.find(St.Op); It != Macros.end()) {
-      return expandMacro(It->second, St);
+      // The body may define a macro of the same name, which would free the
+      // one being expanded, so expand a copy.
+      Macro Copy = It->second;
+      return expandMacro(Copy, St);
     } else {
       emitLabel(St.Label);
       std::string Ops = addPageOffsets(St.Op, rewriteOperands(St.Rest));
@@ -2953,11 +2982,19 @@ struct Translator::Impl {
 };
 
 Translator::Translator(TranslatorOptions Opts, DiagFn Report)
-    : P(new Impl(std::move(Opts), std::move(Report))) {}
+    : P(std::make_unique<Impl>(std::move(Opts), std::move(Report))) {}
 
-Translator::~Translator() { delete P; }
+Translator::~Translator() = default;
 
 bool Translator::run(StringRef FileName, StringRef Contents, std::string &Out) {
+  // A first pass, with no diagnostics and no output, finds the EQU
+  // constants that operands may use before their definition.
+  TranslatorOptions First = P->Opts;
+  First.CodeView = First.CodeViewObjInfo = First.Listing = false;
+  Impl Pass1(std::move(First), [](const Diagnostic &) {});
+  std::string Ignored;
+  Pass1.run(FileName, Contents, Ignored);
+  P->ForwardConsts = std::move(Pass1.Consts);
   return P->run(FileName, Contents, Out);
 }
 

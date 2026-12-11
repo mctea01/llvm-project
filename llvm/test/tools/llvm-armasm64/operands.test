@@ -1,0 +1,34 @@
+## SIMD registers with an arrangement, RN names in any register operand, and
+## EQU constants that an operand uses before their definition. None of them
+## may become a :lo12: symbol reference.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo %S/Inputs/operands.asm -o operands.obj
+# RUN: llvm-objdump -d operands.obj | FileCheck %s
+# RUN: llvm-readobj -r operands.obj | FileCheck %s --check-prefix=NORELOC
+# CHECK:      add v0.4s, v1.4s, v2.4s
+# CHECK-NEXT: add v4.2d, v5.2d, v6.2d
+# CHECK-NEXT: adds x0, x1, x2
+# CHECK-NEXT: add x0, x1, x5
+# CHECK-NEXT: ldr x0, [x1, x5]
+# CHECK-NEXT: add x0, x1, #0x10
+# CHECK-NEXT: ldr x0, [x1, #0x10]
+# NORELOC-NOT: IMAGE_REL
+
+## SVE registers stay registers too.
+# RUN: echo '        AREA |.text|, CODE' > sve.asm
+# RUN: echo '        add z0.s, z1.s, z2.s' >> sve.asm
+# RUN: echo '        END' >> sve.asm
+# RUN: llvm-armasm64 -nologo -emit-gnu-asm sve.asm | FileCheck %s --check-prefix=SVE
+# SVE: add z0.s, z1.s, z2.s
+
+# RUN: llvm-armasm64 -nologo %S/Inputs/wrap.asm -o wrap.obj
+# RUN: llvm-objdump -s -j .data wrap.obj | FileCheck %s --check-prefix=WRAP
+# WRAP: 0000 00000000 00000080 00000000 00000080
+# WRAP: 0010 00000000 00000080 00000000 00000000
+
+## COFF sections align to at most 8192 bytes.
+# RUN: not llvm-armasm64 -nologo %S/Inputs/limits.asm -o limits.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LIMITS -DFILE=%S/Inputs/limits.asm
+# LIMITS: [[FILE]](1) : error: AREA ALIGN must be between 0 and 13
+# LIMITS: [[FILE]](2) : error: ALIGN value must be at most 8192
