@@ -8,9 +8,9 @@
 //
 // Installed under the MSVC tool names (cl.exe, link.exe, lib.exe, ml.exe,
 // ml64.exe, rc.exe, cvtres.exe, mt.exe, undname.exe, nmake.exe, dumpbin.exe,
-// editbin.exe, armasm64.exe). Inside a Visual Studio developer environment (vcvars sets
-// VCToolsInstallDir) the real Microsoft tool of the same name is run;
-// otherwise the LLVM tool next to this program is run. The arguments, the
+// editbin.exe, armasm64.exe). Inside a Visual Studio developer environment
+// (vcvars sets VCToolsInstallDir) the real Microsoft tool of the same name is
+// run; otherwise the LLVM tool next to this program is run. The arguments, the
 // standard handles and the exit code pass through unchanged.
 //
 // LLVM_MSVC_TOOLS selects the behavior:

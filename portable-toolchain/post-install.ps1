@@ -7,9 +7,9 @@
 #  2. copy the MSVC runtime DLLs the toolchain itself needs (/MD build) into bin
 #  3. install the MSVC tool names (cl, link, lib, ml, ml64, rc, cvtres, mt,
 #     undname, nmake, dumpbin, editbin, armasm64) as hardlinks to
-#     llvm-msvc-shim, which
-#     runs the real Microsoft tool inside a Visual Studio developer
-#     environment and the LLVM tool otherwise (LLVM_MSVC_TOOLS=auto|llvm|msvc)
+#     llvm-msvc-shim, which runs the real Microsoft tool inside a Visual Studio
+#     developer environment and the LLVM tool otherwise
+#     (LLVM_MSVC_TOOLS=auto|llvm|msvc)
 #  4. replace identical copies of executables (clang++, clang-cl, as, windres,
 #     lld-link, ...) with hardlinks to save space
 #
