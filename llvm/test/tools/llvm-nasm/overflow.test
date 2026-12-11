@@ -40,6 +40,17 @@
 # RUN: head -n 8 %t/byte.asm > %t/byte8.asm
 # RUN: llvm-nasm -w+error -f bin %t/byte8.asm -o %t/byte8.bin 2>&1 | count 0
 
+## A signed byte may also be written at the operand's width.
+# RUN: llvm-nasm -w+error -f bin %t/bytew.asm -o %t/bytew.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v %t/bytew.bin | FileCheck %s --check-prefix=BYTEW
+# BYTEW: 83 e4 f0 66 83 38 90 83 e4 f0 48 83 e4 f0
+## BYTE needs an imm8 form.
+# RUN: not llvm-nasm -f bin %t/bytebad.asm -o %t/bytebad.bin 2>&1 | FileCheck %s --check-prefix=BYTEBAD
+# BYTEBAD:      bytebad.asm:2: error: invalid operand sizes for instruction
+# BYTEBAD-NEXT: bytebad.asm:3: error: invalid operand sizes for instruction
+# BYTEBAD-NEXT: bytebad.asm:4: error: invalid operand sizes for instruction
+# BYTEBAD-NEXT: bytebad.asm:5: error: invalid operand sizes for instruction
+
 ## Immediates are cut to the operand's width before the encoding is picked;
 ## unsigned byte operands keep their low byte.
 # RUN: llvm-nasm -f bin %t/imm.asm -o %t/imm.bin 2>&1 | FileCheck %s --check-prefix=IMM --implicit-check-not=warning:
@@ -131,3 +142,19 @@ push byte 0x90
 shl eax,byte 0x190
 shufps xmm0,xmm1,byte -0x70
 and word [eax],byte 0xf0
+
+#--- bytew.asm
+bits 32
+and esp,byte 0xfffffff0
+cmp word [eax],byte 0xff90
+bits 16
+and sp,byte 0xfff0
+bits 64
+and rsp,byte 0xfffffffffffffff0
+
+#--- bytebad.asm
+bits 32
+test eax,byte 0x90
+mov eax,byte 0x90
+ret byte 0x90
+mov ax,byte 1

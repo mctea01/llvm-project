@@ -140,6 +140,7 @@ class X86AsmParser : public MCTargetAsmParser {
   // byte depends on the form the instruction takes.
   std::optional<int64_t> NasmByteImm;
   SMLoc NasmByteImmLoc;
+  unsigned NasmByteImmWidth = 0;
   // NASM "mov r64, strict qword imm": keep the 10-byte MOV64ri form.
   bool NasmStrictQword = false;
   // NASM O16/O32/O64, or the size of a sized mnemonic such as RETW: the
@@ -3897,6 +3898,7 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       if (Size == 8) {
         NasmByteImm = V;
         NasmByteImmLoc = Start;
+        NasmByteImmWidth = DestSize;
       }
       if (Size == 32 && !isInt<32>(V))
         Warning(Start, "signed dword exceeds bounds");
@@ -5732,13 +5734,30 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                  (Map == X86II::OB || Map == X86II::T_MAP4) &&
                  (Base == 0x83 || Base == 0x6a || Base == 0x6b);
     // "add eax, byte 0x90" takes a signed byte, "shufps xmm0, xmm1, byte
-    // 0x90" an unsigned one.
+    // 0x90" an unsigned one. As in NASM, "and esp, byte 0xfffffff0" is a
+    // signed byte written at the operand's width.
     std::optional<int64_t> ByteImm = NasmByteImm;
     NasmByteImm.reset();
-    if (ByteImm && SExt8 && !isInt<8>(*ByteImm))
-      Warning(NasmByteImmLoc, "signed byte exceeds bounds");
-    else if (ByteImm && !SExt8 && ImmT != 0 && !isUInt<8>(*ByteImm))
+    // BYTE goes with an imm8 form only: "test eax, byte 1" has none.
+    if (ByteImm && Inst.getOpcode() != X86::ENTER &&
+        (ImmT == X86II::Imm16 || ImmT == X86II::Imm32 ||
+         ImmT == X86II::Imm32S || ImmT == X86II::Imm64)) {
+      SmallVector<uint8_t, 4> Pre;
+      getParser().takeNasmPrefixBytes(Pre);
+      NasmOpSize = 0;
+      Error(NasmByteImmLoc, "invalid operand sizes for instruction");
+      return;
+    }
+    if (ByteImm && SExt8) {
+      uint64_t UV = *ByteImm;
+      unsigned W = NasmByteImmWidth;
+      uint64_t Top = W == 16 || W == 32 ? uint64_t(1) << W : 0;
+      if (UV > 127 && UV < uint64_t(-128) &&
+          (!Top || UV < Top - 128 || UV > Top - 1))
+        Warning(NasmByteImmLoc, "signed byte exceeds bounds");
+    } else if (ByteImm && ImmT != 0 && !isUInt<8>(*ByteImm)) {
       Warning(NasmByteImmLoc, "unsigned byte exceeds bounds");
+    }
     switch (Inst.getOpcode()) {
     case X86::FARJMP16i:
     case X86::FARCALL16i:
