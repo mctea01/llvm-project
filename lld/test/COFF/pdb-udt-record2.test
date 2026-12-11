@@ -9,6 +9,9 @@
 # RUN: llvm-readobj --codeview %t.obj | FileCheck --check-prefix=OBJ %s
 # RUN: lld-link %t.obj -nodefaultlib -entry:main -debug -out:%t.exe -pdb:%t.pdb
 # RUN: llvm-pdbutil dump -types -type-extras %t.pdb | FileCheck %s
+# RUN: llvm-pdbutil diadump -native -udts %t.pdb | FileCheck --check-prefix=UDTS %s
+# RUN: llvm-pdbutil diadump -native -typedefs -recurse %t.pdb \
+# RUN:   | FileCheck --check-prefix=TYPEDEF %s
 
 # OBJ:      Struct2 (0x1005) {
 # OBJ-NEXT:   TypeLeafKind: LF_STRUCTURE2 (0x1609)
@@ -33,3 +36,14 @@
 # CHECK-NEXT:          unique name: `.?AUFoo@@`
 # CHECK-NEXT:          vtable: <no type>, base list: <no type>, field list: 0x1003
 # CHECK-NEXT:          options: has unique name, sizeof 4
+
+# The native PDB reader lists the record as a UDT and knows its kind.
+# UDTS:      symTag: UDT
+# UDTS-NEXT: name: Foo
+# UDTS:      length: 4
+# UDTS-NEXT: udtKind: struct
+
+# TYPEDEF:      name: UDT_Foo
+# TYPEDEF:        symTag: UDT
+# TYPEDEF-NEXT:   name: Foo
+# TYPEDEF:        udtKind: struct
