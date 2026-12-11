@@ -1205,18 +1205,9 @@ int main(int argc, char **argv) {
   if (C.Preprocess)
     return OK ? 0 : 1;
 
-  SmallString<0> Image;
-  if (OK && F->Flat) {
-    raw_svector_ostream IOS(Image);
-    nasm::FlatBinaryOptions FO;
-    FO.Format = C.Format;
-    FO.InputName = C.Input;
-    FO.OutputName = C.Output;
-    FO.ProgName = C.ProgName;
-    OK = nasm::writeFlatBinary(A.Object, FO, IOS, *Msg.OS);
-  } else {
-    Image = A.Object;
-  }
+  // A flat binary goes straight to the file, so a large gap between
+  // sections is not held in memory.
+  bool Flat = OK && F->Flat;
   if (OK || C.KeepAll) {
     std::error_code EC;
     sys::fs::OpenFlags Flags =
@@ -1227,9 +1218,20 @@ int main(int argc, char **argv) {
              << C.Output << "'\n";
       return 1;
     }
-    Out.os() << Image;
-    Out.keep();
-  } else {
+    if (Flat) {
+      nasm::FlatBinaryOptions FO;
+      FO.Format = C.Format;
+      FO.InputName = C.Input;
+      FO.OutputName = C.Output;
+      FO.ProgName = C.ProgName;
+      OK = nasm::writeFlatBinary(A.Object, FO, Out.os(), *Msg.OS);
+    } else if (!F->Flat) {
+      Out.os() << A.Object;
+    }
+    if (OK || C.KeepAll)
+      Out.keep();
+  }
+  if (!OK && !C.KeepAll) {
     // NASM removes the output of a failed run.
     sys::fs::remove(C.Output);
   }

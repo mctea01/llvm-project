@@ -23,6 +23,23 @@
 # SEXT:      83 e4 f0 83 f8 ff 6b c3 ff 83 28 80 6a ff 66 83
 # SEXT-NEXT: e0 f0 83 e0 f0 6a f0 83 e4 f0
 
+## BYTE on a wider operand is a signed byte where the instruction
+## sign-extends it (0x83, 0x6a, 0x6b) and an unsigned byte elsewhere.
+# RUN: llvm-nasm -f bin %t/byte.asm -o %t/byte.bin 2>&1 | FileCheck %s --check-prefix=BYTE --implicit-check-not=warning:
+# BYTE:      byte.asm:9: warning: signed byte exceeds bounds
+# BYTE-NEXT: byte.asm:10: warning: signed byte exceeds bounds
+# BYTE-NEXT: byte.asm:11: warning: signed byte exceeds bounds
+# BYTE-NEXT: byte.asm:12: warning: unsigned byte exceeds bounds
+# BYTE-NEXT: byte.asm:13: warning: unsigned byte exceeds bounds
+# BYTE-NEXT: byte.asm:14: warning: signed byte exceeds bounds
+# RUN: od -An -tx1 -v %t/byte.bin | FileCheck %s --check-prefix=BYTEBYTES
+# BYTEBYTES:      0f c6 c1 b1 62 f3 75 48 25 c2 ca c1 e0 90 0f ba
+# BYTEBYTES-NEXT: e0 ff cd 80 e4 90 c8 0a 00 90 83 c0 90 6b c3 90
+# BYTEBYTES-NEXT: 6a 90 c1 e0 90 0f c6 c1 90 66 83 20 f0
+## The first lines alone assemble with -w+error.
+# RUN: head -n 8 %t/byte.asm > %t/byte8.asm
+# RUN: llvm-nasm -w+error -f bin %t/byte8.asm -o %t/byte8.bin 2>&1 | count 0
+
 ## Immediates are cut to the operand's width before the encoding is picked;
 ## unsigned byte operands keep their low byte.
 # RUN: llvm-nasm -f bin %t/imm.asm -o %t/imm.bin 2>&1 | FileCheck %s --check-prefix=IMM --implicit-check-not=warning:
@@ -98,3 +115,19 @@ bits 64
   and rax,-0x80000001
   push 0x100000000
   mov qword [rax],0x100000000
+
+#--- byte.asm
+bits 32
+shufps xmm0,xmm1,byte 0xb1
+vpternlogd zmm0,zmm1,zmm2,byte 0xca
+shl eax,byte 0x90
+bt eax,byte 0xff
+int byte 0x80
+in al,byte 0x90
+enter 10,byte 0x90
+add eax,byte 0x90
+imul eax,ebx,byte 0x90
+push byte 0x90
+shl eax,byte 0x190
+shufps xmm0,xmm1,byte -0x70
+and word [eax],byte 0xf0

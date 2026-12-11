@@ -1,0 +1,32 @@
+## A section placed below the end of the file, such as one at start=-1, follows
+## on with no gap, as in NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/one.asm -o %t/one.bin
+# RUN: od -An -tx1 -v %t/one.bin | FileCheck %s --check-prefix=ONE
+# ONE: 01
+# RUN: llvm-nasm -f bin %t/two.asm -o %t/two.bin
+# RUN: od -An -tx1 -v %t/two.bin | FileCheck %s --check-prefix=TWO
+# TWO:      00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+# TWO-NEXT: 01 fe ff ff ff ff ff ff ff
+
+## A file larger than 1 TiB is refused, where NASM would write it.
+# RUN: not llvm-nasm -f bin %t/big.asm -o %t/big.bin 2>&1 | FileCheck %s --check-prefix=BIG
+# BIG: big.asm: error: output file would be larger than 1 TiB
+# RUN: not ls %t/big.bin
+
+#--- one.asm
+section a start=-1
+db 1
+
+#--- two.asm
+section a start=0x10
+db 1
+section b start=-2
+L: dq L
+
+#--- big.asm
+section a start=0x10
+db 1
+section b start=0x7fffffffffffffff
+db 2

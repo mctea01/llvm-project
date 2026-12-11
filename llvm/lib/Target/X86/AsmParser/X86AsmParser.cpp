@@ -135,6 +135,11 @@ class X86AsmParser : public MCTargetAsmParser {
   int NasmFarSize = -1;
   // NASM "mov r64, dword imm": keep the sign-extended imm32 form.
   bool NasmDwordImm = false;
+  // An immediate written with BYTE on a wider operand: its value as written
+  // and where it starts. Whether NASM checks it as a signed or an unsigned
+  // byte depends on the form the instruction takes.
+  std::optional<int64_t> NasmByteImm;
+  SMLoc NasmByteImmLoc;
   // NASM "mov r64, strict qword imm": keep the 10-byte MOV64ri form.
   bool NasmStrictQword = false;
   // NASM O16/O32/O64, or the size of a sized mnemonic such as RETW: the
@@ -3889,8 +3894,10 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   if (!MovHint &&
       ((Size == 8 && DestSize != 8) || (Size == 32 && DestSize == 64))) {
     if (Known) {
-      if (Size == 8 && !isInt<8>(V))
-        Warning(Start, "signed byte exceeds bounds");
+      if (Size == 8) {
+        NasmByteImm = V;
+        NasmByteImmLoc = Start;
+      }
       if (Size == 32 && !isInt<32>(V))
         Warning(Start, "signed dword exceeds bounds");
       Val = MCConstantExpr::create(
@@ -4398,6 +4405,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmShortBranch = false;
   NasmFarSize = -1;
   NasmDwordImm = false;
+  NasmByteImm.reset();
   NasmStrictQword = false;
   NasmOpSize = Parser.takeNasmOpSize();
   NasmSizedMnemonic = false;
@@ -5716,6 +5724,21 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     };
     uint64_t TS = MII.get(Inst.getOpcode()).TSFlags;
     uint64_t ImmT = TS & X86II::ImmMask;
+    // The sign-extended imm8 forms (0x83, 0x6a, 0x6b) hold a value of the
+    // operand's width that fits once sign-extended.
+    uint8_t Base = X86II::getBaseOpcodeFor(TS);
+    uint64_t Map = TS & X86II::OpMapMask;
+    bool SExt8 = ImmT == X86II::Imm8 &&
+                 (Map == X86II::OB || Map == X86II::T_MAP4) &&
+                 (Base == 0x83 || Base == 0x6a || Base == 0x6b);
+    // "add eax, byte 0x90" takes a signed byte, "shufps xmm0, xmm1, byte
+    // 0x90" an unsigned one.
+    std::optional<int64_t> ByteImm = NasmByteImm;
+    NasmByteImm.reset();
+    if (ByteImm && SExt8 && !isInt<8>(*ByteImm))
+      Warning(NasmByteImmLoc, "signed byte exceeds bounds");
+    else if (ByteImm && !SExt8 && ImmT != 0 && !isUInt<8>(*ByteImm))
+      Warning(NasmByteImmLoc, "unsigned byte exceeds bounds");
     switch (Inst.getOpcode()) {
     case X86::FARJMP16i:
     case X86::FARCALL16i:
@@ -5727,18 +5750,13 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       break;
     case X86::ENTER:
       CheckImm(0, 2);
-      if (Inst.getOperand(1).isImm() && !isUInt<8>(Inst.getOperand(1).getImm()))
+      if (!ByteImm && Inst.getOperand(1).isImm() &&
+          !isUInt<8>(Inst.getOperand(1).getImm()))
         Warning(Inst.getLoc(), "unsigned byte exceeds bounds");
       break;
     default: {
-      // The sign-extended imm8 forms (0x83, 0x6a, 0x6b) hold a value of the
-      // operand's width that fits once sign-extended; parseNasmOperand has
-      // already checked it against that width.
-      uint8_t Base = X86II::getBaseOpcodeFor(TS);
-      uint64_t Map = TS & X86II::OpMapMask;
-      bool SExt8 = ImmT == X86II::Imm8 &&
-                   (Map == X86II::OB || Map == X86II::T_MAP4) &&
-                   (Base == 0x83 || Base == 0x6a || Base == 0x6b);
+      // parseNasmOperand has already checked a sign-extended imm8 against
+      // the operand's width.
       if (!SExt8 &&
           (ImmT == X86II::Imm8 || ImmT == X86II::Imm16 || ImmT == X86II::Imm32))
         CheckImm(Inst.getNumOperands() - 1, X86II::getSizeOfImm(TS));
@@ -6174,7 +6192,7 @@ void X86AsmParser::fitNasmUnsignedByte(OperandVector &Operands,
                          isParsingIntelSyntax()) == Match_Success) {
       // A negative count or port matches, but NASM still warns.
       StringRef Name = static_cast<X86Operand &>(*Operands[0]).getToken();
-      if (CE->getValue() < 0 &&
+      if (!NasmByteImm && CE->getValue() < 0 &&
           is_contained({"int", "in", "out", "shl", "shr", "sal", "sar", "rol",
                         "ror", "rcl", "rcr", "bt", "bts", "btr", "btc", "shld",
                         "shrd"},
@@ -6186,9 +6204,10 @@ void X86AsmParser::fitNasmUnsignedByte(OperandVector &Operands,
     Op.Imm.Val = MCConstantExpr::create(CE->getValue() & 0xff, getContext());
     Tmp.clear();
     if (MatchInstruction(Operands, Tmp, ErrorInfo, Missing, MatchingInlineAsm,
-                         isParsingIntelSyntax()) == Match_Success)
-      Warning(Op.getStartLoc(), "unsigned byte exceeds bounds");
-    else
+                         isParsingIntelSyntax()) == Match_Success) {
+      if (!NasmByteImm)
+        Warning(Op.getStartLoc(), "unsigned byte exceeds bounds");
+    } else
       Op.Imm.Val = Old;
     return;
   }

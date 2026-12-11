@@ -125,6 +125,16 @@ private:
   void writeMap(raw_ostream &OS, unsigned Control);
 };
 
+// The largest flat binary file llvm-nasm writes.
+static constexpr uint64_t MaxBinSize = uint64_t(1) << 40;
+
+// The zeros written before a section that starts at Start when the file has
+// reached Addr. As in NASM, a section placed below Addr, such as one at
+// "start=-1", follows on with no gap.
+static uint64_t binGap(uint64_t Start, uint64_t Addr) {
+  return int64_t(Start - Addr) > 0 ? Start - Addr : 0;
+}
+
 static uint64_t alignUp(uint64_t V, uint64_t A) {
   return (V + A - 1) & ~(A - 1);
 }
@@ -602,7 +612,7 @@ void FlatBinary::writeBin(raw_ostream &OS) {
       continue;
     // write_zeros takes an unsigned count: write a gap of 4 GiB or more in
     // parts.
-    for (uint64_t Gap = S->Start - Addr; Gap;) {
+    for (uint64_t Gap = binGap(S->Start, Addr); Gap;) {
       unsigned N = unsigned(std::min<uint64_t>(Gap, 1u << 30));
       OS.write_zeros(N);
       Gap -= N;
@@ -883,6 +893,25 @@ bool FlatBinary::run(StringRef Object, raw_ostream &Out) {
   }
   if (!layout() || HadError)
     return false;
+  // A start address far from the others would ask for a file that fills
+  // the disk.
+  if (Opts.Format == "bin") {
+    uint64_t Size = 0, Addr = Origin;
+    for (Section *S = Sections; S; S = S->Next) {
+      if (!(S->Flags & TYPE_PROGBITS) || S->Length == 0)
+        continue;
+      uint64_t Gap = binGap(S->Start, Addr);
+      if (Gap > MaxBinSize || Size + Gap > MaxBinSize)
+        Size = MaxBinSize + 1;
+      else
+        Size += Gap + S->Contents.size();
+      Addr = S->Start + S->Length;
+    }
+    if (Size > MaxBinSize) {
+      error("output file would be larger than 1 TiB");
+      return false;
+    }
+  }
   if (Opts.Format == "ith")
     writeIth(Out);
   else if (Opts.Format == "srec")
