@@ -117,11 +117,12 @@ foreach(t IN LISTS PORTABLE_MSVC_TARGETS)
     # 改成 /MT 或 /Zl，flang-rt 自己建 /MT、/MTd、/MD、/MDd 四種。
     set(RUNTIMES_${t}_CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "" FORCE)
     if("libcxx" IN_LIST _rt)
-      # 主建置的 libc++ 只建 c++.dll（/MD）。/MD 的靜態 libc++.lib 用在 /MT
-      # 程式會把兩套 CRT 一起連進來，所以不建；/MT 程式改用下面的 mt
-      # multilib：lib/<triple>/mt/libc++.lib（/MT 靜態）。
+      # libc++ 三種：主建置 c++.dll 與 lib/<triple>/libc++.lib（皆 /MD，只給
+      # /MD 程式用），以及 mt multilib 的 lib/<triple>/mt/libc++.lib（/MT 靜態）。
+      # 主建置同時有 DLL 與靜態庫，__config_site 預設 dllimport；/MD 程式連結
+      # 靜態 libc++.lib 時要加 -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS。
       set(RUNTIMES_${t}_LIBCXX_ENABLE_SHARED ON CACHE BOOL "" FORCE)
-      set(RUNTIMES_${t}_LIBCXX_ENABLE_STATIC OFF CACHE BOOL "" FORCE)
+      set(RUNTIMES_${t}_LIBCXX_ENABLE_STATIC ON CACHE BOOL "" FORCE)
       list(APPEND _mt_targets ${t})
       set(RUNTIMES_${t}+mt_LLVM_ENABLE_RUNTIMES "libcxx" CACHE STRING "" FORCE)
       set(RUNTIMES_${t}+mt_CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "" FORCE)

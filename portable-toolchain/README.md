@@ -178,7 +178,7 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
 - 可用 `-DPORTABLE_MSVC_TARGETS=...`、`-DPORTABLE_GPU_TARGETS=...`（空字串為關閉）、`-DPORTABLE_GPU_FLANG_RT=OFF`、`-DPORTABLE_MSVC_SYSROOT=<dir>` 調整。這些 `-D` 必須寫在 `-C build_llvm_full.cmake` **之前**，cmake 依序處理參數，寫在後面時快取腳本已用預設值算完。
 - 安裝配置一律分目標目錄（`LLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON`）：
   - compiler-rt：`lib\clang\<ver>\lib\<triple>\clang_rt.*.lib`（含 ASan DLL）。clang 依 `--target` 的完整 triple 找這個目錄，指定其他架構時請寫成 `--target=aarch64-pc-windows-msvc` 這種含 `pc` 的形式；`-rtlib=compiler-rt` 會連結 `clang_rt.builtins.lib`。
-  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。/MT 用的靜態 libc++ 在 `lib\<triple>\mt`（見下方 CRT 相容性）。
+  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。/MD 用的靜態 libc++ 也在 `lib\<triple>`，/MT 用的在 `lib\<triple>\mt`（見下方 CRT 相容性）。
   - DLL：x86_64 的 `libomp.dll`、`c++.dll` 在 `bin`，其他架構在 `bin\<triple>`。
   - libc++ 標頭：`include\c++\v1` 與各目標的 `include\<triple>\c++\v1`（`__config_site`）。MSVC 與直接編譯 GPU 目標時，clang 不會自動加入，需自行寫 `-nostdinc++ -isystem <prefix>\include\<triple>\c++\v1 -isystem <prefix>\include\c++\v1`。GPU 的 LLVM libc 標頭在 `include\<triple>`，會自動加入。
 - GPU 目標的子建置以 `CMAKE_SYSTEM_NAME=Linux` 設定，產出與上游相同的 `.a`/`.o` 檔名。NVPTX 連結成可執行檔需要 CUDA 的 `nvlink`/`ptxas`（`sysroot\cuda`），編譯成 bitcode 則不需要。上游 offload 在 Windows 只有 Level Zero 外掛，沒有 CUDA/AMDGPU 外掛，因此 Windows 主機上無法直接執行 OpenMP offload 程式；裝置端程式庫仍可用於 HIP/CUDA 與交叉編譯。
@@ -195,13 +195,14 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
 | OpenMP（`libomp.dll`） | /MD DLL，只有 C API | 可 | 可 | 可 | 可 |
 | flang-rt | 上游四種 CRT 各一份，driver 自動選 | 可 | 可 | 可 | 可 |
 | libc++ `c++.dll`（`lib\<triple>\c++.lib`） | /MD DLL | 不建議 | 否 | 可 | 不建議 |
+| libc++ 靜態（`lib\<triple>\libc++.lib`） | /MD 靜態 | 否 | 否 | 可 | 不建議 |
 | libc++ 靜態（`lib\<triple>\mt\libc++.lib`） | /MT 靜態，`mt` multilib | 可 | 不建議 | 否 | 否 |
 | ASan（`clang_rt.asan_dynamic.dll` + thunk） | /MT、`/Zl`，依 CRT 選 thunk | 可 | 否（上游限制，會報錯） | 可 | 否（會報錯） |
 | UBSan standalone | `/Zl` | 可 | 可 | 可 | 可 |
 | profile、fuzzer | 上游強制 /MT，未加 `/Zl` | 可 | 不建議 | 不建議 | 不建議 |
 
 - 「不建議」：可以連結，但會把兩套 CRT 一起連進來（lld-link 不會像 MSVC link 一樣發出 LNK4098），或 exe 與 DLL 各用一個 heap，跨邊界釋放記憶體會出錯。
-- libc++：/MD 程式連結 `c++.lib` 並附上 `c++.dll`；/MT 程式加 `-fmultilib-flag=mt`（clang-cl 寫 `/clang:-fmultilib-flag=mt`）或 `/libpath:<prefix>\lib\<triple>\mt`，連結 `libc++.lib`，標頭的 `__config_site` 用 `include\<triple>\mt\c++\v1`。/MD 的靜態 `libc++.lib` 不再建置：它以 `_DLL` 編譯、帶 `/DEFAULTLIB:msvcrt`，用在 /MT 程式會混用兩套 CRT（fat LTO 的 bitcode 也記錄同樣的 dependent-lib）。
+- libc++ 共三份：/MD 程式連結 `c++.lib` 並附上 `c++.dll`；/MD 程式要靜態連結時連結 `lib\<triple>\libc++.lib`，並加 `-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS`（標頭預設為 DLL 的 dllimport，主建置同時有 DLL 與靜態庫，`__config_site` 只能有一種預設）；/MT 程式加 `-fmultilib-flag=mt`（clang-cl 寫 `/clang:-fmultilib-flag=mt`）或 `/libpath:<prefix>\lib\<triple>\mt`，連結 `libc++.lib`，標頭的 `__config_site` 用 `include\<triple>\mt\c++\v1`（該份已預設關閉 dllimport，不必加巨集）。兩份靜態 `libc++.lib` 檔名相同、CRT 不同：`lib\<triple>\libc++.lib` 以 `_DLL` 編譯、帶 `/DEFAULTLIB:msvcrt`，不可用在 /MT 程式，否則會混用兩套 CRT（fat LTO 的 bitcode 也記錄同樣的 dependent-lib）。
 - ASan：thunk 依最後一個 `/MD`、`/MDd`、`/MT`、`/MTd` 決定，`-fms-runtime-lib=` 優先，與編譯時的 CRT 一致；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`、`/MDd` 一樣會報錯。
 - `verify-runtimes.ps1` 會分別以 /MD 與 /MT 連結 libc++、OpenMP 與 ASan。
 

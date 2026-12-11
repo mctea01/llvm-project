@@ -111,6 +111,19 @@ foreach ($t in $msvc) {
             }
         }
     }
+    # libc++ /MD static: lib\<triple>\libc++.lib. The main __config_site
+    # defaults to dllimport, so turn the annotations off.
+    Step "$t libc++ /MD (libc++.lib)" {
+        $cfg = Join-Path $Prefix "include\$t\c++\v1"
+        Need $cfg
+        Need (Join-Path $libdir "libc++.lib")
+        if ($LASTEXITCODE -eq 0) {
+            clang++ --target=$t -fms-runtime-lib=dll -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS `
+                -nostdinc++ -isystem $cfg -isystem $inc `
+                -O2 cxx.cpp -L $libdir -llibc++ -o "cxx_mds_$tag.exe"
+            if ($? -and $run) { & ".\cxx_mds_$tag.exe" }
+        }
+    }
     # libc++ /MT: the static libc++.lib of the "mt" multilib.
     Step "$t libc++ /MT (mt\libc++.lib)" {
         $cfg = Join-Path $Prefix "include\$t\mt\c++\v1"
