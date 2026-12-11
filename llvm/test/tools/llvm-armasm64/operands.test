@@ -1,6 +1,5 @@
 ## SIMD registers with an arrangement, RN names in any register operand, and
-## EQU constants that an operand uses before their definition. None of them
-## may become a :lo12: symbol reference.
+## EQU constants. None of them may become a :lo12: symbol reference.
 
 # RUN: rm -rf %t && mkdir %t && cd %t
 # RUN: llvm-armasm64 -nologo %S/Inputs/operands.asm -o operands.obj
@@ -32,3 +31,10 @@
 # RUN:   | FileCheck %s --check-prefix=LIMITS -DFILE=%S/Inputs/limits.asm
 # LIMITS: [[FILE]](1) : error: AREA ALIGN must be between 0 and 13
 # LIMITS: [[FILE]](2) : error: ALIGN value must be at most 8192
+
+## armasm64 rejects a constant that is used before its EQU.
+# RUN: not llvm-armasm64 -nologo %S/Inputs/forward.asm -o forward.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=FORWARD -DFILE=%S/Inputs/forward.asm
+# FORWARD: [[FILE]](2) : error: 'OFF' is used before its EQU definition
+# FORWARD: [[FILE]](3) : error: 'OFF' is used before its EQU definition
+# FORWARD-NOT: error

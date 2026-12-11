@@ -254,8 +254,9 @@ struct Translator::Impl {
   StringMap<int64_t> Consts;
   StringSet<> KnownSyms;
   StringSet<> RegAliases; // names given by RN, DN, QN and SN, lower case
-  // The EQU constants of a first pass over the source. armasm64 assembles
-  // in two passes, so an operand may use a constant defined further down.
+  // The EQU constants of a first pass over the source. armasm64 rejects an
+  // operand that uses a constant defined further down; with these the error
+  // names the constant instead of leaving a reference to an unknown symbol.
   StringMap<int64_t> ForwardConsts;
   StringSet<> UsedNames; // names written to the output as symbols
   StringSet<> Imported;  // names declared with IMPORT or EXTERN
@@ -1818,6 +1819,10 @@ struct Translator::Impl {
         } else if (C != Consts.end()) {
           R += std::to_string(C->second);
         } else if (FC != ForwardConsts.end()) {
+          // armasm64 rejects a constant that is used before its EQU (A2061,
+          // A2248), so report it. The value is still used, so no reference
+          // to an undefined symbol follows from it.
+          error("'" + Tok + "' is used before its EQU definition");
           R += std::to_string(FC->second);
         } else {
           noteUse(Tok);
@@ -2988,7 +2993,7 @@ Translator::~Translator() = default;
 
 bool Translator::run(StringRef FileName, StringRef Contents, std::string &Out) {
   // A first pass, with no diagnostics and no output, finds the EQU
-  // constants that operands may use before their definition.
+  // constants, so that a use before the definition can be reported.
   TranslatorOptions First = P->Opts;
   First.CodeView = First.CodeViewObjInfo = First.Listing = false;
   Impl Pass1(std::move(First), [](const Diagnostic &) {});
