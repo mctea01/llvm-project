@@ -150,6 +150,8 @@ private:
   SMLoc CurLoc;
   bool HadError = false;
   unsigned ExpansionDepth = 0;
+  // The largest %rep count, as NASM's "--limit-rep" and "%pragma limit rep".
+  uint64_t RepLimit = 1000000;
 
   bool isActive() const { return Conds.empty() || Conds.back().Active; }
   void error(const Twine &Msg);

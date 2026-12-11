@@ -964,6 +964,10 @@ public:
       Err = Msg.str();
     return true;
   }
+  // NASM stops at 8192 operators and parentheses in one expression; this
+  // also bounds the recursion.
+  unsigned Ops = 0;
+  bool countOp() { return ++Ops >= 8192 && fail("expression too long"); }
 
   bool parse(int64_t &V) {
     if (parseTernary(V))
@@ -1015,6 +1019,8 @@ public:
       if (Prec == 0 || Prec <= MinPrec)
         break;
       ++Pos;
+      if (countOp())
+        return true;
       int64_t R;
       if (parseBinary(Prec, R))
         return true;
@@ -1080,7 +1086,7 @@ public:
     if (T.Kind == NasmPreprocessor::TK_Op) {
       if (T.Text == "-" || T.Text == "+" || T.Text == "~" || T.Text == "!") {
         ++Pos;
-        if (parseUnary(V))
+        if (countOp() || parseUnary(V))
           return true;
         if (T.Text == "-")
           V = int64_t(0 - uint64_t(V));
@@ -1092,7 +1098,7 @@ public:
       }
       if (T.Text == "(") {
         ++Pos;
-        if (parseTernary(V))
+        if (countOp() || parseTernary(V))
           return true;
         if (!isOp(")"))
           return fail("expected `)'");
@@ -2058,7 +2064,7 @@ bool NasmPreprocessor::expandFunction(StringRef Name,
                        .Case("lines", 2000000000)
                        .Case("params", 16383)
                        .Default(0);
-    uint64_t V = Def;
+    uint64_t V = N == "rep" ? RepLimit : Def;
     if (Def && StringRef(Which).equals_insensitive("maximum"))
       V = N == "params" ? 1073741823 : Unlimited;
     Out.push_back({TK_Number, std::to_string(V)});
@@ -2703,6 +2709,11 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
       error("negative `%rep' count");
       return true;
     }
+    if (uint64_t(Count) > RepLimit) {
+      error("`%rep' count " + Twine(Count) + " exceeds limit (currently " +
+            Twine(RepLimit) + ")");
+      return true;
+    }
     if (Count == 0 || Rep->Lines.empty())
       return true;
     Rep->RepLeft = Count;
@@ -2776,6 +2787,22 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
   if (D == "%pragma") {
     // Pragmas go to the assembler as "[pragma ...]"; it handles the ones it
     // knows and ignores the others, as NASM does.
+    // "%pragma limit rep N" changes the %rep limit here.
+    std::vector<Token> W;
+    for (const Token &T : Args)
+      if (T.Kind != TK_Space)
+        W.push_back(T);
+    if (isActive() && W.size() >= 3 &&
+        StringRef(W[0].Text).equals_insensitive("limit") &&
+        StringRef(W[1].Text).equals_insensitive("rep")) {
+      std::vector<Token> Expr(W.begin() + 2, W.end());
+      int64_t N;
+      if (Expr.size() == 1 &&
+          StringRef(Expr[0].Text).equals_insensitive("unlimited"))
+        RepLimit = (uint64_t(1) << 62) - 1;
+      else if (!expandLine(Expr) && !evaluate(Expr, N) && N >= 0)
+        RepLimit = N;
+    }
     if (isActive()) {
       Out += "[pragma " + StringRef(join(Toks, 1)).trim().str() + "]\n";
       LineMap.push_back(CurLoc);

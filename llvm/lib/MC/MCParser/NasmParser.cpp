@@ -17,6 +17,7 @@
 #include "NasmSupport.h"
 #include "llvm/ADT/APFloat.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -195,6 +196,7 @@ class NasmParser : public MCAsmParser {
   bool PendingAddrPrefix = false;
   unsigned PendingOpSize = 0;
   SmallVector<uint8_t, 4> PendingPrefixBytes;
+  bool PendingBnd = false;
   // The FLOAT directive: rounding mode and denormals-are-zero.
   RoundingMode FloatRound = RoundingMode::NearestTiesToEven;
   bool FloatDaz = false;
@@ -250,7 +252,9 @@ public:
   void takeNasmPrefixBytes(SmallVectorImpl<uint8_t> &Bytes) override {
     Bytes.append(PendingPrefixBytes.begin(), PendingPrefixBytes.end());
     PendingPrefixBytes.clear();
+    PendingBnd = false;
   }
+  bool hasNasmBndPrefix() const override { return PendingBnd; }
   bool takeNasmAddressSizePrefix() override {
     bool P = PendingAddrPrefix;
     PendingAddrPrefix = false;
@@ -316,6 +320,8 @@ private:
   // Expressions.
   bool parseBinary(int MinPrec, const MCExpr *&Res, SMLoc &EndLoc);
   bool parseUnary(const MCExpr *&Res, SMLoc &EndLoc);
+  bool countExprOp(SMLoc Loc);
+  unsigned ExprOps = 0, ExprNest = 0;
   bool parseFloatConstant(unsigned Size, APInt &Bits,
                           const fltSemantics *Sem = nullptr);
   bool parseFloatFunction(StringRef Name, const MCExpr *&Res, SMLoc &EndLoc);
@@ -803,8 +809,18 @@ const MCExpr *NasmParser::foldBinary(StringRef Op, const MCExpr *L,
   return MCBinaryExpr::createSub(L, MCBinaryExpr::createMul(Quot, R, C), C);
 }
 
+bool NasmParser::countExprOp(SMLoc Loc) {
+  // NASM stops at 8192 operators and parentheses in one expression; this
+  // also bounds the recursion.
+  return ++ExprOps >= 8192 && Error(Loc, "expression too long");
+}
+
 bool NasmParser::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
   SMLoc Loc = getTok().getLoc();
+  if (ExprNest == 0)
+    ExprOps = 0;
+  ++ExprNest;
+  auto Leave = make_scope_exit([&] { --ExprNest; });
   if (parseBinary(0, Res, EndLoc))
     return true;
   if (getTok().isNot(AsmToken::Question))
@@ -839,7 +855,7 @@ bool NasmParser::parseBinary(int MinPrec, const MCExpr *&Res, SMLoc &EndLoc) {
     SMLoc OpLoc = T.getLoc();
     Lex();
     const MCExpr *RHS;
-    if (parseBinary(Prec, RHS, EndLoc))
+    if (countExprOp(OpLoc) || parseBinary(Prec, RHS, EndLoc))
       return true;
     Res = foldBinary(Op, Res, RHS, OpLoc);
   }
@@ -853,8 +869,9 @@ bool NasmParser::parseUnary(const MCExpr *&Res, SMLoc &EndLoc) {
   case AsmToken::Tilde:
   case AsmToken::Exclaim: {
     AsmToken::TokenKind K = getTok().getKind();
+    SMLoc OpLoc = getTok().getLoc();
     Lex();
-    if (parseUnary(Res, EndLoc))
+    if (countExprOp(OpLoc) || parseUnary(Res, EndLoc))
       return true;
     int64_t V;
     bool Abs = Res->evaluateAsAbsolute(V);
@@ -1402,7 +1419,7 @@ bool NasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
 }
 
 bool NasmParser::parseParenExpression(const MCExpr *&Res, SMLoc &EndLoc) {
-  if (parseExpression(Res, EndLoc))
+  if (countExprOp(getTok().getLoc()) || parseExpression(Res, EndLoc))
     return true;
   EndLoc = getTok().getEndLoc();
   return parseToken(AsmToken::RParen, "expected `)' in expression");
@@ -1788,7 +1805,7 @@ bool NasmParser::parseInstructionStatement() {
                            .Case("lock", 0xf0)
                            .Cases({"rep", "repe", "repz"}, 0xf3)
                            .Cases({"repne", "repnz"}, 0xf2)
-                           .Case("xacquire", 0xf2)
+                           .Cases({"xacquire", "bnd"}, 0xf2)
                            .Case("xrelease", 0xf3)
                            .Case("es", 0x26)
                            .Case("cs", 0x2e)
@@ -1803,6 +1820,7 @@ bool NasmParser::parseInstructionStatement() {
   if (PrefixByte || SizePrefix) {
     if (PrefixByte) {
       PendingPrefixBytes.push_back(PrefixByte);
+      PendingBnd |= Opcode == "bnd";
     } else {
       unsigned Size = std::stoi(Opcode.substr(1));
       if (Size == 64 && CurBits != 64)
@@ -1835,6 +1853,7 @@ bool NasmParser::parseInstructionStatement() {
       PendingAddrPrefix = false;
       PendingOpSize = 0;
       PendingPrefixBytes.clear();
+      PendingBnd = false;
       Lex();
       return false;
     }
@@ -1842,6 +1861,7 @@ bool NasmParser::parseInstructionStatement() {
       PendingAddrPrefix = false;
       PendingOpSize = 0;
       PendingPrefixBytes.clear();
+      PendingBnd = false;
       return TokError("instruction expected after prefix");
     }
     return parseInstructionStatement();
@@ -1867,6 +1887,7 @@ bool NasmParser::parseInstructionStatement() {
     PendingAddrPrefix = false;
     PendingOpSize = 0;
     PendingPrefixBytes.clear();
+    PendingBnd = false;
     return true;
   }
   if (PendingAddrPrefix) {
@@ -1881,6 +1902,7 @@ bool NasmParser::parseInstructionStatement() {
       IDLoc, Opc, Operands, Out, ErrorInfo, false);
   PendingOpSize = 0;
   PendingPrefixBytes.clear();
+  PendingBnd = false;
   if (MatchError)
     return true;
   // A prefix such as "lock" or a segment override parsed as a separate
@@ -2306,6 +2328,17 @@ bool NasmParser::parseDataItem(unsigned Size) {
   if (InAbsolute)
     return Error(Loc, "attempt to initialize memory in [ABSOLUTE] space");
   if (Size <= 8) {
+    // NASM warns about a constant that does not fit and keeps its low bytes.
+    int64_t V;
+    if (Size < 8 && E->evaluateAsAbsolute(V)) {
+      uint64_t Max = (uint64_t(1) << (Size * 8)) - 1;
+      if (V > int64_t(Max) || V < -int64_t(Max))
+        Warning(Loc, Twine(Size == 1   ? "byte"
+                           : Size == 2 ? "word"
+                                       : "dword") +
+                         " exceeds bounds");
+      E = MCConstantExpr::create(int64_t(uint64_t(V) & Max), getContext());
+    }
     Out.emitValue(E, Size, Loc);
     return false;
   }
@@ -2404,7 +2437,7 @@ bool NasmParser::parseTimes(SMLoc Loc) {
     // "times ((last_branch_adr-$)>>31)+1 rep".
     int OneByte = StringSwitch<int>(L)
                       .Cases({"rep", "repe", "repz", "xrelease"}, 0xf3)
-                      .Cases({"repne", "repnz", "xacquire"}, 0xf2)
+                      .Cases({"repne", "repnz", "xacquire", "bnd"}, 0xf2)
                       .Case("lock", 0xf0)
                       .Case("nop", 0x90)
                       .Cases({"int3", "int03"}, 0xcc)

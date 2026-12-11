@@ -142,6 +142,11 @@ class X86AsmParser : public MCTargetAsmParser {
   unsigned NasmOpSize = 0;
   // NasmOpSize comes from a sized mnemonic such as RETD, not O16/O32/O64.
   bool NasmSizedMnemonic = false;
+  // NASM instructions that LLVM lacks (UD0, INT1, HINT_NOPn) are assembled
+  // as an instruction of the same shape, then given this opcode byte and
+  // ModRM reg field; -1 when unused.
+  int NasmOpcodeByte = -1;
+  int NasmModRMReg = -1;
   // NASM: the lower-case mnemonic after a pseudo prefix such as {nf}.
   std::string NasmMnemonic;
   // NASM {zu}, and the SETZUcc mnemonic of "setb eax".
@@ -3664,6 +3669,8 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
     } else if (L == "strict") {
       Strict = true;
     } else if (L == "short") {
+      if (Name.equals_insensitive("jmp") && Parser.hasNasmBndPrefix())
+        return TokError("bnd prefix is not allowed");
       if (isNasmBranch(Name))
         NasmShortBranch = true;
     } else if (L == "near") {
@@ -3809,6 +3816,10 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       NasmOpSize = Size;
     if (Strict && !NasmShortBranch)
       ForcedDispEncoding = DispEncoding_Disp32;
+    // A number is an address, not a displacement: keep LOOP and JCXZ from
+    // taking it for one that must fit in a byte.
+    if (isa<MCConstantExpr>(Val))
+      Val = MCUnaryExpr::createPlus(Val, getContext());
     Operands.push_back(X86Operand::CreateMem(
         getPointerWidth(), Val, Start, End, /*Size=*/0, /*SymName=*/StringRef(),
         /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
@@ -3837,15 +3848,21 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   bool RegDest = false;
   if (Operands.size() >= 2) {
     X86Operand &Prev = static_cast<X86Operand &>(*Operands.back());
+    // In "imul ecx, [eax], byte 0x48" the register sets the operand size;
+    // the immediate's size only picks its encoding.
+    X86Operand *SizeFrom = &Prev;
+    if (Operands.size() >= 3 && Prev.isMem() && Prev.Mem.Size == 0 &&
+        static_cast<X86Operand &>(*Operands[1]).isReg())
+      SizeFrom = &static_cast<X86Operand &>(*Operands[1]);
     // "mov [rax], dword 1": an immediate size gives an unsized memory
     // operand its size.
-    if (Size && Prev.isMem() && Prev.Mem.Size == 0)
+    else if (Size && Prev.isMem() && Prev.Mem.Size == 0)
       Prev.Mem.Size = Size;
-    if (Prev.isMem()) {
-      DestSize = Prev.Mem.Size;
-    } else if (Prev.isReg()) {
-      RegDest = true;
-      MCRegister R = Prev.getReg();
+    if (SizeFrom->isMem()) {
+      DestSize = SizeFrom->Mem.Size;
+    } else if (SizeFrom->isReg()) {
+      RegDest = SizeFrom == &Prev;
+      MCRegister R = SizeFrom->getReg();
       if (getX86MCRegisterClass(X86::GR8RegClassID).contains(R))
         DestSize = 8;
       else if (getX86MCRegisterClass(X86::GR16RegClassID).contains(R))
@@ -4364,6 +4381,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmStrictQword = false;
   NasmOpSize = Parser.takeNasmOpSize();
   NasmSizedMnemonic = false;
+  NasmOpcodeByte = NasmModRMReg = -1;
   NasmZU = false;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
@@ -4491,6 +4509,29 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
         {"enterw", "enter", 16},  {"enterd", "enter", 32},
         {"enterq", "enter", 64},
     };
+    // JCXZ needs a 16-bit address size, which 64-bit mode does not have.
+    if (is64BitMode() && Name.equals_insensitive("jcxz"))
+      return Error(NameLoc, "invalid operand sizes for instruction");
+    // UD0 is 0F FF, with or without operands, as UD1 (0F B9 /r) or UD2
+    // (0F 0B); INT1 is F1, as INT3 (CC); HINT_NOPn is 0F 18+n/8 /(n%8), as
+    // NOP r/m (0F 1F /0).
+    unsigned HintNop;
+    if (Name.equals_insensitive("ud0")) {
+      Name = PatchedName =
+          getLexer().is(AsmToken::EndOfStatement) ? "ud2" : "ud1";
+      NasmOpcodeByte = 0xff;
+    } else if (Name.equals_insensitive("int1") ||
+               Name.equals_insensitive("icebp")) {
+      Name = PatchedName = "int3";
+      NasmOpcodeByte = 0xf1;
+    } else if (Name.size() > 8 &&
+               Name.substr(0, 8).equals_insensitive("hint_nop") &&
+               !Name.substr(8).getAsInteger(10, HintNop) && HintNop < 64 &&
+               (Name.size() == 9 || Name[8] != '0')) {
+      Name = PatchedName = "nop";
+      NasmOpcodeByte = 0x18 + HintNop / 8;
+      NasmModRMReg = HintNop % 8;
+    }
     for (const auto &E : Sized)
       if (Name.equals_insensitive(E.Name)) {
         Name = PatchedName = E.Base;
@@ -4514,6 +4555,9 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
             : NextTok == "short") {
       SMLoc NameEndLoc =
           NameLoc.getFromPointer(NameLoc.getPointer() + Name.size());
+      if (Parser.isParsingNasm() && PatchedName.equals_insensitive("jmp") &&
+          Parser.hasNasmBndPrefix())
+        return TokError("bnd prefix is not allowed");
       // Eat the short keyword.
       Parser.Lex();
       NasmShortBranch = Parser.isParsingNasm();
@@ -5194,6 +5238,12 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
       return true;
     }
   }
+  // NASM keeps a BND JMP in its near form: BND applies to near branches.
+  if (getParser().isParsingNasm() && Inst.getOpcode() == X86::JMP_1 &&
+      !NasmShortBranch && getParser().hasNasmBndPrefix()) {
+    Inst.setOpcode(is16BitMode() ? X86::JMP_2 : X86::JMP_4);
+    return true;
+  }
   if (getParser().isParsingNasm() && is16BitMode() && NasmOpSize == 32 &&
       Inst.getOpcode() == X86::CALLpcrel16) {
     Inst.setOpcode(X86::CALLpcrel32);
@@ -5631,11 +5681,40 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     applyLVICFIMitigation(Inst, Out);
 
   if (getParser().isParsingNasm()) {
+    // NASM warns about an immediate that does not fit; the encoder keeps
+    // its low bytes.
+    auto CheckImm = [&](unsigned Idx, unsigned Bytes) {
+      if (Idx >= Inst.getNumOperands() || !Inst.getOperand(Idx).isImm())
+        return;
+      int64_t V = Inst.getOperand(Idx).getImm();
+      int64_t Max = int64_t((uint64_t(1) << (Bytes * 8)) - 1);
+      if (V > Max || V < -Max)
+        Warning(Inst.getLoc(), Twine(Bytes == 1   ? "byte"
+                                     : Bytes == 2 ? "word"
+                                                  : "dword") +
+                                   " exceeds bounds");
+    };
+    uint64_t TS = MII.get(Inst.getOpcode()).TSFlags;
+    uint64_t ImmT = TS & X86II::ImmMask;
+    switch (Inst.getOpcode()) {
+    case X86::FARJMP16i:
+    case X86::FARCALL16i:
+    case X86::FARJMP32i:
+    case X86::FARCALL32i:
+      // Offset, then segment.
+      CheckImm(0, X86II::getSizeOfImm(TS));
+      CheckImm(1, 2);
+      break;
+    default:
+      if (ImmT == X86II::Imm8 || ImmT == X86II::Imm16 || ImmT == X86II::Imm32)
+        CheckImm(Inst.getNumOperands() - 1, X86II::getSizeOfImm(TS));
+    }
     SmallVector<uint8_t, 4> Pre;
     getParser().takeNasmPrefixBytes(Pre);
     unsigned OpSize = NasmOpSize;
     NasmOpSize = 0;
-    if ((OpSize || !Pre.empty()) && emitNasmPrefixed(Inst, Out, Pre, OpSize))
+    if ((OpSize || !Pre.empty() || NasmOpcodeByte >= 0) &&
+        emitNasmPrefixed(Inst, Out, Pre, OpSize))
       return;
   }
   if (NasmShortBranch && Out.getAssemblerPtr() &&
@@ -5648,7 +5727,11 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     uint8_t Op = Inst.getOpcode() == X86::JMP_1
                      ? 0xEB
                      : 0x70 + static_cast<uint8_t>(Inst.getOperand(1).getImm());
-    const MCExpr *Disp = Inst.getOperand(0).getExpr();
+    // A numeric target ("jmp short 0x10") is an immediate operand.
+    const MCOperand &Target = Inst.getOperand(0);
+    const MCExpr *Disp =
+        Target.isImm() ? MCConstantExpr::create(Target.getImm(), getContext())
+                       : Target.getExpr();
     OS.visitUsedExpr(*Disp);
     OS.ensureHeadroom(2);
     OS.appendContents(1, Op);
@@ -5788,6 +5871,11 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
       });
       Inst.setFlags(Flags);
     }
+    if (NasmOpcodeByte >= 0) {
+      NasmOpcodeByte = NasmModRMReg = -1;
+      return Error(Inst.getLoc(), "instruction is only supported in object "
+                                  "output");
+    }
     sortNasmPrefixes(Pre);
     for (uint8_t B : Pre)
       Out.emitIntValue(B, 1);
@@ -5834,6 +5922,19 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
     } else if (WantW) {
       Rest.insert(Rest.begin(), char(0x48));
     }
+  }
+
+  if (NasmOpcodeByte >= 0) {
+    size_t O = 0;
+    if (O < Rest.size() && Mode == 64 && (uint8_t(Rest[O]) & 0xf0) == 0x40)
+      ++O;
+    if (O < Rest.size() && uint8_t(Rest[O]) == 0x0f)
+      ++O;
+    if (O < Rest.size())
+      Rest[O] = char(NasmOpcodeByte);
+    if (NasmModRMReg >= 0 && O + 1 < Rest.size())
+      Rest[O + 1] = char((uint8_t(Rest[O + 1]) & 0xc7) | (NasmModRMReg << 3));
+    NasmOpcodeByte = NasmModRMReg = -1;
   }
 
   int64_t Shift = int64_t(P.size()) + int64_t(Rest.size()) -

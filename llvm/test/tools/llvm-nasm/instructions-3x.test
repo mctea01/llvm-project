@@ -1,0 +1,48 @@
+## Instructions and prefixes that the LLVM tables lack: BND, UD0, INT1/ICEBP
+## and HINT_NOPn, and IMUL with a byte immediate on a memory operand. The
+## bytes and messages match NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/instr.asm -o %t/instr.bin
+# RUN: od -An -tx1 -v %t/instr.bin | FileCheck %s
+# CHECK:      f2 e9 fc ff f2 e8 f8 ff f2 0f 86 f3 ff f2 c3 f2
+# CHECK-NEXT: ff 27 f2 eb eb f2 74 e8 0f ff 0f ff 07 f1 f1 0f
+# CHECK-NEXT: 1e f8 0f 18 07 66 0f 18 f8 6b 00 fd 6b 03 05 69
+# CHECK-NEXT: 03 e8 03 00 00 f2 e9 fa ff ff ff 45 0f ff 4a 08
+# CHECK-NEXT: 49 0f 19 e1 48 0f 1d 00 48 6b 03 07
+
+## NASM 3 keeps BND JMP near and refuses BND on JMP SHORT.
+# RUN: not llvm-nasm -f bin %t/err.asm -o %t/err.bin 2>&1 | FileCheck %s --check-prefix=ERR
+# ERR: err.asm:2: error: bnd prefix is not allowed
+
+#--- instr.asm
+bits 16
+L16:
+  bnd jmp L16
+  bnd call L16
+  bnd jna near L16
+  bnd ret
+  bnd jmp [bx]
+  repne jmp L16
+  bnd jz L16
+  ud0
+  ud0 ax,[bx]
+  int1
+  icebp
+  hint_nop55 ax
+  hint_nop0 word [bx]
+  hint_nop7 eax
+  imul ax,[bx+si],-3
+bits 32
+  imul eax,[ebx],5
+  imul eax,[ebx],1000
+bits 64
+L64:
+  bnd jmp L64
+  ud0 r9d,[r10+8]
+  hint_nop12 r9
+  hint_nop40 qword [rax]
+  imul rax,[rbx],7
+#--- err.asm
+L:
+  bnd jmp short L

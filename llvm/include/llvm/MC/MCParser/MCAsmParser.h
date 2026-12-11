@@ -251,6 +251,10 @@ public:
   /// can merge them with the instruction's own prefixes.
   virtual void takeNasmPrefixBytes(SmallVectorImpl<uint8_t> &Bytes) {}
 
+  /// NASM: whether a BND prefix was written before the instruction being
+  /// parsed. NASM keeps a BND JMP in its near form.
+  virtual bool hasNasmBndPrefix() const { return false; }
+
   /// NASM: build "L Op R" with NASM operator semantics for an operand whose
   /// value is known only after layout (for example the unsigned "/" and "%").
   /// Returns null if this is not a NASM parser.

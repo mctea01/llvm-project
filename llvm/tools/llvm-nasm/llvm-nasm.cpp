@@ -172,7 +172,9 @@ void printNasmHelp(const Config &C) {
             "\"BITS nn\")\n"
             "  Accepted and ignored: -O..., -w+x/-w-x, -L..., -g, -F, -l, "
             "-t, -a,\n"
-            "    --no-line, --reproducible, --limit-*, --info, --debug\n"
+            "    --no-line, --reproducible, --limit-* (except --limit-rep), "
+            "--info,\n"
+            "    --debug\n"
             "  llvm-nasm writes object files with LLVM's object writers; "
             "the formats\n"
             "  aout, aoutb, as86, coff, obj, obj2, ieee and dbg are not "
@@ -352,7 +354,9 @@ bool parseNasmArgs(ArrayRef<std::string> Args, Config &C, bool &Exit) {
         LongParam();
         optionError(C, "option `--" + Name + "' is not supported by llvm-nasm");
       } else if (Name.starts_with("limit-")) {
-        LongParam();
+        // The %rep limit is kept; NASM's other limits are not.
+        if (auto P = LongParam(); P && Name == "limit-rep")
+          C.ParserOptions.push_back("--before=%pragma limit rep " + *P);
       } else if (Name == "no-line" || Name == "reproducible" ||
                  Name == "info" || Name == "debug") {
         // Nothing to do.

@@ -1,0 +1,33 @@
+## A constant that does not fit its data item, immediate or far pointer gives
+## NASM 3.02's warning and keeps its low bytes.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/data.asm -o %t/data.bin 2>&1 | FileCheck %s --check-prefix=WARN --implicit-check-not=warning:
+# WARN:      data.asm:2: warning: word exceeds bounds
+# WARN-NEXT: data.asm:3: warning: byte exceeds bounds
+# WARN-NEXT: data.asm:5: warning: byte exceeds bounds
+# WARN-NEXT: data.asm:6: warning: dword exceeds bounds
+# WARN-NEXT: data.asm:8: warning: word exceeds bounds
+# WARN-NEXT: data.asm:9: warning: byte exceeds bounds
+# WARN-NEXT: data.asm:12: warning: word exceeds bounds
+# WARN-NEXT: data.asm:14: warning: word exceeds bounds
+# RUN: od -An -tx1 -v %t/data.bin | FileCheck %s
+# CHECK:      45 23 2c 01 00 89 67 45 23 ff ff ff ff 66 b8 45
+# CHECK-NEXT: 23 b0 2c b0 01 ea 45 23 01 00 10 00 ea 10 00 00
+# CHECK-NEXT: 00 45 23 ea 45 23 10 00
+
+#--- data.asm
+bits 32
+  dw 0x12345
+  db 300
+  db -255
+  db -256
+  dd 0x123456789
+  dd -1
+  mov ax,0x12345
+  mov al,300
+  mov al,-255
+  jmp 0x10:0x12345
+  jmp 0x12345:0x10
+bits 16
+  jmp 0x10:0x12345

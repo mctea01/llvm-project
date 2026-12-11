@@ -1,0 +1,40 @@
+## A number as a branch target is an absolute address, as in NASM. The bytes
+## match NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/branch.asm -o %t/branch.bin
+# RUN: od -An -tx1 -v %t/branch.bin | FileCheck %s --check-prefix=BIN
+# BIN:      eb 0e 74 0c e9 07 00 00 00 e8 12 00 00 00 e2 00
+# BIN-NEXT: e3 6e e9 fb fe e3 f9
+
+## In an object file the target is a relocation against no symbol.
+# RUN: llvm-nasm -f elf64 %t/elf.asm -o %t/elf.o
+# RUN: llvm-readobj -r %t/elf.o | FileCheck %s --check-prefix=ELF
+# ELF:      0x1 R_X86_64_PC8 - 0xF
+# ELF-NEXT: 0x3 R_X86_64_PC32 - 0xC
+# ELF-NEXT: 0x8 R_X86_64_PC8 - 0xF
+
+## JCXZ has no 64-bit form.
+# RUN: not llvm-nasm -f bin %t/jcxz.asm -o %t/jcxz.bin 2>&1 | FileCheck %s --check-prefix=JCXZ
+# JCXZ: jcxz.asm:2: error: invalid operand sizes for instruction
+
+#--- branch.asm
+bits 32
+org 0x100
+  jmp short 0x110
+  jz short 0x110
+  jmp 0x110
+  call 0x120
+  loop 0x110
+  jecxz 0x180
+bits 16
+  jmp 0x10
+  jcxz 0x110
+#--- elf.asm
+bits 64
+  jmp short 0x10
+  jmp 0x10
+  loop 0x10
+#--- jcxz.asm
+bits 64
+  jcxz 0x10

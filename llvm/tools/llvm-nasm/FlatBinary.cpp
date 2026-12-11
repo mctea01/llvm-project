@@ -286,7 +286,11 @@ bool FlatBinary::readObject(const ELF64LEObjectFile &Obj) {
       }
       symbol_iterator SymI = R.getSymbol();
       if (SymI == Obj.symbol_end()) {
-        error("relocation without a symbol in section " + T->Name);
+        // An absolute address, as the target of "jmp 0x10": NASM takes a
+        // number as an address, whatever the origin.
+        if (Offset + Size <= T->Contents.size())
+          T->Relocs.push_back(
+              {Offset, Size, PCRel, nullptr, false, uint64_t(Addend)});
         continue;
       }
       ELFSymbolRef Sym(*SymI);

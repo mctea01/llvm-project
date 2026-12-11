@@ -1,0 +1,43 @@
+## NASM 3.02's limits: a %rep count over the limit (1000000, or as set by
+## --limit-rep or "%pragma limit rep"), and 8192 operators and parentheses
+## in one expression.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: not llvm-nasm -f bin %t/rep.asm -o %t/rep.bin 2>&1 | FileCheck %s --check-prefix=REP
+# REP: rep.asm:1: error: `%rep' count 2000000 exceeds limit (currently 1000000)
+# RUN: not llvm-nasm -f bin --limit-rep 5 %t/small.asm -o %t/small.bin 2>&1 | FileCheck %s --check-prefix=OPT
+# RUN: not llvm-nasm -f bin --limit-rep=5 %t/small.asm -o %t/small.bin 2>&1 | FileCheck %s --check-prefix=OPT
+# OPT: small.asm:1: error: `%rep' count 6 exceeds limit (currently 5)
+# RUN: llvm-nasm -f bin --limit-rep 6 %t/small.asm -o %t/small.bin
+# RUN: not llvm-nasm -f bin %t/pragma.asm -o %t/pragma.bin 2>&1 | FileCheck %s --check-prefix=PRAGMA
+# PRAGMA: pragma.asm:3: error: `%rep' count 4 exceeds limit (currently 3)
+
+# RUN: %python -c "print('db ' + '(' * 8191 + '1' + ')' * 8191)" > %t/p8191.asm
+# RUN: llvm-nasm -f bin %t/p8191.asm -o %t/p.bin
+# RUN: %python -c "print('db ' + '(' * 8192 + '1' + ')' * 8192)" > %t/p8192.asm
+# RUN: not llvm-nasm -f bin %t/p8192.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=p8192.asm
+# RUN: %python -c "print('db ' + '(' * 200000 + '1' + ')' * 200000)" > %t/deep.asm
+# RUN: not llvm-nasm -f bin %t/deep.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=deep.asm
+# RUN: %python -c "print('db ' + '-' * 200000 + '1')" > %t/unary.asm
+# RUN: not llvm-nasm -f bin %t/unary.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=unary.asm
+# RUN: %python -c "print('db 0' + '+0' * 8192)" > %t/flat.asm
+# RUN: not llvm-nasm -f bin %t/flat.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=flat.asm
+# RUN: %python -c "print('%%if ' + '(' * 200000 + '1' + ')' * 200000); print('db 1'); print('%%endif')" > %t/if.asm
+# RUN: not llvm-nasm -f bin %t/if.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=if.asm
+# LONG: [[FILE]]:1: error: expression too long
+
+#--- rep.asm
+%rep 2000000
+nop
+%endrep
+#--- small.asm
+%rep 6
+nop
+%endrep
+#--- pragma.asm
+%pragma limit rep 3
+%rep 3
+%rep 4
+nop
+%endrep
+%endrep
