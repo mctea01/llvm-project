@@ -5416,8 +5416,9 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     return false;
   case X86::INT: {
     // Transforms "int $3" into "int3" as a size optimization.
-    // We can't write this as an InstAlias.
-    if (!Inst.getOperand(0).isImm() || Inst.getOperand(0).getImm() != 3)
+    // We can't write this as an InstAlias. NASM keeps "int 3" as CD 03.
+    if (getParser().isParsingNasm() || !Inst.getOperand(0).isImm() ||
+        Inst.getOperand(0).getImm() != 3)
       return false;
     Inst.clear();
     Inst.setOpcode(X86::INT3);

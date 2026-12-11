@@ -20,6 +20,11 @@
 # ERR-NEXT: err.asm:3: error: bnd prefix is not allowed
 # ERR-NEXT: err.asm:4: error: bnd prefix is not allowed
 
+## NASM keeps "int 3" as CD 03; only INT3 is CC.
+# RUN: llvm-nasm -f bin %t/int.asm -o %t/int.bin
+# RUN: od -An -tx1 -v %t/int.bin | FileCheck %s --check-prefix=INT
+# INT: cc cd 03 cd 03 cc cd 03 cd 03 cc cd 03 cd 03
+
 ## NEAR on a memory operand only names the jump kind; the displacement keeps
 ## its short form.
 # RUN: llvm-nasm -f bin %t/near.asm -o %t/near.bin
@@ -73,3 +78,17 @@ bits 64
   jmp near L
 L:
   call near L
+
+#--- int.asm
+bits 16
+  int3
+  int 3
+  int byte 3
+bits 32
+  int3
+  int 3
+  int byte 3
+bits 64
+  int3
+  int 3
+  int byte 3
