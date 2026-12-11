@@ -1,0 +1,35 @@
+# Newer MSVC versions describe UDTs with LF_STRUCTURE2 and friends. Check that
+# their type indices are remapped, that forward references resolve to the
+# full definition, and that the full definition is hashed by name like
+# LF_STRUCTURE.
+
+# RUN: sed -e 's/Kind:            LF_STRUCTURE$/Kind:            LF_STRUCTURE2/' \
+# RUN:   %S/pdb-symbol-types.yaml > %t.yaml
+# RUN: yaml2obj %t.yaml -o %t.obj
+# RUN: llvm-readobj --codeview %t.obj | FileCheck --check-prefix=OBJ %s
+# RUN: lld-link %t.obj -nodefaultlib -entry:main -debug -out:%t.exe -pdb:%t.pdb
+# RUN: llvm-pdbutil dump -types -type-extras %t.pdb | FileCheck %s
+
+# OBJ:      Struct2 (0x1005) {
+# OBJ-NEXT:   TypeLeafKind: LF_STRUCTURE2 (0x1609)
+# OBJ-NEXT:   MemberCount: 1
+# OBJ-NEXT:   Properties [ (0x200)
+# OBJ-NEXT:     HasUniqueName (0x200)
+# OBJ-NEXT:   ]
+# OBJ-NEXT:   FieldList: <field list> (0x1004)
+# OBJ-NEXT:   DerivedFrom: 0x0
+# OBJ-NEXT:   VShape: 0x0
+# OBJ-NEXT:   SizeOf: 4
+# OBJ-NEXT:   Name: Foo
+# OBJ-NEXT:   LinkageName: .?AUFoo@@
+
+# CHECK:      0x1002 | LF_STRUCTURE2 [size = 40, hash = {{.*}}] `Foo`
+# CHECK-NEXT:          unique name: `.?AUFoo@@`
+# CHECK-NEXT:          vtable: <no type>, base list: <no type>, field list: <no type>
+# CHECK-NEXT:          options: forward ref (-> 0x1004) | has unique name, sizeof 0
+# CHECK-NEXT: 0x1003 | LF_FIELDLIST [size = 16, hash = {{.*}}]
+# CHECK-NEXT:          - LF_MEMBER [name = `x`, Type = 0x0074 (int), offset = 0, attrs = public]
+# CHECK-NEXT: 0x1004 | LF_STRUCTURE2 [size = 40, hash = 0x5309] `Foo`
+# CHECK-NEXT:          unique name: `.?AUFoo@@`
+# CHECK-NEXT:          vtable: <no type>, base list: <no type>, field list: 0x1003
+# CHECK-NEXT:          options: has unique name, sizeof 4
