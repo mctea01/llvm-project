@@ -107,6 +107,44 @@ std::string quoteSym(StringRef Name) {
 }
 
 // Split on top-level commas, honoring strings, |symbols| and brackets.
+// A macro argument written as one quoted string is passed without its
+// quotes, with doubled quotes inside it reduced to one.
+std::string unquoteArg(StringRef A) {
+  if (A.size() < 2 || A.front() != '"' || A.back() != '"')
+    return A.str();
+  std::string R;
+  for (size_t I = 1; I + 1 < A.size(); ++I) {
+    if (A[I] == '"') {
+      if (I + 2 < A.size() && A[I + 1] == '"') {
+        R += '"';
+        ++I;
+        continue;
+      }
+      return A.str(); // not a single string literal
+    }
+    R += A[I];
+  }
+  return R;
+}
+
+// Register number for :RCONST:, or -1.
+int registerNumber(StringRef Name) {
+  std::string L = Name.lower();
+  StringRef R = L;
+  if (R == "fp")
+    return 29;
+  if (R == "lr")
+    return 30;
+  if (R == "sp" || R == "wsp" || R == "xzr" || R == "wzr")
+    return 31;
+  if (R.size() >= 2 && (R[0] == 'x' || R[0] == 'w' || R[0] == 'r')) {
+    unsigned N;
+    if (!R.drop_front().getAsInteger(10, N) && N <= 30)
+      return N;
+  }
+  return -1;
+}
+
 std::vector<std::string> splitCommas(StringRef S) {
   std::vector<std::string> Out;
   int Depth = 0;
@@ -166,6 +204,7 @@ const NamedOp NamedOps[] = {
     {"DEF", true, 0, nullptr},       {"LEN", true, 0, nullptr},
     {"CHR", true, 0, nullptr},       {"STR", true, 0, nullptr},
     {"UPPERCASE", true, 0, nullptr}, {"LOWERCASE", true, 0, nullptr},
+    {"RCONST", true, 0, nullptr},
 };
 
 const NamedOp *findNamedOp(StringRef Name) {
@@ -198,6 +237,9 @@ struct Translator::Impl {
   std::vector<std::vector<std::string>> FileLines;
   std::string Out;
   unsigned OutFile = ~0u, OutNext = 0;
+  // The last DCB/DCW/DCD/DCQ line written, for RELOC.
+  size_t LastDataStart = 0, LastDataEnd = std::string::npos;
+  std::string LastDataDir;
   unsigned Errors = 0;
 
   StringMap<Value> Globals;
@@ -213,7 +255,9 @@ struct Translator::Impl {
     UsedNames.insert(Name);
     FirstUse.try_emplace(Name, Cur);
   }
-  StringSet<> OpenedAreas;
+  StringMap<std::string> OpenedAreas; // area -> .section operands
+  StringMap<std::string> AreaStarts;  // area -> label at its start
+  std::string CurAreaStart;
   std::set<unsigned> LocalLabels;
   int64_t MapCounter = 0;
   unsigned IncludeDepth = 0;
@@ -427,6 +471,13 @@ struct Translator::Impl {
       ++I;
     R.Op = readField().str();
     R.Rest = S.substr(I).trim().str();
+    // A directive may be written right against its operands, as in
+    // "ASSERT(x)".
+    if (size_t P = R.Op.find('(');
+        P != std::string::npos && P > 0 && R.Op[0] != '|') {
+      R.Rest = R.Op.substr(P) + (R.Rest.empty() ? "" : " " + R.Rest);
+      R.Op.resize(P);
+    }
     return R;
   }
 
@@ -568,6 +619,19 @@ struct Translator::Impl {
           E->Kind = Expr::Num;
           E->N = T.isDefined(Sym);
           E->S = "BOOL";
+          return E;
+        }
+        if (Name == "RCONST") {
+          skip();
+          std::string Reg = readSymbolName();
+          int N = registerNumber(Reg);
+          if (N < 0) {
+            fail(":RCONST: needs a register name");
+            return nullptr;
+          }
+          auto E = std::make_unique<Expr>();
+          E->Kind = Expr::Num;
+          E->N = N;
           return E;
         }
         auto A = parseUnary();
@@ -1106,6 +1170,18 @@ struct Translator::Impl {
             I = P.I;
             R += isDefined(Sym) ? "1" : "0";
             Operand = false;
+          } else if (Name == "RCONST") {
+            while (I < S.size() && isSpace(S[I]))
+              ++I;
+            ExprParser P(*this, S);
+            P.I = I;
+            std::string Reg = P.readSymbolName();
+            I = P.I;
+            int N = registerNumber(Reg);
+            if (N < 0)
+              error(":RCONST: needs a register name");
+            R += std::to_string(N < 0 ? 0 : N);
+            Operand = false;
           } else if (N->Gas) {
             R += std::string(" ") + N->Gas + " ";
             Operand = true;
@@ -1203,8 +1279,12 @@ struct Translator::Impl {
       warning("no data values");
     std::string Pending;
     auto flush = [&]() {
-      if (!Pending.empty())
+      if (!Pending.empty()) {
         emit("\t" + Dir + "\t" + Pending);
+        LastDataEnd = Out.size();
+        LastDataStart = Out.rfind('\n', Out.size() - 2) + 1;
+        LastDataDir = Dir.str();
+      }
       Pending.clear();
     };
     for (const std::string &It : Items) {
@@ -1240,15 +1320,196 @@ struct Translator::Impl {
     flush();
   }
 
+  // True if the operand text names a symbol rather than a register or a
+  // number.
+  static bool isSymbolOperand(StringRef T) {
+    T = T.trim();
+    if (T.empty())
+      return false;
+    if (T.front() == '"')
+      return true;
+    if (!isIdentStart(T.front()))
+      return false;
+    for (char C : T)
+      if (!isIdentChar(C) && C != '.' && C != '$')
+        return false;
+    if (registerNumber(T) >= 0)
+      return false;
+    // SIMD and FP registers.
+    char R = toLower(T.front());
+    if (StringRef("bhsdqv").contains(R) && T.size() > 1) {
+      unsigned N;
+      if (!T.drop_front().getAsInteger(10, N) && N < 32)
+        return false;
+    }
+    return true;
+  }
+
+  // armasm64 takes a bare symbol as the low 12 bits of its address in the
+  // offset of a load or store and in the immediate of an ADD, the halves of
+  // an ADRP pair. GNU syntax spells that :lo12:.
+  static std::string addPageOffsets(StringRef Op, const std::string &Ops) {
+    std::string L = StringRef(Op).lower();
+    StringRef M = L;
+    if (M == "add" || M == "adds") {
+      std::vector<std::string> A = splitCommas(Ops);
+      if (A.size() == 3 && isSymbolOperand(A[2]))
+        return A[0] + ", " + A[1] + ", #:lo12:" + StringRef(A[2]).trim().str();
+      return Ops;
+    }
+    if (!(M.starts_with("ld") || M.starts_with("st") || M == "prfm"))
+      return Ops;
+    size_t B = Ops.find('[');
+    size_t E = Ops.find(']', B);
+    if (B == std::string::npos || E == std::string::npos)
+      return Ops;
+    StringRef Inside = StringRef(Ops).slice(B + 1, E);
+    size_t C = Inside.find(',');
+    if (C == StringRef::npos || !isSymbolOperand(Inside.substr(C + 1)))
+      return Ops;
+    return Ops.substr(0, B + 1 + C + 1) +
+           " :lo12:" + Inside.substr(C + 1).trim().str() + Ops.substr(E);
+  }
+
+  // RELOC n: change the relocation of the value that the data directive just
+  // before it wrote.
+  void doReloc(const Stmt &St) {
+    std::vector<std::string> Parts = splitCommas(St.Rest);
+    if (Parts.empty() || Parts[0].empty()) {
+      error("RELOC needs a relocation type");
+      return;
+    }
+    if (Parts.size() > 1) {
+      error("RELOC with a symbol is not supported");
+      return;
+    }
+    std::string Err;
+    std::optional<Value> V;
+    if (auto E = parseExpr(Parts[0], Err))
+      V = eval(*E, Err);
+    if (!V || V->Kind != Value::Int) {
+      error("RELOC type must be a constant" + (Err.empty() ? "" : ": " + Err));
+      return;
+    }
+    if (LastDataEnd != Out.size()) {
+      error("RELOC must follow a DCD, DCDU, DCW or DCWU directive");
+      return;
+    }
+    // IMAGE_REL_ARM64_* types that a data directive can carry.
+    const char *NewDir = nullptr;
+    bool Word = LastDataDir == ".word", Half = LastDataDir == ".hword";
+    switch (V->I) {
+    case 1: // ADDR32
+      if (Word)
+        return;
+      break;
+    case 2: // ADDR32NB
+      if (Word)
+        NewDir = ".rva";
+      break;
+    case 8: // SECREL
+      if (Word)
+        NewDir = ".secrel32";
+      break;
+    case 0xD: // SECTION
+      if (Half)
+        NewDir = ".secidx";
+      break;
+    case 0xE: // ADDR64
+      if (LastDataDir == ".xword")
+        return;
+      break;
+    }
+    if (!NewDir) {
+      error("RELOC " + Twine(V->I) + " is not supported after " +
+            (Word                      ? "DCD"
+             : Half                    ? "DCW"
+             : LastDataDir == ".xword" ? "DCQ"
+                                       : "DCB"));
+      return;
+    }
+    // Split the last value off the line and give it the new directive.
+    std::string Line =
+        Out.substr(LastDataStart, LastDataEnd - LastDataStart - 1);
+    size_t Tab = Line.find('\t', 1);
+    StringRef Values = StringRef(Line).substr(Tab + 1);
+    std::string Tail;
+    // Values are joined with ", "; one of them may itself contain ", " only
+    // inside parentheses, so find the last top-level separator.
+    int Depth = 0;
+    size_t Comma = StringRef::npos;
+    for (size_t I = 0; I < Values.size(); ++I) {
+      if (Values[I] == '(')
+        ++Depth;
+      else if (Values[I] == ')')
+        --Depth;
+      else if (Depth == 0 && Values[I] == ',' && I + 1 < Values.size() &&
+               Values[I + 1] == ' ')
+        Comma = I;
+    }
+    Out.resize(LastDataStart);
+    if (Comma != StringRef::npos) {
+      Out += "\t" + LastDataDir + "\t" + Values.substr(0, Comma).str() + "\n";
+      Tail = Values.substr(Comma + 2).str();
+    } else {
+      Tail = Values.str();
+    }
+    Out += std::string("\t") + NewDir + "\t" + Tail + "\n";
+    // The line count changed, so the next line needs a new marker.
+    OutNext = 0;
+    LastDataEnd = std::string::npos;
+  }
+
+  // Split an AREA name such as |.text|{|Func|} into the section name and
+  // the COMDAT key symbol.
+  bool parseAreaName(StringRef In, std::string &Name, std::string &Key) {
+    In = In.trim();
+    StringRef Rest;
+    if (In.starts_with("|")) {
+      size_t E = In.find('|', 1);
+      if (E == StringRef::npos)
+        return false;
+      Name = In.slice(1, E).str();
+      Rest = In.substr(E + 1).trim();
+    } else {
+      size_t B = In.find('{');
+      Name = In.substr(0, B).trim().str();
+      Rest = B == StringRef::npos ? StringRef() : In.substr(B);
+    }
+    Key.clear();
+    if (Rest.empty())
+      return !Name.empty();
+    if (!Rest.starts_with("{") || !Rest.ends_with("}"))
+      return false;
+    StringRef K = Rest.drop_front().drop_back().trim();
+    if (K.size() >= 2 && K.front() == '|' && K.back() == '|')
+      K = K.drop_front().drop_back();
+    Key = K.str();
+    return !Name.empty() && !Key.empty();
+  }
+
   void doArea(const Stmt &St) {
     std::vector<std::string> Parts = splitCommas(St.Rest);
     if (Parts.empty() || Parts[0].empty()) {
       error("AREA needs a name");
       return;
     }
-    StringRef Name = Parts[0];
-    if (Name.size() >= 2 && Name.front() == '|' && Name.back() == '|')
-      Name = Name.drop_front().drop_back();
+    std::string Name, Key, Assoc;
+    if (!parseAreaName(Parts[0], Name, Key)) {
+      error("invalid AREA name '" + Parts[0] + "'");
+      return;
+    }
+    std::string Id = Name + "{" + Key + "}";
+    emitLabel(St.Label);
+    // An area opened before keeps its attributes when it is named again
+    // without any.
+    auto Prev = OpenedAreas.find(Id);
+    if (Parts.size() == 1 && Prev != OpenedAreas.end()) {
+      emit("\t.section\t" + Prev->second);
+      CurAreaStart = AreaStarts[Id];
+      LocalLabels.clear();
+      return;
+    }
     bool Code = false, Data = false, RO = false, RW = false, NoInit = false;
     std::optional<int64_t> Align;
     for (size_t I = 1; I < Parts.size(); ++I) {
@@ -1277,6 +1538,14 @@ struct Translator::Impl {
           error("AREA ALIGN must be between 0 and 31");
           Align.reset();
         }
+      } else if (StringRef(U).starts_with("ASSOC")) {
+        size_t Eq = A.find('=');
+        std::string AName, AKey;
+        if (Eq == StringRef::npos ||
+            !parseAreaName(A.substr(Eq + 1), AName, AKey) || AKey.empty())
+          error("ASSOC attribute needs '=area{symbol}'");
+        else
+          Assoc = AKey;
       } else if (U == "THUMB" || U == "ARM") {
         error("AREA attribute " + U + " is not supported by armasm64");
       } else {
@@ -1285,6 +1554,8 @@ struct Translator::Impl {
     }
     if (Code && Data)
       error("AREA cannot be both CODE and DATA");
+    if (!Assoc.empty() && Key.empty())
+      error("ASSOC needs an area name with a COMDAT symbol");
     std::string Flags;
     if (Code)
       Flags = RW ? "xrw" : "xr";
@@ -1292,11 +1563,23 @@ struct Translator::Impl {
       Flags = "bw";
     else
       Flags = RO && !RW ? "dr" : "dw";
-    emitLabel(St.Label);
-    emit("\t.section\t" + quoteSym(Name) + ",\"" + Flags + "\"");
-    if (OpenedAreas.insert(Name).second)
+    std::string Operands = quoteSym(Name) + ",\"" + Flags + "\"";
+    if (!Assoc.empty())
+      Operands += ",associative," + quoteSym(Assoc);
+    else if (!Key.empty())
+      Operands += ",one_only," + quoteSym(Key);
+    emit("\t.section\t" + Operands);
+    bool First = Prev == OpenedAreas.end();
+    OpenedAreas[Id] = Operands;
+    if (!First)
+      CurAreaStart = AreaStarts[Id];
+    if (First) {
+      std::string Start = ".Larmasm_area" + std::to_string(AreaStarts.size());
+      AreaStarts[Id] = Start;
+      CurAreaStart = Start;
+      emit(Start + ":");
       emit("\t.p2align\t" + Twine(Align.value_or(2)));
-    else if (Align)
+    } else if (Align)
       emit("\t.p2align\t" + Twine(*Align));
     LocalLabels.clear();
   }
@@ -1513,7 +1796,7 @@ struct Translator::Impl {
       std::string A = I < Args.size() ? Args[I] : "";
       if (A.empty() || A == "|")
         A = M.Defaults[I].value_or("");
-      Ctx.Args[M.Params[I]] = A;
+      Ctx.Args[M.Params[I]] = unquoteArg(A);
     }
     MacroStack.push_back(&Ctx);
     Loc Saved = Cur;
@@ -1620,7 +1903,9 @@ struct Translator::Impl {
         }
         Cond &C = Conds.back();
         if (Op == "ELIF" && C.ParentActive && !C.Taken) {
-          auto V = evalNow(St.Rest);
+          // The line was read while the previous branch was inactive, so
+          // it has not been substituted yet.
+          auto V = evalNow(split(substitute(Raw)).Rest);
           C.Active = V && truth(*V);
           C.Taken = C.Active;
         } else {
@@ -1789,9 +2074,22 @@ struct Translator::Impl {
         error("ALIGN value must be a power of two");
         return Flow::Normal;
       }
-      if (A.size() > 1 && evalInt(A[1]).value_or(0) != 0)
-        error("ALIGN with an offset is not supported");
-      if (A.size() > 2)
+      int64_t Offset = 0;
+      if (A.size() > 1 && !A[1].empty())
+        Offset = evalInt(A[1]).value_or(0);
+      if (Offset % N) {
+        // Pad until the location is Offset bytes past a multiple of N,
+        // measured from the start of the area. The .p2align with a limit of
+        // one byte only raises the section alignment.
+        if (CurAreaStart.empty()) {
+          error("ALIGN with an offset needs an AREA");
+          return Flow::Normal;
+        }
+        int64_t Fill = A.size() > 2 ? evalInt(A[2]).value_or(0) : 0;
+        emit("\t.p2align\t" + Twine(Log2_64(N)) + ", 0, 1");
+        emit("\t.skip\t((" + Twine(((Offset % N) + N) % N) + " - (. - " +
+             CurAreaStart + ")) & " + Twine(N - 1) + "), " + Twine(Fill));
+      } else if (A.size() > 2)
         emit("\t.balign\t" + Twine(N) + ", " + exprText(A[2]));
       else
         emit("\t.balign\t" + Twine(N));
@@ -1914,14 +2212,16 @@ struct Translator::Impl {
     } else if (Op == "THUMB" || Op == "ARM" || Op == "CODE16" ||
                Op == "CODE32" || Op == "THUMBX" || Op == "ATTR" ||
                Op == "FRAME" || Op == "EXPORTAS" || Op == "DCDO" ||
-               Op == "RELOC" || Op == "NOFP" || Op == "CN" || Op == "CP" ||
-               Op == "ALIAS") {
+               Op == "NOFP" || Op == "CN" || Op == "CP" || Op == "ALIAS") {
       error(St.Op + " is not supported by armasm64");
+    } else if (Op == "RELOC") {
+      emitLabel(St.Label);
+      doReloc(St);
     } else if (auto It = Macros.find(St.Op); It != Macros.end()) {
       return expandMacro(It->second, St);
     } else {
       emitLabel(St.Label);
-      std::string Ops = rewriteOperands(St.Rest);
+      std::string Ops = addPageOffsets(St.Op, rewriteOperands(St.Rest));
       emit("\t" + St.Op + (Ops.empty() ? "" : "\t" + Ops));
     }
     return Flow::Normal;

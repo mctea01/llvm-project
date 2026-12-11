@@ -1,0 +1,66 @@
+## Constructs that the Windows SDK unwind headers (kxarm64.h and
+## kxarm64unw.h) depend on, exercised by macros written for this test in
+## Inputs/unwind.inc: quoted macro arguments, ELIF chains on macro arguments,
+## labels built from string variables, :RCONST:, RELOC, COMDAT and
+## associative areas, AREA reopened by name, ALIGN with an offset, and a bare
+## symbol as the low 12 bits of an address.
+
+# RUN: llvm-armasm64 -nologo -i %S/Inputs %S/Inputs/sdkstyle.asm -o %t.obj
+# RUN: llvm-readobj --unwind %t.obj | FileCheck %s --check-prefix=UNWIND
+# UNWIND:      Function: First (0x0)
+# UNWIND:        FunctionLength: 20
+# UNWIND:        EpiloguePacked: Yes
+# UNWIND:        Prologue [
+# UNWIND-NEXT:     0xe1 ; mov fp, sp
+# UNWIND-NEXT:     0x83 ; stp x29, x30, [sp, #-32]!
+# UNWIND-NEXT:     0xe4 ; end
+# UNWIND:      Function: Second (0x0)
+# UNWIND:        Prologue [
+# UNWIND-NEXT:     0xe1 ; mov fp, sp
+# UNWIND-NEXT:     0x81 ; stp x29, x30, [sp, #-16]!
+# UNWIND-NEXT:     0xe4 ; end
+
+# RUN: llvm-readobj -r %t.obj | FileCheck %s --check-prefix=RELOC
+# RELOC:      Section (1) .text {
+# RELOC-NEXT:   0x8 IMAGE_REL_ARM64_BRANCH26 Callee
+# RELOC-NEXT:   0x20 IMAGE_REL_ARM64_PAGEBASE_REL21 Table
+# RELOC-NEXT:   0x24 IMAGE_REL_ARM64_PAGEOFFSET_12L Table
+# RELOC-NEXT:   0x28 IMAGE_REL_ARM64_PAGEOFFSET_12A Table
+# RELOC-NEXT: }
+# RELOC-NEXT: Section (2) .pdata {
+# RELOC-NEXT:   0x0 IMAGE_REL_ARM64_ADDR32NB First
+# RELOC-NEXT:   0x4 IMAGE_REL_ARM64_ADDR32NB First_xdata
+# RELOC:      Section (5) .rdata {
+# RELOC-NEXT:   0x0 IMAGE_REL_ARM64_ADDR32NB First
+# RELOC-NEXT:   0x4 IMAGE_REL_ARM64_SECREL Table
+# RELOC-NEXT:   0x8 IMAGE_REL_ARM64_SECTION Table
+# RELOC-NEXT: }
+
+## The COMDAT function's text is NODUPLICATES and its .pdata and .xdata are
+## associative to it.
+# RUN: llvm-readobj --symbols %t.obj | FileCheck %s --check-prefix=COMDAT
+# COMDAT:      Name: .text
+# COMDAT:      Section: .text (4)
+# COMDAT:        Selection: NoDuplicates (0x1)
+# COMDAT:      Name: .pdata
+# COMDAT:        Selection: Associative (0x5)
+# COMDAT-NEXT:   AssocSection: .text (4)
+# COMDAT:      Name: .xdata
+# COMDAT:        Selection: Associative (0x5)
+# COMDAT-NEXT:   AssocSection: .text (4)
+
+## ALIGN 16, 12 pads the first .text so that the word ends on a 16 byte
+## boundary.
+# RUN: llvm-objdump -t %t.obj | FileCheck %s --check-prefix=ALIGN
+# ALIGN: (sec 1){{.*}} 0x0000001c Word
+# ALIGN: (sec 1){{.*}} 0x00000020 Third
+
+# RUN: not llvm-armasm64 -nologo -i %S/Inputs %S/Inputs/sdkerrors.asm \
+# RUN:   -o %t2.obj 2>&1 | FileCheck %s --check-prefix=ERR \
+# RUN:   -DFILE=%S/Inputs/sdkerrors.asm -DINC=%S/Inputs/unwind.inc
+# ERR:      [[FILE]](4) : error: RELOC must follow a DCD, DCDU, DCW or DCWU directive
+# ERR:      [[FILE]](6) : error: RELOC 5 is not supported after DCD
+# ERR:      [[FILE]](8) : error: RELOC 2 is not supported after DCB
+# ERR:      [[INC]](29) : error: TEST: only fp is supported, not lr
+# ERR:      [[FILE]](10) : error: :RCONST: needs a register name
+# ERR:      [[FILE]](11) : error: invalid AREA name '|.x|oops'

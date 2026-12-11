@@ -7,6 +7,8 @@
 #      CHECK:# 1 "{{.*}}directives.asm"
 # CHECK-NEXT:	.section	.text$mn,"xr"
 # CHECK-NEXT:# 1 "{{.*}}directives.asm"
+# CHECK-NEXT:.Larmasm_area0:
+# CHECK-NEXT:# 1 "{{.*}}directives.asm"
 # CHECK-NEXT:	.p2align	2
 # CHECK-NEXT:	.globl	"sym@odd"
 # CHECK-NEXT:	.weak	wk
@@ -36,6 +38,8 @@
 # CHECK-NEXT:# 32 "{{.*}}directives.asm"
 # CHECK-NEXT:	b	maybe
 # CHECK-NEXT:	.section	.rdata,"dr"
+# CHECK-NEXT:# 33 "{{.*}}directives.asm"
+# CHECK-NEXT:.Larmasm_area1:
 # CHECK-NEXT:# 33 "{{.*}}directives.asm"
 # CHECK-NEXT:	.p2align	2
 # CHECK-NEXT:	.balign	2
