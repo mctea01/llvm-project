@@ -1,0 +1,34 @@
+---
+DbiStream:
+  VerHeader:       V70
+  Age:             1
+  BuildNumber:     36363
+  PdbDllVersion:   0
+  PdbDllRbld:      0
+  Flags:           0
+  MachineType:     Arm64
+  Modules:
+    - Module:          '/tmp/test.obj'
+      Modi:
+        Signature:       4
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           [  ]
+              Machine:         ARM64EC
+              FrontendMajor:   1
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    1
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         test
+          - Kind:            S_REGREL32
+            RegRelativeSym:
+              Offset:          56
+              Type:            116
+              Register:        ARM64_SP
+              VarName:         local
+...

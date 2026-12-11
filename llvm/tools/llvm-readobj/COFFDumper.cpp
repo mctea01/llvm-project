@@ -1213,8 +1213,10 @@ void COFFDumper::printCodeViewSymbolSection(StringRef SectionName,
       unwrapOrError(Obj->getFileName(), Section.getContents());
   StringRef Data = SectionContents;
 
-  SmallVector<StringRef, 10> FunctionNames;
-  StringMap<StringRef> FunctionLineTables;
+  // Line tables in the order they appear. Several tables may name the same
+  // symbol: assemblers relocate them against a section symbol, so every code
+  // range of one section gets its own table under that section's name.
+  SmallVector<std::pair<StringRef, StringRef>, 10> FunctionLineTables;
 
   ListScope D(W, "CodeViewDebugInfo");
   // Print the section to allow correlation with printSectionHeaders.
@@ -1305,16 +1307,7 @@ void COFFDumper::printCodeViewSymbolSection(StringRef SectionName,
         reportError(errorCodeToError(EC), Obj->getFileName());
 
       W.printString("LinkageName", LinkageName);
-      auto [It, Inserted] =
-          FunctionLineTables.try_emplace(LinkageName, Contents);
-      if (!Inserted) {
-        // Saw debug info for this function already?
-        reportError(errorCodeToError(object_error::parse_failed),
-                    Obj->getFileName());
-        return;
-      }
-
-      FunctionNames.push_back(LinkageName);
+      FunctionLineTables.push_back({LinkageName, Contents});
       break;
     }
     case DebugSubsectionKind::FrameData: {
@@ -1379,13 +1372,11 @@ void COFFDumper::printCodeViewSymbolSection(StringRef SectionName,
 
   // Dump the line tables now that we've read all the subsections and know all
   // the required information.
-  for (unsigned I = 0, E = FunctionNames.size(); I != E; ++I) {
-    StringRef Name = FunctionNames[I];
+  for (const auto &[Name, Table] : FunctionLineTables) {
     ListScope S(W, "FunctionLineTable");
     W.printString("LinkageName", Name);
 
-    BinaryStreamReader Reader(FunctionLineTables[Name],
-                              llvm::endianness::little);
+    BinaryStreamReader Reader(Table, llvm::endianness::little);
 
     DebugLinesSubsectionRef LineInfo;
     if (Error E = LineInfo.initialize(Reader))
