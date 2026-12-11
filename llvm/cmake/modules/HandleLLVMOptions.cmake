@@ -1469,6 +1469,21 @@ if(LLVM_ENABLE_FATLTO AND ((UNIX AND NOT APPLE) OR FUCHSIA))
   if(NOT LINKER_IS_LLD_LINK)
     append("-ffat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
   endif()
+elseif(LLVM_ENABLE_FATLTO AND WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # COFF fat LTO objects. clang-cl only forwards the option through /clang:,
+  # and lld-link uses the embedded bitcode only with /fat-lto-objects.
+  if(MSVC)
+    append("/clang:-ffat-lto-objects" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+  else()
+    append("-ffat-lto-objects" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+  endif()
+  if(LINKER_IS_LLD_LINK)
+    if(LLVM_ENABLE_LTO)
+      append("/fat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+    endif()
+  else()
+    append("-ffat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+  endif()
 endif()
 
 # Set an AIX default for LLVM_EXPORT_SYMBOLS_FOR_PLUGINS based on whether we are
