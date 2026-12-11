@@ -486,6 +486,162 @@ static __inline__ void __DEFAULT_FN_ATTRS
 __writecr3(unsigned __IPTRINT_TYPE__ __cr3_val) {
   __asm__ ("mov {%0, %%cr3|cr3, %0}" : : "r"(__cr3_val) : "memory");
 }
+
+static __inline__ void __DEFAULT_FN_ATTRS _lgdt(void *__src) {
+  __asm__ __volatile__("lgdt {(%0)|[%0]}" : : "r"(__src) : "memory");
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _sgdt(void *__dst) {
+  __asm__ __volatile__("sgdt {(%0)|[%0]}" : : "r"(__dst) : "memory");
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _clac(void) {
+  __asm__ __volatile__("clac" : : : "memory");
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _stac(void) {
+  __asm__ __volatile__("stac" : : : "memory");
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _rsm(void) {
+  __asm__ __volatile__("rsm" : : : "memory");
+}
+#endif
+
+/*----------------------------------------------------------------------------*\
+|* Division, carry and big-endian helpers
+\*----------------------------------------------------------------------------*/
+#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))
+/* Like the div/idiv instruction (and MSVC), these raise #DE when the quotient
+   does not fit. */
+static __inline__ unsigned int __DEFAULT_FN_ATTRS
+_udiv64(unsigned __int64 __dividend, unsigned int __divisor,
+        unsigned int *__remainder) {
+  unsigned int __quotient;
+  __asm__("div{l} %4"
+          : "=a"(__quotient), "=d"(*__remainder)
+          : "a"((unsigned int)__dividend),
+            "d"((unsigned int)(__dividend >> 32)), "r"(__divisor));
+  return __quotient;
+}
+
+static __inline__ int __DEFAULT_FN_ATTRS _div64(__int64 __dividend,
+                                                int __divisor,
+                                                int *__remainder) {
+  int __quotient;
+  __asm__("idiv{l} %4"
+          : "=a"(__quotient), "=d"(*__remainder)
+          : "a"((unsigned int)__dividend),
+            "d"((unsigned int)((unsigned __int64)__dividend >> 32)),
+            "r"(__divisor));
+  return __quotient;
+}
+
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_addcarry_u8(unsigned char __cf, unsigned char __x, unsigned char __y,
+             unsigned char *__p) {
+  unsigned int __s = (unsigned int)__x + __y + (__cf != 0);
+  *__p = (unsigned char)__s;
+  return (unsigned char)(__s >> 8);
+}
+
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_addcarry_u16(unsigned char __cf, unsigned short __x, unsigned short __y,
+              unsigned short *__p) {
+  unsigned int __s = (unsigned int)__x + __y + (__cf != 0);
+  *__p = (unsigned short)__s;
+  return (unsigned char)(__s >> 16);
+}
+
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_subborrow_u8(unsigned char __cf, unsigned char __x, unsigned char __y,
+              unsigned char *__p) {
+  int __d = (int)__x - (int)__y - (__cf != 0);
+  *__p = (unsigned char)__d;
+  return __d < 0;
+}
+
+static __inline__ unsigned char __DEFAULT_FN_ATTRS
+_subborrow_u16(unsigned char __cf, unsigned short __x, unsigned short __y,
+               unsigned short *__p) {
+  int __d = (int)__x - (int)__y - (__cf != 0);
+  *__p = (unsigned short)__d;
+  return __d < 0;
+}
+
+static __inline__ unsigned short __DEFAULT_FN_ATTRS
+_load_be_u16(void const *__p) {
+  unsigned short __v;
+  __builtin_memcpy(&__v, __p, sizeof(__v));
+  return __builtin_bswap16(__v);
+}
+
+static __inline__ unsigned int __DEFAULT_FN_ATTRS
+_load_be_u32(void const *__p) {
+  unsigned int __v;
+  __builtin_memcpy(&__v, __p, sizeof(__v));
+  return __builtin_bswap32(__v);
+}
+
+static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
+_load_be_u64(void const *__p) {
+  unsigned __int64 __v;
+  __builtin_memcpy(&__v, __p, sizeof(__v));
+  return __builtin_bswap64(__v);
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _store_be_u16(void *__p,
+                                                        unsigned short __v) {
+  __v = __builtin_bswap16(__v);
+  __builtin_memcpy(__p, &__v, sizeof(__v));
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _store_be_u32(void *__p,
+                                                        unsigned int __v) {
+  __v = __builtin_bswap32(__v);
+  __builtin_memcpy(__p, &__v, sizeof(__v));
+}
+
+static __inline__ void __DEFAULT_FN_ATTRS _store_be_u64(void *__p,
+                                                        unsigned __int64 __v) {
+  __v = __builtin_bswap64(__v);
+  __builtin_memcpy(__p, &__v, sizeof(__v));
+}
+#endif
+
+#if defined(__x86_64__) && !defined(__arm64ec__)
+static __inline__ unsigned __int64 __DEFAULT_FN_ATTRS
+_udiv128(unsigned __int64 __high, unsigned __int64 __low,
+         unsigned __int64 __divisor, unsigned __int64 *__remainder) {
+  unsigned __int64 __quotient;
+  __asm__("div{q} %4"
+          : "=a"(__quotient), "=d"(*__remainder)
+          : "a"(__low), "d"(__high), "r"(__divisor));
+  return __quotient;
+}
+
+static __inline__ __int64 __DEFAULT_FN_ATTRS _div128(__int64 __high,
+                                                     __int64 __low,
+                                                     __int64 __divisor,
+                                                     __int64 *__remainder) {
+  __int64 __quotient;
+  __asm__("idiv{q} %4"
+          : "=a"(__quotient), "=d"(*__remainder)
+          : "a"(__low), "d"(__high), "r"(__divisor));
+  return __quotient;
+}
+
+/* Older MSVC spellings of the 64-bit SSE conversions. */
+#define _mm_cvtsd_si64x(a) _mm_cvtsd_si64(a)
+#define _mm_cvtsi128_si64x(a) _mm_cvtsi128_si64(a)
+#define _mm_cvtsi64x_sd(a, b) _mm_cvtsi64_sd((a), (b))
+#define _mm_cvtsi64x_si128(a) _mm_cvtsi64_si128(a)
+#define _mm_cvtsi64x_ss(a, b) _mm_cvtsi64_ss((a), (b))
+#define _mm_cvtss_si64x(a) _mm_cvtss_si64(a)
+#define _mm_cvttsd_si64x(a) _mm_cvttsd_si64(a)
+#define _mm_cvttss_si64x(a) _mm_cvttss_si64(a)
+#define _mm_setl_epi64(a) _mm_move_epi64(a)
+#define _mm_stream_si64x(p, a) _mm_stream_si64((p), (a))
 #endif
 
 #ifdef __cplusplus
