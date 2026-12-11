@@ -108,6 +108,8 @@ private:
   bool AliasesEnabled = true;
   // Assembler state mirrored for __?DEFAULT?__ and the "$" hex warning.
   std::string DefRel = "abs", DefFS = "abs", DefGS = "abs", DefBnd = "nobnd";
+  // __FLOAT_DAZ__ and __FLOAT_ROUND__, kept up to date with FLOAT.
+  std::string FloatDaz = "nodaz", FloatRound = "near";
   bool DollarHex = true;
   SMLoc CurLoc;
   bool HadError = false;
@@ -157,6 +159,7 @@ private:
                    bool ExpandNow);
   void trackStandardMacros(const std::vector<Token> &Toks);
   void trackDefault(const std::vector<Token> &Toks);
+  void trackFloat(const std::vector<Token> &Toks);
 };
 
 } // namespace llvm

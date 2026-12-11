@@ -509,6 +509,8 @@ bool NasmPreprocessor::isDefined(StringRef NameRef) const {
   if (isFunction(NameRef))
     return true;
   std::string Name = canonicalName(resolveAlias(NameRef));
+  if (Name == "__FILE__" || Name == "__LINE__")
+    return true;
   auto It = Macros.find(Name);
   if (It != Macros.end() && !It->second.empty())
     return true;
@@ -2345,6 +2347,9 @@ void NasmPreprocessor::trackStandardMacros(const std::vector<Token> &LineToks) {
     if (!Inner.empty() && Inner[0].Kind == TK_Ident &&
         StringRef(Inner[0].Text).equals_insensitive("default"))
       trackDefault(Inner);
+    if (!Inner.empty() && Inner[0].Kind == TK_Ident &&
+        StringRef(Inner[0].Text).equals_insensitive("float"))
+      trackFloat(Inner);
     return;
   }
   if (Toks.empty() || Toks[0].Kind != TK_Ident)
@@ -2359,6 +2364,26 @@ void NasmPreprocessor::trackStandardMacros(const std::vector<Token> &LineToks) {
     define("__BITS__", StringRef(First).drop_front(3));
   else if (First == "default")
     trackDefault(Toks);
+  else if (First == "float")
+    trackFloat(Toks);
+}
+
+void NasmPreprocessor::trackFloat(const std::vector<Token> &Toks) {
+  std::vector<std::string> Sig = significant(Toks);
+  for (size_t I = 1; I < Sig.size(); ++I) {
+    std::string W = StringRef(Sig[I]).lower();
+    if (W == "daz" || W == "nodaz") {
+      FloatDaz = W;
+    } else if (W == "near" || W == "up" || W == "down" || W == "zero") {
+      FloatRound = W;
+    } else if (W == "default") {
+      FloatDaz = "nodaz";
+      FloatRound = "near";
+    }
+  }
+  define("__FLOAT_DAZ__", FloatDaz);
+  define("__FLOAT_ROUND__", FloatRound);
+  define("__FLOAT__", FloatDaz + "," + FloatRound);
 }
 
 void NasmPreprocessor::trackDefault(const std::vector<Token> &Toks) {

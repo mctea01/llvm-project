@@ -39,12 +39,15 @@
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCSymbolELF.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
+#include <ctime>
 #include <optional>
 
 using namespace llvm;
@@ -109,6 +112,10 @@ std::string canonicalSpecial(StringRef Name) {
 
 const fltSemantics *floatSemantics(unsigned Size) {
   switch (Size) {
+  case 1:
+    // NASM's 8-bit format: sign, 4-bit exponent with a bias of 7, 3-bit
+    // mantissa, with infinities and NaNs as in IEEE 754.
+    return &APFloat::Float8E4M3();
   case 2:
     return &APFloat::IEEEhalf();
   case 4:
@@ -148,6 +155,9 @@ class NasmParser : public MCAsmParser {
   bool PendingAddrPrefix = false;
   unsigned PendingOpSize = 0;
   SmallVector<uint8_t, 4> PendingPrefixBytes;
+  // The FLOAT directive: rounding mode and denormals-are-zero.
+  RoundingMode FloatRound = RoundingMode::NearestTiesToEven;
+  bool FloatDaz = false;
   int64_t AbsCounter = 0;
   bool InStruc = false;
   std::string StrucName;
@@ -266,8 +276,15 @@ private:
   // Expressions.
   bool parseBinary(int MinPrec, const MCExpr *&Res, SMLoc &EndLoc);
   bool parseUnary(const MCExpr *&Res, SMLoc &EndLoc);
-  bool parseFloatConstant(unsigned Size, APInt &Bits);
+  bool parseFloatConstant(unsigned Size, APInt &Bits,
+                          const fltSemantics *Sem = nullptr);
   bool parseFloatFunction(StringRef Name, const MCExpr *&Res, SMLoc &EndLoc);
+  static bool isUtfFunction(StringRef Special);
+  bool parseUtfFunction(std::string &Bytes);
+  bool parseIlog2Function(StringRef Name, const MCExpr *&Res, SMLoc &EndLoc);
+  bool parseFloatDirective();
+  void defineFloatMacros();
+  void defineTimeMacros();
   bool parseWrt(const MCExpr *&Res, SMLoc &EndLoc);
   const MCExpr *foldBinary(StringRef Op, const MCExpr *L, const MCExpr *R,
                            SMLoc Loc);
@@ -783,8 +800,10 @@ bool NasmParser::parseUnary(const MCExpr *&Res, SMLoc &EndLoc) {
   }
 }
 
-bool NasmParser::parseFloatConstant(unsigned Size, APInt &Bits) {
-  const fltSemantics *Sem = floatSemantics(Size);
+bool NasmParser::parseFloatConstant(unsigned Size, APInt &Bits,
+                                    const fltSemantics *Sem) {
+  if (!Sem)
+    Sem = floatSemantics(Size);
   if (!Sem)
     return TokError("no " + Twine(Size * 8) +
                     "-bit floating-point format is supported");
@@ -808,25 +827,196 @@ bool NasmParser::parseFloatConstant(unsigned Size, APInt &Bits) {
   } else if (T.is(AsmToken::Real) || T.is(AsmToken::Integer)) {
     std::string Text;
     nasm::normalizeFloat(T.getString(), Text);
-    auto Status = F.convertFromString(Text, APFloat::rmNearestTiesToEven);
+    // The sign is part of the number, so that FLOAT UP and DOWN round it
+    // the right way.
+    if (Negative)
+      Text.insert(Text.begin(), '-');
+    auto Status = F.convertFromString(Text, FloatRound);
     if (!Status) {
       consumeError(Status.takeError());
       return TokError("invalid floating-point constant `" + T.getString() +
                       "'");
     }
+    if (*Status & APFloat::opOverflow)
+      Warning(T.getLoc(), "overflow in floating-point constant");
+    Negative = false;
   } else {
     return TokError("expected floating-point constant");
   }
   Lex();
   if (Negative)
     F.changeSign();
+  // FLOAT DAZ: a result too small for a normal number becomes zero.
+  if (FloatDaz && F.isDenormal())
+    F = APFloat::getZero(*Sem, F.isNegative());
   Bits = F.bitcastToAPInt();
   return false;
+}
+
+bool NasmParser::isUtfFunction(StringRef Special) {
+  return Special == "__utf16__" || Special == "__utf16le__" ||
+         Special == "__utf16be__" || Special == "__utf32__" ||
+         Special == "__utf32le__" || Special == "__utf32be__";
+}
+
+// "__?utf16?__('text')" and the other UTF operators: the UTF-8 string
+// converted to UTF-16 or UTF-32, little endian unless the name ends in BE.
+bool NasmParser::parseUtfFunction(std::string &Bytes) {
+  std::string Name = canonicalSpecial(getTok().getIdentifier());
+  Lex();
+  if (parseToken(AsmToken::LParen, "expected `(' after " + Name))
+    return true;
+  if (getTok().isNot(AsmToken::String))
+    return TokError(Name + " requires a string argument");
+  std::string S, Err;
+  if (nasm::unquoteString(getTok().getString(), S, Err))
+    return TokError(Err);
+  SMLoc StrLoc = getTok().getLoc();
+  Lex();
+  if (parseToken(AsmToken::RParen, "expected `)'"))
+    return true;
+  bool Wide = Name.find("32") != std::string::npos;
+  bool BigEndian = StringRef(Name).ends_with("be__");
+  Bytes.clear();
+  auto Put = [&](uint32_t C, unsigned N) {
+    for (unsigned I = 0; I != N; ++I) {
+      unsigned Shift = BigEndian ? (N - 1 - I) * 8 : I * 8;
+      Bytes.push_back(char((C >> Shift) & 0xff));
+    }
+  };
+  if (Wide) {
+    const UTF8 *Src = reinterpret_cast<const UTF8 *>(S.data());
+    const UTF8 *End = Src + S.size();
+    while (Src != End) {
+      UTF32 C;
+      UTF32 *Dst = &C;
+      if (ConvertUTF8toUTF32(&Src, End, &Dst, Dst + 1, strictConversion) !=
+              conversionOK &&
+          Dst == &C)
+        return Error(StrLoc, "invalid UTF-8 string");
+      Put(C, 4);
+    }
+    return false;
+  }
+  SmallVector<UTF16, 32> Units;
+  if (!convertUTF8ToUTF16String(S, Units))
+    return Error(StrLoc, "invalid UTF-8 string");
+  // The result ends with a terminating zero that is not part of the string.
+  if (!Units.empty() && Units.back() == 0)
+    Units.pop_back();
+  for (UTF16 U : Units)
+    Put(U, 2);
+  return false;
+}
+
+// "__?ilog2e?__(x)" and the other integer logarithms of the ifunc package,
+// of x taken as an unsigned number: E requires a power of two, F rounds
+// down and C up; W/FW and CW warn instead and round down or up.
+bool NasmParser::parseIlog2Function(StringRef Name, const MCExpr *&Res,
+                                    SMLoc &EndLoc) {
+  SMLoc Loc = getTok().getLoc();
+  Lex();
+  if (parseToken(AsmToken::LParen, "expected `(' after " + Name))
+    return true;
+  const MCExpr *E;
+  SMLoc ArgEnd;
+  if (parseExpression(E, ArgEnd))
+    return true;
+  EndLoc = getTok().getEndLoc();
+  if (parseToken(AsmToken::RParen, "expected `)'"))
+    return true;
+  int64_t V;
+  if (!evaluateNow(E, V))
+    return Error(Loc, Name + " requires a constant argument");
+  uint64_t U = V;
+  bool Pow2 = isPowerOf2_64(U);
+  bool Up = Name == "__ilog2c__" || Name == "__ilog2cw__";
+  if (!Pow2) {
+    if (Name == "__ilog2e__")
+      return Error(Loc, "ilog2 argument is not a power of two");
+    if (Name == "__ilog2w__" || Name == "__ilog2fw__" ||
+        Name == "__ilog2cw__")
+      Warning(Loc, "ilog2 argument is not a power of two");
+  }
+  uint64_t R = U == 0 ? 0 : Up ? Log2_64_Ceil(U) : Log2_64(U);
+  Res = MCConstantExpr::create(R, getContext());
+  return false;
+}
+
+// FLOAT DAZ/NODAZ/NEAR/UP/DOWN/ZERO/DEFAULT.
+bool NasmParser::parseFloatDirective() {
+  while (getTok().is(AsmToken::Identifier)) {
+    std::string A = getTok().getIdentifier().lower();
+    if (A == "daz")
+      FloatDaz = true;
+    else if (A == "nodaz")
+      FloatDaz = false;
+    else if (A == "near")
+      FloatRound = RoundingMode::NearestTiesToEven;
+    else if (A == "up")
+      FloatRound = RoundingMode::TowardPositive;
+    else if (A == "down")
+      FloatRound = RoundingMode::TowardNegative;
+    else if (A == "zero")
+      FloatRound = RoundingMode::TowardZero;
+    else if (A == "default") {
+      FloatDaz = false;
+      FloatRound = RoundingMode::NearestTiesToEven;
+    } else
+      return TokError("unknown 'float' directive: " +
+                      getTok().getIdentifier());
+    Lex();
+  }
+  return false;
+}
+
+// __?DATE?__, __?TIME?__ and the other date and time macros. With
+// SOURCE_DATE_EPOCH set, that time is used, in UTC, for reproducible output.
+void NasmParser::defineTimeMacros() {
+  std::time_t Now = std::time(nullptr);
+  bool Fixed = false;
+  if (std::optional<std::string> E = sys::Process::GetEnv("SOURCE_DATE_EPOCH")) {
+    long long V;
+    if (!StringRef(*E).getAsInteger(10, V)) {
+      Now = std::time_t(V);
+      Fixed = true;
+    }
+  }
+  std::tm Utc = *std::gmtime(&Now);
+  std::tm Local = Fixed ? Utc : *std::localtime(&Now);
+  auto Put = [&](StringRef Prefix, const std::tm &T) {
+    char Date[16], Time[16], DateNum[16], TimeNum[16];
+    std::strftime(Date, sizeof(Date), "%Y-%m-%d", &T);
+    std::strftime(Time, sizeof(Time), "%H:%M:%S", &T);
+    std::strftime(DateNum, sizeof(DateNum), "%Y%m%d", &T);
+    std::strftime(TimeNum, sizeof(TimeNum), "%H%M%S", &T);
+    PP.define(("__" + Prefix + "DATE__").str(), "\"" + std::string(Date) + "\"");
+    PP.define(("__" + Prefix + "TIME__").str(), "\"" + std::string(Time) + "\"");
+    PP.define(("__" + Prefix + "DATE_NUM__").str(), DateNum);
+    // NASM writes the time with its leading zero, which is still decimal.
+    PP.define(("__" + Prefix + "TIME_NUM__").str(), TimeNum);
+  };
+  Put("", Local);
+  Put("UTC_", Utc);
+  PP.define("__POSIX_TIME__", std::to_string((long long)Now));
+}
+
+void NasmParser::defineFloatMacros() {
+  StringRef Round = FloatRound == RoundingMode::TowardPositive   ? "up"
+                    : FloatRound == RoundingMode::TowardNegative ? "down"
+                    : FloatRound == RoundingMode::TowardZero     ? "zero"
+                                                                 : "near";
+  StringRef Daz = FloatDaz ? "daz" : "nodaz";
+  PP.define("__FLOAT_DAZ__", Daz.str());
+  PP.define("__FLOAT_ROUND__", Round.str());
+  PP.define("__FLOAT__", (Daz + "," + Round).str());
 }
 
 bool NasmParser::parseFloatFunction(StringRef Name, const MCExpr *&Res,
                                     SMLoc &EndLoc) {
   unsigned Size = StringSwitch<unsigned>(Name)
+                      .Case("__float8__", 1)
+                      .Case("__bfloat16__", 2)
                       .Case("__float16__", 2)
                       .Case("__float32__", 4)
                       .Case("__float64__", 8)
@@ -837,7 +1027,9 @@ bool NasmParser::parseFloatFunction(StringRef Name, const MCExpr *&Res,
   if (parseToken(AsmToken::LParen, "expected `(' after " + Name))
     return true;
   APInt Bits;
-  if (parseFloatConstant(Size, Bits))
+  if (parseFloatConstant(Size, Bits,
+                         Name == "__bfloat16__" ? &APFloat::BFloat()
+                                                : nullptr))
     return true;
   EndLoc = getTok().getEndLoc();
   if (parseToken(AsmToken::RParen, "expected `)'"))
@@ -983,9 +1175,25 @@ bool NasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
   case AsmToken::Identifier: {
     StringRef Name = T.getIdentifier();
     std::string Special = canonicalSpecial(Name);
-    if (StringRef(Special).starts_with("__float") &&
+    if ((StringRef(Special).starts_with("__float") ||
+         Special == "__bfloat16__") &&
         StringRef(Special).ends_with("__"))
       return parseFloatFunction(Special, Res, EndLoc);
+    if ((Special == "__ilog2e__" || Special == "__ilog2w__" ||
+         Special == "__ilog2f__" || Special == "__ilog2c__" ||
+         Special == "__ilog2fw__" || Special == "__ilog2cw__") &&
+        Lexer.peekTok().is(AsmToken::LParen))
+      return parseIlog2Function(Special, Res, EndLoc);
+    if (isUtfFunction(Special) && Lexer.peekTok().is(AsmToken::LParen)) {
+      std::string Bytes;
+      if (parseUtfFunction(Bytes))
+        return true;
+      EndLoc = getTok().getLoc();
+      if (Bytes.size() > 8)
+        Warning(Loc, "character constant too long");
+      Res = MCConstantExpr::create(nasm::charConstantValue(Bytes), C);
+      return false;
+    }
     std::string Full = qualify(Name);
     EndLoc = T.getEndLoc();
     Lex();
@@ -1056,12 +1264,14 @@ void NasmParser::definePredefinedMacros() {
   CurBits = Bits;
   PP.define("__BITS__", std::to_string(Bits));
   PP.define("__SECT__", "[section .text]");
-  PP.define("__NASM_MAJOR__", "2");
-  PP.define("__NASM_MINOR__", "16");
-  PP.define("__NASM_SUBMINOR__", "1");
-  PP.define("___NASM_PATCHLEVEL__", "0");
-  PP.define("__NASM_VERSION_ID__", "0x02100100");
-  PP.define("__NASM_VER__", "\"2.16.01\"");
+  PP.define("__NASM_MAJOR__", "3");
+  PP.define("__NASM_MINOR__", "2");
+  PP.define("__NASM_SUBMINOR__", "0");
+  PP.define("__NASM_PATCHLEVEL__", "0");
+  PP.define("__NASM_VERSION_ID__", "0x03020000");
+  PP.define("__NASM_VER__", "\"3.02\"");
+  defineFloatMacros();
+  defineTimeMacros();
   PP.define("__PASS__", "2");
   PP.define("__LLVM_NASM__", "1");
   // %ifdirective, %ifusable, %ifusing and %ifdef on functions work.
@@ -1436,8 +1646,13 @@ bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {
     }
     return endDirective();
   }
+  if (L == "float") {
+    if (parseFloatDirective())
+      return true;
+    return endDirective();
+  }
   if (L == "cpu" || L == "warning" || L == "list" || L == "map" ||
-      L == "float" || L == "group" || L == "required" || L == "uppercase") {
+      L == "group" || L == "required" || L == "uppercase") {
     while (!isEndOfDirective() && getTok().isNot(AsmToken::EndOfStatement))
       Lex();
     return endDirective();
@@ -1523,6 +1738,14 @@ bool NasmParser::parseDataItem(unsigned Size) {
       Lex();
       return emitDataBytes(S, Size);
     }
+  }
+  if (T.is(AsmToken::Identifier) &&
+      isUtfFunction(canonicalSpecial(T.getIdentifier())) &&
+      Lexer.peekTok().is(AsmToken::LParen)) {
+    std::string Bytes;
+    if (parseUtfFunction(Bytes))
+      return true;
+    return emitDataBytes(Bytes, Size);
   }
   if (T.is(AsmToken::Question)) {
     Lex();
