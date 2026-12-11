@@ -288,8 +288,23 @@ InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
         IRObjectFile::findBitcodeInObject(*coffObj);
 
     if (!errorToBool(fatLTOData.takeError())) {
-      obj = BitcodeFile::create(ctx, *fatLTOData, archiveName, offsetInArchive,
-                                lazy);
+      if (!ctx.config.fatLTOFallback) {
+        obj = BitcodeFile::create(ctx, *fatLTOData, archiveName,
+                                  offsetInArchive, lazy);
+      } else if (Expected<BitcodeFile *> bc = BitcodeFile::tryCreate(
+                     ctx, *fatLTOData, archiveName, offsetInArchive, lazy)) {
+        obj = *bc;
+      } else {
+        // For example bitcode from another LLVM version: link the native
+        // code of the fat object instead.
+        std::string name = mb.getBufferIdentifier().str();
+        if (!archiveName.empty())
+          name = (archiveName + "(" + name + ")").str();
+        Warn(ctx) << name
+                  << ": cannot use the bitcode of this fat LTO object, "
+                     "using its native code: "
+                  << bc.takeError();
+      }
     }
   }
 
@@ -2365,14 +2380,24 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Handle /fat-lto-objects
   // LLD_DEFAULT_FAT_LTO_OBJECTS makes it the default for MSVC links;
-  // MinGW mode keeps the upstream default.
+  // MinGW mode keeps the upstream default. /ltcg (link.exe's whole program
+  // optimization switch) also turns it on, unless it is /ltcg:off.
 #ifdef LLD_DEFAULT_FAT_LTO_OBJECTS
   bool defaultFatLTO = !config->mingw;
 #else
   bool defaultFatLTO = false;
 #endif
-  config->fatLTOObjects = args.hasFlag(OPT_fat_lto_objects,
-                                       OPT_fat_lto_objects_no, defaultFatLTO);
+  if (auto *arg = args.getLastArg(OPT_ltcg, OPT_ltcg_opt))
+    if (arg->getOption().getID() == OPT_ltcg ||
+        !StringRef(arg->getValue()).equals_insensitive("off"))
+      defaultFatLTO = true;
+  auto *fatArg = args.getLastArg(OPT_fat_lto_objects, OPT_fat_lto_objects_no);
+  config->fatLTOObjects =
+      fatArg ? fatArg->getOption().getID() == OPT_fat_lto_objects
+             : defaultFatLTO;
+  // Without an explicit /fat-lto-objects, bitcode that cannot be used falls
+  // back to the native code of the object instead of failing the link.
+  config->fatLTOFallback = !fatArg;
 
   // Handle /dwodir
   config->dwoDir = args.getLastArgValue(OPT_dwodir);

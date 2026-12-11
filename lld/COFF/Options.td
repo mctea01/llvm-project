@@ -319,6 +319,12 @@ def thinlto_remote_compiler_arg : P<"thinlto-remote-compiler-arg",
 defm fat_lto_objects: B<"fat-lto-objects",
     "Use the .llvm.lto section, which contains LLVM bitcode, in fat LTO object files to perform LTO.",
     "Ignore the .llvm.lto section in relocatable object files.">;
+// link.exe's whole program optimization switch. Turns on /fat-lto-objects
+// unless that is given explicitly. The /ltcg:<value> forms of link.exe do the
+// same, except /ltcg:off, which leaves the default unchanged.
+def ltcg : F<"ltcg">,
+    HelpText<"Use the bitcode in fat LTO object files (like /fat-lto-objects)">;
+def ltcg_opt : P_priv<"ltcg">;
 def lto_obj_path : P<
     "lto-obj-path",
     "output native object for merged LTO unit to this path">;
@@ -387,7 +393,6 @@ def summary : F<"summary">;
 //==============================================================================
 
 def ignoreidl : F<"ignoreidl">;
-def ltcg : F<"ltcg">;
 def assemblydebug : F<"assemblydebug">;
 def nologo : F<"nologo">;
 def throwingnew : F<"throwingnew">;
@@ -408,7 +413,6 @@ def delay : P_priv<"delay">;
 def errorreport : P_priv<"errorreport">;
 def idlout : P_priv<"idlout">;
 def ilk : P_priv<"ilk">;
-def ltcg_opt : P_priv<"ltcg">;
 def assemblydebug_opt : P_priv<"assemblydebug">;
 def ltcgout : P_priv<"ltcgout">;
 def maxilksize : P_priv<"maxilksize">;
