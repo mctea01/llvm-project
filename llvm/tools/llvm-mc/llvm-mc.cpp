@@ -214,6 +214,12 @@ static cl::list<std::string>
                   cl::desc("With --nasm, undefine a preprocessor macro"),
                   cl::cat(MCCategory));
 
+static cl::opt<std::string> NasmYasm(
+    "nasm-yasm", cl::ValueOptional, cl::value_desc("objfmt"),
+    cl::desc("With --nasm, accept YASM's dialect: YASM's predefined macros "
+             "and Win64 SEH directives. The value is the yasm -f name"),
+    cl::cat(MCCategory));
+
 static cl::opt<bool> NasmPreprocessOnly(
     "nasm-preprocess-only",
     cl::desc("With --nasm, print the preprocessed source and stop"),
@@ -399,6 +405,9 @@ static int AssembleInput(const char *ProgName, const Target *TheTarget,
       Parser->addCommandLineOption("-U" + U);
     if (NasmPreprocessOnly)
       Parser->addCommandLineOption("-E");
+    if (NasmYasm.getNumOccurrences())
+      Parser->addCommandLineOption(NasmYasm.empty() ? "--yasm"
+                                                    : "--yasm=" + NasmYasm);
   }
 
   int Res = Parser->Run(NoInitialTextSection);

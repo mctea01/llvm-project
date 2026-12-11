@@ -2875,6 +2875,17 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
       SMLoc::getFromPointer(SM.getMemoryBuffer(MainBuffer)->getBufferStart());
   if (loadFile(MainBuffer, Name))
     return true;
+  if (!Prelude.empty()) {
+    auto Src = std::make_unique<Source>();
+    Src->FileName = Sources.back()->FileName;
+    StringRef Rest(Prelude);
+    while (!Rest.empty()) {
+      auto [PL, PR] = Rest.split('\n');
+      Src->Lines.push_back({PL.str(), CurLoc});
+      Rest = PR;
+    }
+    Sources.push_back(std::move(Src));
+  }
   Line L;
   while (nextLine(L)) {
     CurLoc = L.Loc;

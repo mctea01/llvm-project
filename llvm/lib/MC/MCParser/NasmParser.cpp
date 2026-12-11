@@ -32,6 +32,7 @@
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCParsedAsmOperand.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCSectionELF.h"
 #include "llvm/MC/MCSectionMachO.h"
@@ -142,6 +143,9 @@ class NasmParser : public MCAsmParser {
   std::vector<SMLoc> LineMap;
   bool ParsingMSInlineAsm = false;
   bool PreprocessOnly = false;
+  // YASM mode: YASM's predefined macros and Win64 SEH directives.
+  bool Yasm = false;
+  std::string YasmObjFmt;
   bool DefaultRel = false, FSRel = false, GSRel = false;
   bool DefaultSet = false, WarnedImplicitAbs = false;
   bool Bracketed = false;
@@ -298,6 +302,7 @@ private:
   bool parseStatementBody();
   bool parseInstructionStatement();
   bool parseBracketDirective();
+  bool parseYasmSehDirective(StringRef L, SMLoc Loc);
   bool parseDirective(StringRef Name, SMLoc Loc);
   bool parseEqu(StringRef Name, SMLoc Loc);
   bool parseData(unsigned Size, SMLoc Loc);
@@ -371,6 +376,15 @@ bool NasmParser::addCommandLineOption(StringRef Option) {
   }
   if (Option.consume_front("-U")) {
     CommandLineUndefines.push_back(Option.str());
+    return false;
+  }
+  // "--yasm" or "--yasm=OBJFMT": accept YASM's NASM dialect; OBJFMT is the
+  // name given to yasm -f (for __YASM_OBJFMT__ and __OUTPUT_FORMAT__).
+  if (Option.consume_front("--yasm")) {
+    if (!Option.empty() && !Option.consume_front("="))
+      return true;
+    Yasm = true;
+    YasmObjFmt = Option.lower();
     return false;
   }
   return true;
@@ -1348,6 +1362,64 @@ bool NasmParser::parseAbsoluteExpression(int64_t &Res) {
 // Driver
 //===----------------------------------------------------------------------===//
 
+/// YASM's Win64 macros for structured exception handling: each emits the
+/// prologue instruction and the bracketed directive that describes it.
+static const char YasmWin64Macros[] = R"(%imacro proc_frame 1+.nolist
+%1:
+[proc_frame %1]
+%endmacro
+%imacro endproc_frame 0.nolist
+[endproc_frame]
+%endmacro
+%imacro push_reg 1
+push %1
+[pushreg %1]
+%endmacro
+%imacro rex_push_reg 1
+db 0x48
+push %1
+[pushreg %1]
+%endmacro
+%imacro push_eflags 0
+pushfq
+[allocstack 8]
+%endmacro
+%imacro rex_push_eflags 0
+db 0x48
+pushfq
+[allocstack 8]
+%endmacro
+%imacro alloc_stack 1
+sub rsp, %1
+[allocstack %1]
+%endmacro
+%imacro save_reg 2
+mov [rsp+%2], %1
+[savereg %1 %2]
+%endmacro
+%imacro save_xmm128 2
+movdqa [rsp+%2], %1
+[savexmm128 %1 %2]
+%endmacro
+%imacro push_frame 0-1.nolist
+[pushframe %1]
+%endmacro
+%imacro set_frame 1-2
+%if %0==1
+mov %1, rsp
+%else
+lea %1, [rsp+%2]
+%endif
+[setframe %1 %2]
+%endmacro
+%imacro end_prolog 0.nolist
+[endprolog]
+%endmacro
+%imacro end_prologue 0.nolist
+[endprolog]
+%endmacro
+)";
+
 void NasmParser::definePredefinedMacros() {
   const Triple &TT = getContext().getTargetTriple();
   bool Is64 = TT.isArch64Bit();
@@ -1371,16 +1443,32 @@ void NasmParser::definePredefinedMacros() {
     Bits = 64;
   if (TT.getEnvironment() == Triple::CODE16)
     Bits = 16;
+  if (Yasm && !YasmObjFmt.empty())
+    Fmt = YasmObjFmt;
   PP.define("__OUTPUT_FORMAT__", Fmt);
   CurBits = Bits;
   PP.define("__BITS__", std::to_string(Bits));
   PP.define("__SECT__", "[section .text]");
-  PP.define("__NASM_MAJOR__", "3");
-  PP.define("__NASM_MINOR__", "2");
-  PP.define("__NASM_SUBMINOR__", "0");
-  PP.define("__NASM_PATCHLEVEL__", "0");
-  PP.define("__NASM_VERSION_ID__", "0x03020000");
-  PP.define("__NASM_VER__", "\"3.02\"");
+  if (Yasm) {
+    // YASM 1.3.0 defines these instead of the __NASM_*__ macros, which
+    // sources test to tell the two assemblers apart.
+    PP.define("__YASM_MAJOR__", "1");
+    PP.define("__YASM_MINOR__", "3");
+    PP.define("__YASM_SUBMINOR__", "0");
+    PP.define("__YASM_BUILD__", "0");
+    PP.define("__YASM_VERSION_ID__", "001030000h");
+    PP.define("__YASM_VER__", "\"1.3.0\"");
+    PP.define("__YASM_OBJFMT__", Fmt);
+    if (Format == OF_COFF && Is64)
+      PP.addPrelude(YasmWin64Macros);
+  } else {
+    PP.define("__NASM_MAJOR__", "3");
+    PP.define("__NASM_MINOR__", "2");
+    PP.define("__NASM_SUBMINOR__", "0");
+    PP.define("__NASM_PATCHLEVEL__", "0");
+    PP.define("__NASM_VERSION_ID__", "0x03020000");
+    PP.define("__NASM_VER__", "\"3.02\"");
+  }
   defineFloatMacros();
   defineTimeMacros();
   // There is no listing file, so no listing options are active.
@@ -1708,6 +1796,14 @@ bool NasmParser::parseBracketDirective() {
     Lex();
     return endDirective();
   }
+  if (Yasm && Format == OF_COFF &&
+      getContext().getTargetTriple().isArch64Bit() &&
+      StringSwitch<bool>(L)
+          .Cases({"proc_frame", "endproc_frame", "pushreg", "setframe"}, true)
+          .Cases({"allocstack", "savereg", "savexmm128", "pushframe"}, true)
+          .Case("endprolog", true)
+          .Default(false))
+    return parseYasmSehDirective(L, Loc);
   if (!isDirectiveName(L)) {
     // Unknown primitive directives are ignored, as NASM does for output
     // formats that do not understand them.
@@ -1718,6 +1814,111 @@ bool NasmParser::parseBracketDirective() {
     return endDirective();
   }
   return parseDirective(L, Loc);
+}
+
+/// YASM's Win64 SEH directives, mapped to the .seh_* operations:
+///   [proc_frame name [handler]]  [endproc_frame]  [endprolog]
+///   [pushreg reg]  [setframe reg off]  [allocstack size]
+///   [savereg reg off]  [savexmm128 xmmreg off]  [pushframe [code]]
+/// Operands may be separated by a comma or by spaces.
+bool NasmParser::parseYasmSehDirective(StringRef L, SMLoc Loc) {
+  MCStreamer &S = getStreamer();
+  auto OptComma = [&] {
+    if (getTok().is(AsmToken::Comma))
+      Lex();
+  };
+  auto Reg = [&](MCRegister &R, bool Xmm) {
+    SMLoc RLoc = getTok().getLoc(), E;
+    if (getTargetParser().parseRegister(R, RLoc, E))
+      return Error(RLoc, "expected a register");
+    std::string N = StringRef(getContext().getRegisterInfo()->getName(R)).lower();
+    bool Ok = Xmm ? StringRef(N).starts_with("xmm")
+                  : StringSwitch<bool>(N)
+                        .Cases({"rax", "rcx", "rdx", "rbx", "rsp", "rbp"}, true)
+                        .Cases({"rsi", "rdi", "r8", "r9", "r10", "r11"}, true)
+                        .Cases({"r12", "r13", "r14", "r15"}, true)
+                        .Default(false);
+    if (!Ok)
+      return Error(RLoc, Xmm ? "expected an XMM register"
+                             : "expected a 64-bit general-purpose register");
+    return false;
+  };
+  auto Value = [&](int64_t &V) {
+    OptComma();
+    SMLoc VLoc = getTok().getLoc();
+    if (parseAbsoluteExpression(V))
+      return true;
+    if (V < 0)
+      return Error(VLoc, "value must not be negative");
+    return false;
+  };
+
+  if (L == "proc_frame") {
+    StringRef Name;
+    if (getTok().isNot(AsmToken::Identifier) || parseIdentifier(Name))
+      return TokError("expected procedure name");
+    MCSymbol *Sym = getContext().getOrCreateSymbol(qualify(Name));
+    S.emitWinCFIStartProc(Sym, Loc);
+    OptComma();
+    if (!isEndOfDirective() && getTok().isNot(AsmToken::RBrac)) {
+      StringRef H;
+      if (getTok().isNot(AsmToken::Identifier) || parseIdentifier(H))
+        return TokError("expected exception handler name");
+      S.emitWinEHHandler(getContext().getOrCreateSymbol(qualify(H)),
+                         /*Unwind=*/false, /*Except=*/true, Loc);
+    }
+    return endDirective();
+  }
+  if (L == "endproc_frame") {
+    S.emitWinCFIEndProc(Loc);
+    return endDirective();
+  }
+  if (L == "endprolog") {
+    S.emitWinCFIEndProlog(Loc);
+    return endDirective();
+  }
+  if (L == "pushframe") {
+    bool Code = false;
+    if (getTok().is(AsmToken::Identifier) &&
+        getTok().getIdentifier().equals_insensitive("code")) {
+      Code = true;
+      Lex();
+    } else if (!isEndOfDirective() && getTok().isNot(AsmToken::RBrac)) {
+      return TokError("expected `code'");
+    }
+    S.emitWinCFIPushFrame(Code, Loc);
+    return endDirective();
+  }
+  if (L == "allocstack") {
+    int64_t V;
+    SMLoc VLoc = getTok().getLoc();
+    if (Value(V))
+      return true;
+    if (V == 0)
+      return Error(VLoc, "stack allocation size must be non-zero");
+    S.emitWinCFIAllocStack(V, Loc);
+    return endDirective();
+  }
+  MCRegister R;
+  if (Reg(R, L == "savexmm128"))
+    return true;
+  if (L == "pushreg") {
+    S.emitWinCFIPushReg(R, Loc);
+    return endDirective();
+  }
+  int64_t V = 0;
+  // set_frame with one operand leaves the offset out: it is zero.
+  bool NoOffset = L == "setframe" &&
+                  (isEndOfDirective() || getTok().is(AsmToken::RBrac));
+  if (!NoOffset && Value(V))
+    return true;
+  if (L == "setframe")
+    S.emitWinCFISetFrame(R, V, Loc);
+  else if (L == "savereg")
+    S.emitWinCFISaveReg(R, V, Loc);
+  else
+    S.emitWinCFISaveXMM(R, V, Loc);
+  return endDirective();
 }
 
 bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {

@@ -44,6 +44,9 @@ public:
   void undefineFromCommandLine(StringRef Name);
   /// Define a single-line macro whose body is \p Value.
   void define(StringRef Name, StringRef Value);
+  /// Source text read before the main file, like a %use package (standard
+  /// macros of an output format).
+  void addPrelude(StringRef Text) { Prelude += Text; }
 
   /// Preprocess the buffer \p MainBuffer. Each line of \p Out has an entry in
   /// \p LineMap giving the start of the source line it came from. Returns true
@@ -56,6 +59,8 @@ public:
   }
 
 private:
+  std::string Prelude;
+
   /// Single-line macro parameter modifiers (NASM 2.15).
   enum ParamFlag : unsigned {
     PF_Eval = 1,     // "=x": evaluate as a numeric expression.
