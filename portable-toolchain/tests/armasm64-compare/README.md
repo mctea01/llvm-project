@@ -57,7 +57,7 @@ $b = "build-armasm\bin"
 | `-g` | 寫 CodeView（`.debug$S`）：`S_OBJNAME`、`S_COMPILE3`（語言 MASM）、行號表與檔案雜湊。巨集展開出來的指令算在呼叫巨集的那一行 |
 | `-gh:SHA1`、`-gh:SHA256` | 檔案雜湊的演算法，預設 SHA256 |
 | `-gdwarf` | LLVM 擴充：改寫 DWARF |
-| `-list [檔名.lst]` | 寫清單檔，每行原始碼旁列出偏移和產生的位元組；`+` 是巨集展開的行，`-` 是 `IF` 為假而略過的行。沒給檔名就用原始檔名加 `.lst` |
+| `-list [檔名]` | 寫清單檔，每行原始碼旁列出偏移和產生的位元組；`+` 是巨集展開的行，`-` 是 `IF` 為假而略過的行。下一個參數不是選項，也不是 `.asm`、`.s`、`.obj`、`.o` 檔時，就當成清單檔名；沒給檔名就用原始檔名加 `.lst` |
 | `-sourcelink:檔案` | 和 `-g` 一起用時寫進目的檔：`.debug$S` 一筆 `S_SOURCELINK`（0x117E），指向 `.debug$T` 裡放檔案內容的 `LF_STRING_ID`（檔尾換行去掉） |
 
 沒有 `-g` 時，和 armasm64 一樣仍會寫一個 `.debug$S`，只含 `S_OBJNAME` 和旗標為 NoDbgInfo 的 `S_COMPILE3`，沒有行號表。
@@ -66,7 +66,10 @@ $b = "build-armasm\bin"
 
 - `EXPORT 符號 [WEAK]` 是錯誤（armasm64 回 A2039）；`IMPORT 符號 [WEAK]` 只警告並忽略。弱參考請用 `IMPORT 符號, WEAK 別名`。
 - 沒寫 `ALIGN` 的 `AREA` 對齊 8 位元組。
-- 我們接受 `RN`、`DCI` 和巨集參數預設值（`$n=1`），armasm64 不接受，所以比對案例不使用它們。
+- 我們接受 `RN`、`DCI` 和巨集參數預設值（`$n=1`），armasm64 不接受，所以比對案例不使用它們。`RN` 的名稱可以用在任何暫存器運算元的位置。
+- 運算式是 64 位元環繞運算，`INT64_MIN / -1` 得 `INT64_MIN`，`:MOD: -1` 得 0。
+- `AREA` 的 `ALIGN=` 最多 13、`ALIGN` 指示詞最多 8192，這是 COFF 區段對齊的上限，超過就是錯誤。
+- 運算元可以用後面才 `EQU` 的常數（`add x0, x1, #OFF`）：我們先跑一次不輸出的第一遍收集常數，和 armasm 的兩遍組譯一樣。這個由 16-operands 確認。
 - armasm64 的 `GET` 不接受數字開頭的檔名。
 - armasm64 的 `GET` 檔必須以 `END` 結尾，否則是錯誤。
 - `$變數` 代換算術變數時寫成 8 位十六進位數字（例如 `0000000A`），SDK 的 `Temp.` 標籤就是這樣來的。
@@ -88,8 +91,8 @@ pwsh -File llvm-project\portable-toolchain\tests\armasm64-compare\compare.ps1
 
 腳本會用 `build-armasm\bin\llvm-armasm64.exe`（或 `-Llvm` 指定的），並用 vswhere 找 `armasm64.exe`（或 `-Ms` 指定的）。每個案例的每組選項都交給兩邊組譯，再讀回兩個目的檔比較：
 
-- 比的部分：區段名稱與 COMDAT 鍵、屬性、大小、內容位元組、重定位、外部與弱外部符號。區段順序、`@comp.id`、`@feat.00`、`.file` 和區域標籤不比。
-- CodeView 另外比：`S_COMPILE3` 的語言與機器、檔案雜湊種類、行號（換算成區段內的偏移後再比）、程序、標籤和資料符號記錄，以及 `.debug$T` 的型別記錄。
+- 比的部分：區段名稱與 COMDAT 鍵、屬性、大小、內容位元組、重定位、外部與弱外部符號。區段順序、`@comp.id`、`@feat.00`、`@vol.md`、`.file`、區段符號和區域標籤這些靜態符號不比，所以 PASS 是這些項目正規化後一致。
+- CodeView 另外比：`S_COMPILE3` 的語言、旗標與機器（版本號和組譯器名稱不比）、檔案雜湊種類、行號（換算成區段內的偏移後再比）、程序、標籤和資料符號記錄，以及 `.debug$T` 的型別記錄。
 
 結果：
 

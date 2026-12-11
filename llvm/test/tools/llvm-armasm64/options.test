@@ -75,3 +75,21 @@
 # SL-NEXT:   Length: 8
 # RUN: not llvm-armasm64 -nologo -g -sourcelink:missing.json basic.asm 2>&1 | FileCheck %s --check-prefix=SLMISSING
 # SLMISSING: error: cannot read Source Link file 'missing.json'
+
+## File names in a -via file take their place in the command line.
+# RUN: echo '"via out.obj"' > files.via
+# RUN: llvm-armasm64 -nologo basic.asm -via files.via
+# RUN: llvm-readobj -h "via out.obj" | FileCheck %s --check-prefix=A64
+
+## -list takes any name that is not an option or a source or object file.
+# RUN: llvm-armasm64 -nologo -list mylist.txt basic.asm -o lst.obj
+# RUN: FileCheck %s --check-prefix=LISTNAME < mylist.txt
+# LISTNAME: basic.asm
+
+## Options of the 32-bit armasm are not -i with a directory glued on, and a
+## glued include directory that does not exist is reported.
+# RUN: not llvm-armasm64 -nologo -interwork basic.asm 2>&1 | FileCheck %s --check-prefix=INTERWORK
+# INTERWORK: error: option '-interwork' is only supported by the 32-bit armasm
+# RUN: llvm-armasm64 -nologo -inothere basic.asm -o i.obj 2>&1 | FileCheck %s --check-prefix=NODIR
+# NODIR: warning: include directory 'nothere' from '-inothere' does not exist
+

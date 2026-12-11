@@ -52,6 +52,7 @@
 #include "llvm/Support/ToolOutputFile.h"
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Host.h"
 #include "llvm/TargetParser/Triple.h"
 #include <map>
 #include <memory>
@@ -89,37 +90,33 @@ const char *const HelpText =
     "       llvm-armasm64 [options] -o objectfile sourcefile\n"
     "\n"
     "Options:\n"
-    "  -errors <file>          Write diagnostics to <file> (also -e)\n"
-    "  -g                      Generate CodeView debug information\n"
-    "  -gdwarf                 Generate DWARF debug information instead "
-    "(LLVM\n"
-    "                          extension)\n"
-    "  -gh:<SHA1|SHA256>       Checksum algorithm for source files in the "
-    "debug\n"
-    "                          information (default SHA256)\n"
-    "  -help                   Show this help (also -h, -?)\n"
-    "  -i <dir>[;<dir>...]     Add directories to the include search path\n"
-    "  -list [file]            Write a listing file (default: <source>.lst)\n"
+    "  -errors <file>           Write diagnostics to <file> (also -e)\n"
+    "  -g                       Generate CodeView debug information\n"
+    "  -gdwarf                  Generate DWARF debug information instead\n"
+    "                           (LLVM extension)\n"
+    "  -gh:<SHA1|SHA256>        Checksum algorithm for source files in the\n"
+    "                           debug information (default SHA256)\n"
+    "  -help                    Show this help (also -h, -?)\n"
+    "  -i <dir>[;<dir>...]      Add directories to the include search path\n"
+    "  -list [file]             Write a listing file (default: <source>.lst)\n"
     "  -machine <ARM64|ARM64EC> Select the target machine\n"
-    "  -noesc                  Do not treat backslash as an escape in "
+    "  -noesc                   Do not treat backslash as an escape in "
     "strings\n"
-    "  -nologo                 Do not print the banner\n"
-    "  -nowarn                 Do not print warnings\n"
-    "  -o <file>               Name of the object file\n"
-    "  -predefine \"<directive>\" Run a SETA, SETL or SETS directive first "
-    "(also -pd)\n"
-    "  -sourcelink:<file>      Source Link JSON file, written with -g\n"
-    "  -via <file>             Read more options from <file>\n"
-    "  -emit-gnu-asm           Print the translated GNU syntax and stop "
-    "(LLVM extension)\n"
-    "\n"
-    "  -guard:ehcont[-]        Mark the object as EH continuation guard "
-    "compatible\n"
-    "  -undefined:<warn|error> Report symbols that are used but neither "
-    "defined\n"
-    "                          nor declared with IMPORT or EXTERN as "
-    "warnings\n"
-    "                          (default) or errors (LLVM extension)\n"
+    "  -nologo                  Do not print the banner\n"
+    "  -nowarn                  Do not print warnings\n"
+    "  -o <file>                Name of the object file\n"
+    "  -predefine \"<directive>\"\n"
+    "                           Run a SETA, SETL or SETS directive first\n"
+    "                           (also -pd)\n"
+    "  -sourcelink:<file>       Source Link JSON file, written with -g\n"
+    "  -via <file>              Read more options from <file>\n"
+    "  -emit-gnu-asm            Print the translated GNU syntax and stop\n"
+    "                           (LLVM extension)\n"
+    "  -guard:ehcont[-]         Mark the object as EH continuation guard\n"
+    "                           compatible\n"
+    "  -undefined:<warn|error>  Report symbols that are used but neither\n"
+    "                           defined nor declared with IMPORT or EXTERN as\n"
+    "                           warnings (default) or errors (LLVM extension)\n"
     "\n"
     "Accepted for compatibility: -ignore <n>; ignored with a warning:\n"
     "-funcOverride:<name>, -errorReport:<mode>.\n";
@@ -169,6 +166,9 @@ private:
   void warning(const Twine &Msg) { message("warning", "", 0, Msg); }
 
   bool parseArgs(ArrayRef<const char *> Argv);
+  // Takes the source and object file names from PositionalArgs.
+  bool takePositional();
+  std::vector<std::string> PositionalArgs;
   void checkUndefined(const MCContext &Ctx, const armasm::Translator &T);
   void clearFunctionTypes(SmallVectorImpl<char> &ObjBuf,
                           const armasm::Translator &T);
@@ -230,6 +230,8 @@ const OptDesc OptTable[] = {
     {"32", OptKind::Arm32Only, false},
     {"coff_thumb2_only", OptKind::Arm32Only, false},
     {"oldit", OptKind::Arm32Only, false},
+    {"interwork", OptKind::Arm32Only, false},
+    {"apcs", OptKind::Arm32Only, true},
     {"emit-gnu-asm", OptKind::EmitGnu, false},
 };
 
@@ -246,13 +248,21 @@ const OptDesc *findOpt(StringRef Name) {
 } // namespace
 
 bool Driver::parseArgs(ArrayRef<const char *> Argv) {
-  std::vector<std::string> Positional;
+  // File names from -via files take their place in the command line.
+  std::vector<std::string> &Positional = PositionalArgs;
   for (size_t I = 0; I < Argv.size(); ++I) {
     StringRef A = Argv[I];
     if (A.empty())
       continue;
     bool Dash = A[0] == '-';
     bool Slash = A[0] == '/';
+    // Outside Windows, /path/to/file is a file name, not an option, even
+    // where it starts like one (/opt, /include).
+    if (Slash && !Triple(sys::getProcessTriple()).isOSWindows() &&
+        (A.drop_front().contains('/') || sys::fs::exists(A))) {
+      Positional.push_back(A.str());
+      continue;
+    }
     if (!Dash && !Slash) {
       Positional.push_back(A.str());
       continue;
@@ -275,6 +285,10 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
           (toLower(Body[0]) == 'o' || toLower(Body[0]) == 'i')) {
         D = findOpt(Body.substr(0, 1));
         Glued = Body.drop_front();
+        // -interwork and the like are not -i with a directory glued on.
+        if (D->Kind == OptKind::Include && !sys::fs::is_directory(Glued))
+          warning("include directory '" + Glued + "' from '" + A +
+                  "' does not exist");
       }
     }
     if (!D && Body.starts_with_insensitive("undefined:")) {
@@ -430,10 +444,19 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
       break;
     case OptKind::List:
       // An optional listing file name may follow.
+      // An optional listing file name may follow: any name that is not an
+      // option and not the source or object file.
       Opts.List = true;
-      if (I + 1 < Argv.size() && Argv[I + 1][0] != '-' &&
-          StringRef(Argv[I + 1]).ends_with_insensitive(".lst"))
-        Opts.ListFile = Argv[++I];
+      if (I + 1 < Argv.size()) {
+        StringRef Next = Argv[I + 1];
+        StringRef Ext = sys::path::extension(Next);
+        if (!Next.empty() && Next[0] != '-' &&
+            !(Next[0] == '/' &&
+              Triple(sys::getProcessTriple()).isOSWindows()) &&
+            !Ext.equals_insensitive(".asm") && !Ext.equals_insensitive(".s") &&
+            !Ext.equals_insensitive(".obj") && !Ext.equals_insensitive(".o"))
+          Opts.ListFile = Argv[++I];
+      }
       break;
     case OptKind::IgnoredGlued:
       break;
@@ -447,10 +470,12 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
       break;
     }
   }
+  return true;
+}
+
+bool Driver::takePositional() {
+  std::vector<std::string> &Positional = PositionalArgs;
   if (!Positional.empty()) {
-    if (!Opts.Input.empty()) {
-      Positional.insert(Positional.begin(), Opts.Input);
-    }
     Opts.Input = Positional[0];
     if (Positional.size() > 1) {
       if (!Opts.Output.empty() && Opts.Output != Positional[1]) {
@@ -885,7 +910,7 @@ bool Driver::assemble(StringRef Source) {
 }
 
 int Driver::run(ArrayRef<const char *> Argv) {
-  if (!parseArgs(Argv))
+  if (!parseArgs(Argv) || !takePositional())
     return 1;
   if (!Opts.ErrorFile.empty()) {
     std::error_code EC;
