@@ -23,6 +23,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/ADT/Twine.h"
+#include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
@@ -132,6 +133,8 @@ class X86AsmParser : public MCTargetAsmParser {
   bool NasmDwordImm = false;
   // NASM "mov r64, strict qword imm": keep the 10-byte MOV64ri form.
   bool NasmStrictQword = false;
+  // NASM O64: REX.W to merge into the instruction's REX prefix.
+  bool NasmRexW = false;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -1379,6 +1382,7 @@ private:
   /// MASM /FPi: emit a floating-point instruction with the fixups that let an
   /// emulator library replace it. Returns false if Inst is not affected.
   bool emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out);
+  bool emitWithNasmRexW(MCInst &Inst, MCStreamer &Out);
   std::unique_ptr<MCCodeEmitter> FPEmitter;
 
   bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
@@ -4154,6 +4158,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmShortBranch = false;
   NasmDwordImm = false;
   NasmStrictQword = false;
+  NasmRexW = Parser.takeNasmRexW();
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -5177,12 +5182,69 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     OS.appendContents(1, 0);
     return;
   }
+  if (NasmRexW) {
+    NasmRexW = false;
+    if (emitWithNasmRexW(Inst, Out))
+      return;
+  }
   if (!emitEmulatedFPInstruction(Inst, Out))
     Out.emitInstruction(Inst, getSTI());
 
   if (LVIInlineAsmHardening &&
       getSTI().hasFeature(X86::FeatureLVILoadHardening))
     applyLVILoadHardeningMitigation(Inst, Out);
+}
+
+// NASM O64: set REX.W in the instruction's REX prefix, or add a REX.W
+// prefix after the legacy prefixes. Returns false to fall back to a separate
+// 0x48 byte (assembly output, relaxable or VEX/EVEX/REX2 instructions).
+bool X86AsmParser::emitWithNasmRexW(MCInst &Inst, MCStreamer &Out) {
+  MCAssembler *Asm = Out.getAssemblerPtr();
+  if (!Asm || !Asm->getEmitterPtr() || !Asm->getBackendPtr() ||
+      Asm->getBackend().mayNeedRelaxation(Inst.getOpcode(), Inst.getOperands(),
+                                          getSTI())) {
+    Out.emitIntValue(0x48, 1);
+    return false;
+  }
+  SmallVector<char, 16> Code;
+  SmallVector<MCFixup, 4> Fixups;
+  Asm->getEmitter().encodeInstruction(Inst, Code, Fixups, getSTI());
+  size_t I = 0;
+  auto IsLegacyPrefix = [](uint8_t B) {
+    return B == 0x26 || B == 0x2e || B == 0x36 || B == 0x3e || B == 0x64 ||
+           B == 0x65 || B == 0x66 || B == 0x67 || B == 0xf0 || B == 0xf2 ||
+           B == 0xf3;
+  };
+  while (I < Code.size() && IsLegacyPrefix(uint8_t(Code[I])))
+    ++I;
+  if (I == Code.size()) {
+    Out.emitIntValue(0x48, 1);
+    return false;
+  }
+  uint8_t B = uint8_t(Code[I]);
+  if (B == 0xc4 || B == 0xc5 || B == 0x62 || B == 0x8f || B == 0xd5) {
+    Out.emitIntValue(0x48, 1);
+    return false;
+  }
+  if ((B & 0xf0) == 0x40) {
+    Code[I] = char(B | 0x08);
+  } else {
+    Code.insert(Code.begin() + I, char(0x48));
+    for (MCFixup &F : Fixups)
+      if (F.getOffset() >= I)
+        F.setOffset(F.getOffset() + 1);
+  }
+  auto &OS = static_cast<MCObjectStreamer &>(Out);
+  for (const MCFixup &F : Fixups)
+    OS.visitUsedExpr(*F.getValue());
+  OS.ensureHeadroom(Code.size());
+  uint32_t Base = OS.getCurFragSize();
+  for (MCFixup F : Fixups) {
+    F.setOffset(Base + F.getOffset());
+    OS.getCurrentFragment()->addFixup(F);
+  }
+  OS.appendContents(ArrayRef<char>(Code.data(), Code.size()));
+  return true;
 }
 
 bool X86AsmParser::emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out) {

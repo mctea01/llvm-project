@@ -236,6 +236,11 @@ public:
   /// encoder.
   virtual bool takeNasmAddressSizePrefix() { return false; }
 
+  /// NASM: returns true, and clears it, when an O64 prefix is pending for
+  /// the instruction being parsed. The target merges REX.W into the
+  /// instruction's own REX prefix.
+  virtual bool takeNasmRexW() { return false; }
+
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
   /// MASM: apply an option given on the assembler command line, written as

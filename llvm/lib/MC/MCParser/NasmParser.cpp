@@ -145,6 +145,7 @@ class NasmParser : public MCAsmParser {
   bool InAbsolute = false;
   unsigned CurBits = 32;
   bool PendingAddrPrefix = false;
+  bool PendingRexW = false;
   int64_t AbsCounter = 0;
   bool InStruc = false;
   std::string StrucName;
@@ -177,6 +178,11 @@ public:
   bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
   bool isParsingNasm() const override { return true; }
   bool isNasmDefaultRel() const override { return DefaultRel; }
+  bool takeNasmRexW() override {
+    bool P = PendingRexW;
+    PendingRexW = false;
+    return P;
+  }
   bool takeNasmAddressSizePrefix() override {
     bool P = PendingAddrPrefix;
     PendingAddrPrefix = false;
@@ -1189,7 +1195,7 @@ bool NasmParser::parseInstructionStatement() {
       return Error(IDLoc, "`" + Opcode + "' is only valid in 64-bit mode");
     if (Opcode[0] == 'o') {
       if (Size == 64)
-        Out.emitIntValue(0x48, 1);
+        PendingRexW = true;
       else if ((Size == 16) != (CurBits == 16))
         Out.emitIntValue(0x66, 1);
     } else if (Size != 64 && Size != CurBits) {
@@ -1205,6 +1211,10 @@ bool NasmParser::parseInstructionStatement() {
       if (PendingAddrPrefix) {
         Out.emitIntValue(0x67, 1);
         PendingAddrPrefix = false;
+      }
+      if (PendingRexW) {
+        Out.emitIntValue(0x48, 1);
+        PendingRexW = false;
       }
       Lex();
       return false;
@@ -1232,6 +1242,7 @@ bool NasmParser::parseInstructionStatement() {
   }
   if (ParseError || hasPendingError()) {
     PendingAddrPrefix = false;
+    PendingRexW = false;
     return true;
   }
   if (PendingAddrPrefix) {
