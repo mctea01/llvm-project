@@ -258,10 +258,10 @@ StringRef nasmCond(StringRef CC) {
 
 std::string nasmMnemonic(StringRef Mn) {
   static const StringMap<StringRef> Renames = {
-      {"movabs", "mov"},    {"pushal", "pusha"}, {"popal", "popa"},
-      {"pushaw", "pushaw"}, {"pushfd", "pushf"}, {"popfd", "popf"},
-      {"iretd", "iret"},    {"ljmp", "jmp"},     {"lcall", "call"},
-      {"lretq", "retfq"}};
+      {"movabs", "mov"},     {"pushal", "pusha"}, {"popal", "popa"},
+      {"pushaw", "pushaw"},  {"iretd", "iret"},   {"ljmp", "jmp"},
+      {"lcall", "call"},     {"lretq", "retfq"},  {"fcompi", "fcomip"},
+      {"fucompi", "fucomip"}};
   auto It = Renames.find(Mn);
   if (It != Renames.end())
     return It->second.str();
@@ -307,10 +307,26 @@ bool omitsMemSize(StringRef Mn) {
       "fxrstor64", "xsave",   "xrstor",     "xsaveopt", "xsavec",  "xsaves",
       "xrstors",   "clflush", "clflushopt", "clwb",     "invlpg",  "lea",
       "bound",     "lds",     "les",        "lfs",      "lgs",     "lss",
-      "arpl",      "lar",     "lsl"};
+      "arpl",      "lar",     "lsl",        "pinsrb",   "palignr"};
   if (Set.contains(Mn))
     return true;
   return Mn.starts_with("set");
+}
+
+/// MMX and SSE2 integer operations (0F 60-6D, 70, 74-76, D1-FE) and
+/// CMPPD/CMPSD: NDISASM prints their memory operand without a size.
+bool omitsVecMemSize(bool Legacy, unsigned Map, uint8_t Opc,
+                     unsigned OpPrefix) {
+  if (!Legacy || Map != X86II::TB)
+    return false;
+  if (Opc == 0xD6 || Opc == 0xD7 || Opc == 0xE7 || Opc == 0xF7)
+    return false;
+  if (Opc == 0xC2)
+    return OpPrefix == X86II::PD || OpPrefix == X86II::XD;
+  if (Opc == 0xF0)
+    return OpPrefix != X86II::XD;
+  return Opc == 0xE6 || (Opc >= 0x60 && Opc <= 0x6D) || Opc == 0x70 ||
+         (Opc >= 0x74 && Opc <= 0x76) || (Opc >= 0xD1 && Opc <= 0xFE);
 }
 
 /// Mnemonics that keep a memory size although a general-purpose register is
@@ -440,6 +456,14 @@ std::string NasmInstFormatter::format(const MCInst &MI, ArrayRef<uint8_t> Bytes,
   IntelText IT = splitIntel(Text);
   std::string Mn = nasmMnemonic(IT.Mnemonic);
   SmallVector<std::string, 4> &Ops = IT.Operands;
+  // PUSHF/POPF: NDISASM adds W or D only for a size other than the mode's.
+  if (StringRef(Mn).starts_with("pushf") || StringRef(Mn).starts_with("popf")) {
+    StringRef Base = StringRef(Mn).starts_with("push") ? "pushf" : "popf";
+    unsigned Size = Bits == 64 ? (R.Op66 ? 16 : 64)
+                    : R.Op66   ? (Bits == 16 ? 32 : 16)
+                               : Bits;
+    Mn = (Base + (Size == Bits ? "" : Size == 16 ? "w" : "d")).str();
+  }
 
   unsigned Map = TSFlags & X86II::OpMapMask;
   unsigned Enc = TSFlags & X86II::EncodingMask;
@@ -504,7 +528,8 @@ std::string NasmInstFormatter::format(const MCInst &MI, ArrayRef<uint8_t> Bytes,
       if (S.contains('[')) {
         std::string Kw = sizeKeyword(S);
         bool Far = IT.Mnemonic == "ljmp" || IT.Mnemonic == "lcall";
-        if (Far || omitsMemSize(Mn) || (HasGPR && !keepsMemSizeWithGPR(Mn)))
+        if (Far || omitsMemSize(Mn) || (HasGPR && !keepsMemSizeWithGPR(Mn)) ||
+            omitsVecMemSize(Legacy, Map, Opc, OpPrefix))
           Kw.clear();
         std::string M = Kw;
         if (Far)
@@ -646,14 +671,16 @@ std::string NasmInstFormatter::format(const MCInst &MI, ArrayRef<uint8_t> Bytes,
         std::string Kw;
         if (ImmSize == 1) {
           U &= 0xff;
-          if (!Legacy || Map == X86II::TA ||
+          if (!Legacy || (Map == X86II::TA && Opc != 0x0F) ||
               (Map == X86II::OB && (Opc == 0xC0 || Opc == 0xC1)) ||
-              (Map == X86II::TB && (Opc == 0xBA || Opc == 0xA4 || Opc == 0xAC)))
+              (Map == X86II::TB &&
+               (Opc == 0xBA || Opc == 0xA4 || Opc == 0xAC || Opc == 0xC6)))
             Kw = "byte ";
         } else if (ImmSize == 2) {
           U &= 0xffff;
         } else if (ImmSize == 4) {
-          if (X86II::isImmSigned(TSFlags))
+          // IMUL's "dword" immediate is printed as its 32 bits.
+          if (X86II::isImmSigned(TSFlags) && !(Map == X86II::OB && Opc == 0x69))
             U = (uint64_t)(int64_t)(int32_t)V;
           else
             U &= 0xffffffff;
