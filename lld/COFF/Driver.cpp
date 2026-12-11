@@ -801,10 +801,12 @@ void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
     WinSysRoot = A->getValue();
 
   // Portable toolchain: <install root>/sysroot/msvc (an xwin splat with the
-  // /winsysroot layout) acts as an implicit /winsysroot unless a sysroot, VC
-  // tools or SDK directory is given explicitly. %LIB% is then ignored, like
-  // the clang driver does with the same sysroot.
+  // /winsysroot layout) takes the place of the Visual Studio installation
+  // search, unless a sysroot, VC tools or SDK directory is given explicitly.
+  // A %LIB% that is set (and not ignored by /lldignoreenv) keeps precedence,
+  // as in upstream lld-link.
   if (!WinSysRoot && !VCToolsDir && !Args.hasArg(OPT_winsdkdir) &&
+      (Args.hasArg(OPT_lldignoreenv) || !Process::GetEnv("LIB")) &&
       !installRoot.empty() &&
       Args.hasFlag(OPT_portablesysroot, OPT_portablesysroot_no, true)) {
     SmallString<128> root(installRoot), vc, sdk;

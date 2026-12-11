@@ -27,10 +27,16 @@
 # RUN: %t.dir/bin/lld-link %p/Inputs/hello64.obj extra.obj rt.obj /defaultlib:std64 \
 # RUN:   /entry:main /include:extra /include:rt /out:%t.dir/c.exe
 
-## The LIB environment variable is ignored, as in the clang driver.
-# RUN: env LIB=%t.dir/sysroot/msvc/VC/Tools/MSVC/1.1.1.1/lib/x86 not %t.dir/bin/lld-link \
-# RUN:   %p/Inputs/hello64.obj std32.lib /entry:main /out:%t.dir/d.exe 2>&1 \
-# RUN:   | FileCheck --check-prefix=NO32 %s
+## A LIB environment variable that is set takes precedence, as upstream:
+## the portable sysroot is then not searched.
+# RUN: mkdir -p %t.dir/envlib && cp %p/Inputs/std64.lib %t.dir/envlib/env64.lib
+# RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link %p/Inputs/hello64.obj env64.lib \
+# RUN:   /entry:main /out:%t.dir/d.exe
+# RUN: env LIB=%t.dir/envlib not %t.dir/bin/lld-link %p/Inputs/hello64.obj \
+# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d2.exe 2>&1 | FileCheck --check-prefix=NO64 %s
+## With /lldignoreenv the portable sysroot is used again.
+# RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link /lldignoreenv %p/Inputs/hello64.obj \
+# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d3.exe
 
 ## An explicit sysroot, or /portablesysroot:no, turns it off.
 # RUN: not %t.dir/bin/lld-link %p/Inputs/hello64.obj /winsysroot:%t.dir/other \
