@@ -70,6 +70,7 @@ struct Macro {
   std::vector<std::string> Params;
   std::vector<std::optional<std::string>> Defaults;
   std::vector<SrcLine> Body;
+  unsigned File = 0; // the file that defines the macro
 };
 
 struct MacroCtx {
@@ -2377,17 +2378,6 @@ struct Translator::Impl {
       return Flow::Normal;
     }
     unsigned F = addFile(*Path, (*Buf)->getBuffer());
-    if (Opts.CodeView) {
-      // armasm64 lists every GET file in the checksum table, even one that
-      // writes no instructions, after the file that reads it.
-      std::string Text;
-      cvFile(Cur.File, Text);
-      cvFile(F, Text);
-      if (!Text.empty()) {
-        Text.pop_back();
-        emit(Text);
-      }
-    }
     Loc Saved = Cur;
     ++IncludeDepth;
     Flow R = process(linesOf(F), /*InMacro=*/false);
@@ -2423,6 +2413,17 @@ struct Translator::Impl {
         A = M.Defaults[I].value_or("");
       Ctx.Args[M.Params[I]] = unquoteArg(A);
     }
+    if (Opts.CodeView && M.File && Cur.File && M.File != Cur.File) {
+      // armasm64 lists a GET file in the checksum table once a macro that it
+      // defines is expanded, even when the file writes no instructions.
+      std::string Text;
+      cvFile(Cur.File, Text);
+      cvFile(M.File, Text);
+      if (!Text.empty()) {
+        Text.pop_back();
+        emit(Text);
+      }
+    }
     MacroStack.push_back(&Ctx);
     Loc Saved = Cur;
     Flow R = process(M.Body, /*InMacro=*/true);
@@ -2444,6 +2445,7 @@ struct Translator::Impl {
     Stmt Proto = split(stripComment(Lines[I].Text));
     Macro M;
     M.Name = Proto.Op;
+    M.File = Start.File;
     if (M.Name.empty()) {
       error("macro prototype needs a name");
       return false;

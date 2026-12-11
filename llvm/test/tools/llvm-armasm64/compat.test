@@ -148,9 +148,17 @@
 ## A WHILE line counts each time it is tested and a WEND line after each
 ## pass and at the end: line 15 here comes after 6 lines of defs.inc, the
 ## 2 LCLA and SETA lines, 4 WHILE, 3 x 2 body and 4 WEND lines. A GET file
-## is in the checksum table even when it writes no instructions.
+## is in the checksum table only once a macro that it defines is expanded:
+## nothing here uses defs.inc.
 # RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/cvwhile.asm -o cvwhile.obj
 # RUN: llvm-readobj --codeview cvwhile.obj | FileCheck %s --check-prefix=CVWHILE
 # CVWHILE:      DisplayName: _lc001_000037_
 # CVWHILE:      Filename: {{.*}}cvwhile.asm
-# CVWHILE-NEXT: Filename: {{.*}}defs.inc
+# CVWHILE-NOT:  Filename: {{.*}}defs.inc
+
+## include.asm expands RET2 from defs.inc, which then is in the table even
+## though the line entries of the macro name include.asm.
+# RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/include.asm -o cvget.obj
+# RUN: llvm-readobj --codeview cvget.obj | FileCheck %s --check-prefix=CVGET
+# CVGET:      Filename: {{.*}}include.asm
+# CVGET-NEXT: Filename: {{.*}}defs.inc
