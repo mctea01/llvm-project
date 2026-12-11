@@ -1202,6 +1202,15 @@ SanitizerArgs::SanitizerArgs(const ToolChain &TC,
         }
       }
     }
+    if (const Arg *A = Args.getLastArg(options::OPT_fms_runtime_lib_EQ)) {
+      StringRef RT = A->getValue();
+      if ((RT == "static_dbg" || RT == "dll_dbg") && DiagnoseErrors) {
+        D.Diag(clang::diag::err_drv_argument_not_allowed_with)
+            << A->getAsString(Args)
+            << lastArgumentForMask(D, Args, SanitizerKind::Address);
+        D.Diag(clang::diag::note_drv_address_sanitizer_debug_runtime);
+      }
+    }
 
     StableABI = Args.hasFlag(options::OPT_fsanitize_stable_abi,
                              options::OPT_fno_sanitize_stable_abi, false);

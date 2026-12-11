@@ -400,9 +400,17 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back(Args.MakeArgString("-debug"));
     CmdArgs.push_back(Args.MakeArgString("-incremental:no"));
     CmdArgs.push_back(TC.getCompilerRTArgString(Args, "asan_dynamic"));
+    // Pick the thunk for the CRT the objects were compiled with: the last of
+    // /MD, /MDd, /MT, /MTd, overridden by -fms-runtime-lib= as in
+    // Clang::AddClangCLArgs, or an explicit -D_DLL.
+    bool DynamicCRT = false;
+    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_M_Group))
+      DynamicCRT = A->getOption().matches(options::OPT__SLASH_MD) ||
+                   A->getOption().matches(options::OPT__SLASH_MDd);
+    if (const Arg *A = Args.getLastArg(options::OPT_fms_runtime_lib_EQ))
+      DynamicCRT = StringRef(A->getValue()).starts_with("dll");
     auto defines = Args.getAllArgValues(options::OPT_D);
-    if (Args.hasArg(options::OPT__SLASH_MD, options::OPT__SLASH_MDd) ||
-        llvm::is_contained(defines, "_DLL")) {
+    if (DynamicCRT || llvm::is_contained(defines, "_DLL")) {
       // Make sure the dynamic runtime thunk is not optimized out at link time
       // to ensure proper SEH handling.
       CmdArgs.push_back(Args.MakeArgString(

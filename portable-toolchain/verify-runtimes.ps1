@@ -95,27 +95,63 @@ foreach ($t in $msvc) {
             }
         }
     }
-    Step "$t libc++" {
+    $dllDir = if ($t -match "^x86_64") { Join-Path $Prefix "bin" } else { Join-Path $Prefix "bin\$t" }
+    $inc = Join-Path $Prefix "include\c++\v1"
+    # libc++ /MD: c++.dll through its import library c++.lib.
+    Step "$t libc++ /MD (c++.dll)" {
         $cfg = Join-Path $Prefix "include\$t\c++\v1"
         Need $cfg
         Need (Join-Path $libdir "c++.lib")
         if ($LASTEXITCODE -eq 0) {
-            # Link the import library c++.lib and put c++.dll next to the program.
-            clang++ --target=$t -nostdinc++ -isystem $cfg -isystem (Join-Path $Prefix "include\c++\v1") `
-                -O2 cxx.cpp -L $libdir -lc++ -o "cxx_$tag.exe"
+            clang++ --target=$t -fms-runtime-lib=dll -nostdinc++ -isystem $cfg -isystem $inc `
+                -O2 cxx.cpp -L $libdir -lc++ -o "cxx_md_$tag.exe"
             if ($? -and $run) {
-                $dllDir = if ($t -match "^x86_64") { Join-Path $Prefix "bin" } else { Join-Path $Prefix "bin\$t" }
                 Copy-Item (Join-Path $dllDir "c++.dll") . -Force
-                & ".\cxx_$tag.exe"
+                & ".\cxx_md_$tag.exe"
             }
         }
     }
+    # libc++ /MD static: lib\<triple>\libc++.lib. The main __config_site
+    # defaults to dllimport, so turn the annotations off.
+    Step "$t libc++ /MD (libc++.lib)" {
+        $cfg = Join-Path $Prefix "include\$t\c++\v1"
+        Need $cfg
+        Need (Join-Path $libdir "libc++.lib")
+        if ($LASTEXITCODE -eq 0) {
+            clang++ --target=$t -fms-runtime-lib=dll -D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS `
+                -nostdinc++ -isystem $cfg -isystem $inc `
+                -O2 cxx.cpp -L $libdir -llibc++ -o "cxx_mds_$tag.exe"
+            if ($? -and $run) { & ".\cxx_mds_$tag.exe" }
+        }
+    }
+    # libc++ /MT: the static libc++.lib of the "mt" multilib.
+    Step "$t libc++ /MT (mt\libc++.lib)" {
+        $cfg = Join-Path $Prefix "include\$t\mt\c++\v1"
+        Need $cfg
+        Need (Join-Path $libdir "mt\libc++.lib")
+        if ($LASTEXITCODE -eq 0) {
+            clang++ --target=$t -fms-runtime-lib=static -fmultilib-flag=mt -nostdinc++ -isystem $cfg -isystem $inc `
+                -O2 cxx.cpp -L (Join-Path $libdir "mt") -llibc++ -o "cxx_mt_$tag.exe"
+            if ($? -and $run) { & ".\cxx_mt_$tag.exe" }
+        }
+    }
+    # OpenMP and the builtins do not depend on the CRT: link them with /MD too.
+    Step "$t OpenMP /MD" {
+        clang --target=$t -fms-runtime-lib=dll -fopenmp -O2 omp.c -o "omp_md_$tag.exe"
+        if ($? -and $run) {
+            $old = $env:PATH; $env:PATH = "$dllDir;$old"
+            & ".\omp_md_$tag.exe"; $code = $LASTEXITCODE
+            $env:PATH = $old; $global:LASTEXITCODE = $code
+        }
+    }
     if ($t -match "^(x86_64|i686)") {
-        Step "$t AddressSanitizer" {
-            clang --target=$t -fsanitize=address -O1 asan.c -o "asan_$tag.exe"
-            if ($? -and $run) {
-                Copy-Item (Join-Path $rt "clang_rt.asan_dynamic.dll") . -Force
-                & ".\asan_$tag.exe"
+        foreach ($crt in @("static", "dll")) {
+            Step "$t AddressSanitizer -fms-runtime-lib=$crt" {
+                clang --target=$t -fms-runtime-lib=$crt -fsanitize=address -O1 asan.c -o "asan_${crt}_$tag.exe"
+                if ($? -and $run) {
+                    Copy-Item (Join-Path $rt "clang_rt.asan_dynamic.dll") . -Force
+                    & ".\asan_${crt}_$tag.exe"
+                }
             }
         }
     }
