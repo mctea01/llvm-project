@@ -286,6 +286,17 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                             llvm::archToLegacyVCArch(TC.getArch()));
     CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + DIAPath));
   }
+  // Portable toolchain: %LIB% is searched first and the portable sysroot
+  // after it, so build systems that put their libraries (or a full MSVC
+  // environment) into LIB keep working and the CRT/SDK are still found.
+  // lld-link gets -lldignoreenv, so LIB is passed here to keep that order.
+  if (TC.usingPortableSysroot())
+    if (std::optional<std::string> Env = llvm::sys::Process::GetEnv("LIB")) {
+      SmallVector<StringRef, 8> Dirs;
+      StringRef(*Env).split(Dirs, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+      for (StringRef Dir : Dirs)
+        CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + Dir));
+    }
   if (!llvm::sys::Process::GetEnv("LIB") || TC.usingPortableSysroot() ||
       Args.hasArg(options::OPT__SLASH_vctoolsdir,
                   options::OPT__SLASH_vctoolsversion,
@@ -1074,15 +1085,15 @@ void MSVCToolChain::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
 
   // Honor %INCLUDE% and %EXTERNAL_INCLUDE%. It should have essential search
   // paths set by vcvarsall.bat. Skip if the user expressly set any of the
-  // Windows SDK or VC Tools options.
-  if (!usingPortableSysroot() &&
-      !DriverArgs.hasArg(
+  // Windows SDK or VC Tools options. With the portable sysroot they are
+  // searched first and the sysroot directories follow as a fallback.
+  if (!DriverArgs.hasArg(
           options::OPT__SLASH_vctoolsdir, options::OPT__SLASH_vctoolsversion,
           options::OPT__SLASH_winsysroot, options::OPT__SLASH_winsdkdir,
           options::OPT__SLASH_winsdkversion)) {
     bool Found = AddSystemIncludesFromEnv("INCLUDE");
     Found |= AddSystemIncludesFromEnv("EXTERNAL_INCLUDE");
-    if (Found)
+    if (Found && !usingPortableSysroot())
       return;
   }
 

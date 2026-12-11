@@ -27,16 +27,16 @@
 # RUN: %t.dir/bin/lld-link %p/Inputs/hello64.obj extra.obj rt.obj /defaultlib:std64 \
 # RUN:   /entry:main /include:extra /include:rt /out:%t.dir/c.exe
 
-## A LIB environment variable that is set takes precedence, as upstream:
-## the portable sysroot is then not searched.
+## A LIB environment variable is searched first; the portable sysroot stays
+## available after it.
 # RUN: mkdir -p %t.dir/envlib && cp %p/Inputs/std64.lib %t.dir/envlib/env64.lib
 # RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link %p/Inputs/hello64.obj env64.lib \
 # RUN:   /entry:main /out:%t.dir/d.exe
-# RUN: env LIB=%t.dir/envlib not %t.dir/bin/lld-link %p/Inputs/hello64.obj \
-# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d2.exe 2>&1 | FileCheck --check-prefix=NO64 %s
-## With /lldignoreenv the portable sysroot is used again.
-# RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link /lldignoreenv %p/Inputs/hello64.obj \
-# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d3.exe
+# RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link %p/Inputs/hello64.obj \
+# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d2.exe
+# RUN: env LIB=%t.dir/envlib not %t.dir/bin/lld-link /lldignoreenv %p/Inputs/hello64.obj \
+# RUN:   env64.lib /entry:main /out:%t.dir/d3.exe 2>&1 | FileCheck --check-prefix=NOENV %s
+# NOENV: could not open 'env64.lib'
 
 ## An explicit sysroot, or /portablesysroot:no, turns it off.
 # RUN: not %t.dir/bin/lld-link %p/Inputs/hello64.obj /winsysroot:%t.dir/other \

@@ -14,36 +14,42 @@
 // RUN: ln -s %clang %t/bin/clang
 // RUN: ln -s %clang %t/bin/clang-cl
 
-// Include paths come from the portable sysroot; INCLUDE is ignored; the
-// global <prefix>/include comes last.
-// RUN: env INCLUDE=/bogus/include %t/bin/clang -no-canonical-prefixes \
+// Include paths come from the portable sysroot; the global <prefix>/include
+// comes last.
+// RUN: %t/bin/clang -no-canonical-prefixes \
 // RUN:   --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=INC -DROOT=%t %s
-// INC-NOT: /bogus/include
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/include"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/ucrt"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/shared"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/um"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/winrt"
 // INC: "-internal-isystem" "[[ROOT]]/include"
-// INC-NOT: /bogus/include
+
+// INCLUDE and EXTERNAL_INCLUDE are searched before the portable sysroot.
+// RUN: env INCLUDE=/env/include EXTERNAL_INCLUDE=/env/external %t/bin/clang \
+// RUN:   -no-canonical-prefixes --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=ENVINC -DROOT=%t %s
+// ENVINC: "-internal-isystem" "/env/include"
+// ENVINC-SAME: "-internal-isystem" "/env/external"
+// ENVINC-SAME: "-internal-isystem" "[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/include"
 
 // Same for clang-cl.
 // RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
 // RUN:   -### -c -- %s 2>&1 | FileCheck --check-prefix=INC -DROOT=%t %s
 
-// Linking defaults to lld-link with the portable library paths; LIB is
-// ignored.
-// RUN: env LIB=/bogus/lib %t/bin/clang -no-canonical-prefixes \
+// Linking defaults to lld-link with the portable library paths; LIB entries
+// come first.
+// RUN: env LIB="/env/lib1;/env/lib2" %t/bin/clang -no-canonical-prefixes \
 // RUN:   --target=x86_64-pc-windows-msvc -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LINK -DROOT=%t %s
 // LINK: "{{[^"]*}}lld-link{{(.exe)?}}"
+// LINK-SAME: "-libpath:/env/lib1" "-libpath:/env/lib2"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/lib/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/um/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/lib"
 // LINK-SAME: "-lldignoreenv"
-// LINK-NOT: /bogus/lib
 
 // Explicit -L directories are searched before <prefix>/lib.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
