@@ -85,3 +85,10 @@ db XK(xp)
 ; CHECK-NEXT: db 1+5
 ; CHECK-NEXT: db (1)+(6)
 ; CHECK-NEXT: db a1
+
+; A function-like expansion that ends in a macro name is rescanned together
+; with the argument list that follows it.
+%define FN(x) x
+%define PICK(x) x
+db PICK(FN)(2)
+; CHECK-NEXT: db 2

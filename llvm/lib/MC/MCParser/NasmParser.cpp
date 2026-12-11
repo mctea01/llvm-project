@@ -1416,14 +1416,17 @@ bool NasmParser::parseDataItem(unsigned Size) {
     return false;
   }
   // Floating-point constant.
-  bool IsFloat = T.is(AsmToken::Real);
-  if ((T.is(AsmToken::Minus) || T.is(AsmToken::Plus)) &&
-      Lexer.peekTok().is(AsmToken::Real))
-    IsFloat = true;
-  if (T.is(AsmToken::Identifier)) {
-    std::string N = canonicalSpecial(T.getIdentifier());
-    IsFloat |= N == "__infinity__" || N == "__nan__" || N == "__qnan__" ||
-               N == "__snan__";
+  auto IsSpecialFloat = [&](const AsmToken &Tok) {
+    if (!Tok.is(AsmToken::Identifier))
+      return false;
+    std::string N = canonicalSpecial(Tok.getIdentifier());
+    return N == "__infinity__" || N == "__nan__" || N == "__qnan__" ||
+           N == "__snan__";
+  };
+  bool IsFloat = T.is(AsmToken::Real) || IsSpecialFloat(T);
+  if (T.is(AsmToken::Minus) || T.is(AsmToken::Plus)) {
+    AsmToken Next = Lexer.peekTok();
+    IsFloat = Next.is(AsmToken::Real) || IsSpecialFloat(Next);
   }
   if (IsFloat) {
     APInt Bits;

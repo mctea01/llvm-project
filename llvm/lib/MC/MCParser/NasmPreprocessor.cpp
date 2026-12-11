@@ -473,6 +473,36 @@ bool NasmPreprocessor::paste(std::vector<Token> &Toks) {
   return Changed;
 }
 
+// An expansion ending in a macro name can call it with the argument list
+// that follows: "%define A B" then "A(1)" invokes "B(1)". If Body ends in an
+// identifier and In[Last+1...] starts with a balanced "(...)", that list is
+// appended to Body. Returns the index of the last token of In consumed.
+static size_t appendTrailingCall(std::vector<Token> &Body,
+                                 const std::vector<Token> &In, size_t Last) {
+  size_t L = Body.size();
+  while (L > 0 && Body[L - 1].Kind == NasmPreprocessor::TK_Space)
+    --L;
+  size_t J = Last + 1;
+  while (J < In.size() && In[J].Kind == NasmPreprocessor::TK_Space)
+    ++J;
+  if (L == 0 || Body[L - 1].Kind != NasmPreprocessor::TK_Ident ||
+      J >= In.size() || In[J].Kind != NasmPreprocessor::TK_Op ||
+      In[J].Text != "(")
+    return Last;
+  int Depth = 0;
+  for (size_t K = J; K < In.size(); ++K) {
+    if (In[K].Kind != NasmPreprocessor::TK_Op)
+      continue;
+    if (In[K].Text == "(") {
+      ++Depth;
+    } else if (In[K].Text == ")" && --Depth == 0) {
+      Body.insert(Body.end(), In.begin() + Last + 1, In.begin() + K + 1);
+      return K;
+    }
+  }
+  return Last;
+}
+
 bool NasmPreprocessor::expand(const std::vector<Token> &In,
                               std::vector<Token> &Out,
                               std::vector<const SLMacro *> &Active) {
@@ -547,6 +577,7 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
             }
           }
           paste(Body);
+          size_t Next = appendTrailingCall(Body, In, K);
           Active.push_back(M);
           bool Err = expand(Body, Out, Active);
           Active.pop_back();
@@ -554,7 +585,7 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
             --ExpansionDepth;
             return true;
           }
-          I = K;
+          I = Next;
           continue;
         }
       }
@@ -562,32 +593,7 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
     if (const SLMacro *M = findMacro(T.Text, -1, Active)) {
       std::vector<Token> Body = M->Body;
       paste(Body);
-      size_t Next = I;
-      // An expansion ending in a macro name can call it with the argument
-      // list that follows: "%define A B" then "A(1)" invokes "B(1)".
-      size_t L = Body.size();
-      while (L > 0 && Body[L - 1].Kind == TK_Space)
-        --L;
-      size_t J = I + 1;
-      while (J < In.size() && In[J].Kind == TK_Space)
-        ++J;
-      if (L > 0 && Body[L - 1].Kind == TK_Ident && J < In.size() &&
-          In[J].Kind == TK_Op && In[J].Text == "(") {
-        int Depth = 0;
-        size_t K = J;
-        for (; K < In.size(); ++K) {
-          if (In[K].Kind != TK_Op)
-            continue;
-          if (In[K].Text == "(")
-            ++Depth;
-          else if (In[K].Text == ")" && --Depth == 0)
-            break;
-        }
-        if (K < In.size()) {
-          Body.insert(Body.end(), In.begin() + I + 1, In.begin() + K + 1);
-          Next = K;
-        }
-      }
+      size_t Next = appendTrailingCall(Body, In, I);
       Active.push_back(M);
       bool Err = expand(Body, Out, Active);
       Active.pop_back();

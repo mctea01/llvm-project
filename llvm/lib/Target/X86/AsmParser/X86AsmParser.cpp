@@ -135,6 +135,9 @@ class X86AsmParser : public MCTargetAsmParser {
   bool NasmStrictQword = false;
   // NASM O64: REX.W to merge into the instruction's REX prefix.
   bool NasmRexW = false;
+  // NASM "jmp dword label" / "call word label": the explicit branch operand
+  // size, or 0.
+  unsigned NasmBranchSize = 0;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -3636,6 +3639,20 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   if (Parser.parseExpression(Val, End))
     return true;
   if (isNasmBranch(Name)) {
+    if (Size) {
+      // Only a near JMP or CALL takes an operand size, and it must be one
+      // the mode can encode: WORD or DWORD outside 64-bit mode, QWORD in it.
+      std::string L = Name.lower();
+      if ((L != "jmp" && L != "call") || Size == 8)
+        return Error(Start, "mismatch in operand sizes");
+      if (is64BitMode() != (Size == 64))
+        return Error(Start, "instruction not supported in " +
+                                Twine(is64BitMode()   ? 64
+                                      : is32BitMode() ? 32
+                                                      : 16) +
+                                "-bit mode");
+      NasmBranchSize = Size;
+    }
     Operands.push_back(X86Operand::CreateMem(
         getPointerWidth(), Val, Start, End, Size, /*SymName=*/StringRef(),
         /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
@@ -4159,6 +4176,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmDwordImm = false;
   NasmStrictQword = false;
   NasmRexW = Parser.takeNasmRexW();
+  NasmBranchSize = 0;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4754,6 +4772,25 @@ static bool convertSSEToAVX(MCInst &Inst) {
 }
 
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
+  // NASM "jmp word label" and friends: the operand size selects the
+  // displacement width, and the branch is not relaxed.
+  if (NasmBranchSize) {
+    unsigned Size = NasmBranchSize;
+    NasmBranchSize = 0;
+    unsigned Opc = Inst.getOpcode();
+    unsigned New = 0;
+    if (Opc == X86::JMP_1 || Opc == X86::JMP_2 || Opc == X86::JMP_4)
+      New = Size == 16 ? X86::JMP_2 : X86::JMP_4;
+    else if (Opc == X86::CALLpcrel16 || Opc == X86::CALLpcrel32 ||
+             Opc == X86::CALL64pcrel32)
+      New = Size == 16   ? X86::CALLpcrel16
+            : Size == 64 ? X86::CALL64pcrel32
+                         : X86::CALLpcrel32;
+    if (New && New != Opc) {
+      Inst.setOpcode(New);
+      return true;
+    }
+  }
   // NASM gives "mov r64, symbol" a full 64-bit immediate, and turns
   // "mov r64, imm" with an unsigned 32-bit imm into "mov r32, imm".
   if (getParser().isParsingNasm() && NasmStrictQword &&
