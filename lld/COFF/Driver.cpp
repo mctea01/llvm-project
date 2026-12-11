@@ -39,6 +39,8 @@
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Parallel.h"
+#include "llvm/Demangle/Demangle.h"
+#include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/TarWriter.h"
@@ -1546,8 +1548,29 @@ void LinkerDriver::pullArm64ECIcallHelper() {
 // explicitly specified. The automatic behavior can be disabled using the
 // -exclude-all-symbols option, so that lld-link behaves like link.exe rather
 // than MinGW in the case that nothing is explicitly exported.
+//
+// /exportglob and /exportglobcxx (from ld.lld --msvc-coff --version-script)
+// export the defined symbols that match, with the same exclusions; with
+// -export-all-symbols every eligible symbol is exported anyway. In MSVC mode
+// (not MinGW) nothing is exported automatically unless one of these options
+// is given.
 void LinkerDriver::maybeExportMinGWSymbols(const opt::InputArgList &args) {
-  if (!args.hasArg(OPT_export_all_symbols)) {
+  bool exportAll = args.hasArg(OPT_export_all_symbols);
+  std::vector<GlobPattern> cGlobs, cxxGlobs;
+  for (auto *arg : args.filtered(OPT_exportglob, OPT_exportglobcxx)) {
+    Expected<GlobPattern> pat = GlobPattern::create(arg->getValue());
+    if (!pat) {
+      Err(ctx) << "/" << arg->getSpelling() << ": " << pat.takeError();
+      continue;
+    }
+    (arg->getOption().matches(OPT_exportglob) ? cGlobs : cxxGlobs)
+        .push_back(std::move(*pat));
+  }
+  bool useGlobs = !exportAll && (!cGlobs.empty() || !cxxGlobs.empty());
+
+  if (!exportAll && !useGlobs) {
+    if (!ctx.config.mingw)
+      return;
     if (!ctx.config.dll)
       return;
 
@@ -1571,10 +1594,47 @@ void LinkerDriver::maybeExportMinGWSymbols(const opt::InputArgList &args) {
       for (StringRef sym : vec)
         exporter.addExcludedSymbol(symtab.mangle(sym));
     }
+    for (auto *arg : args.filtered(OPT_exclude_libs))
+      exporter.addExcludedLibs(arg->getValue());
+
+    auto matchesGlobs = [&](StringRef name) {
+      if (name.starts_with("?")) {
+        if (cxxGlobs.empty())
+          return false;
+        // GNU ld matches the demangled name without return type, e.g.
+        // "ns::f(int)" or "ns::f()".
+        std::string demangled;
+        if (char *d = microsoftDemangle(
+                std::string_view(name.data(), name.size()), nullptr, nullptr,
+                MSDemangleFlags(MSDF_NoAccessSpecifier |
+                                MSDF_NoCallingConvention | MSDF_NoReturnType |
+                                MSDF_NoMemberType | MSDF_NoVariableType |
+                                MSDF_NoTagSpecifier | MSDF_NoVoidParameter))) {
+          demangled = d;
+          std::free(d);
+        } else {
+          demangled = name.str();
+        }
+        return llvm::any_of(cxxGlobs, [&](const GlobPattern &g) {
+          return g.match(demangled);
+        });
+      }
+      // Match the C name: without the i386 leading underscore.
+      StringRef cName = name;
+      if (symtab.machine == I386)
+        cName.consume_front("_");
+      // Also without a stdcall/fastcall "@<bytes>" suffix.
+      StringRef plain = cName.take_until([](char c) { return c == '@'; });
+      return llvm::any_of(cGlobs, [&](const GlobPattern &g) {
+        return g.match(cName) || (!plain.empty() && g.match(plain));
+      });
+    };
 
     symtab.forEachSymbol([&](Symbol *s) {
       auto *def = dyn_cast<Defined>(s);
       if (!exporter.shouldExport(def))
+        return;
+      if (useGlobs && !matchesGlobs(def->getName()))
         return;
 
       if (!def->isGCRoot) {
@@ -2858,11 +2918,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   ctx.forEachSymtab([](SymbolTable &symtab) {
     symtab.hadExplicitExports = !symtab.exports.empty();
   });
-  if (config->mingw) {
-    // In MinGW, all symbols are automatically exported if no symbols
-    // are chosen to be exported.
-    maybeExportMinGWSymbols(args);
-  }
+  // In MinGW, all symbols are automatically exported if no symbols are chosen
+  // to be exported. MSVC links only export more when asked to.
+  maybeExportMinGWSymbols(args);
 
   // Do LTO by compiling bitcode input files to a set of native COFF files then
   // link those files (unless -thinlto-index-only was given, in which case we

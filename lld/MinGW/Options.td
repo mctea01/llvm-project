@@ -277,6 +277,9 @@ defm rpath: EqNoHelp<"rpath">;
 defm soname: EqNoHelp<"soname">;
 def alias_soname_h: JoinedOrSeparate<["-"], "h">, Alias<soname>;
 defm version_script: EqNoHelp<"version-script">;
+defm exclude_libs: EqLong<"exclude-libs",
+    "Do not export symbols from these libraries automatically (ALL for every "
+    "library)">;
 
 // Ignore GCC collect2 LTO plugin related options. Note that we don't support
 // GCC LTO, but GCC collect2 passes these options even in non-LTO mode.

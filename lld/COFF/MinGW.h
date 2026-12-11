@@ -30,12 +30,15 @@ public:
 
   void addWholeArchive(StringRef path);
   void addExcludedSymbol(StringRef symbol);
+  // --exclude-libs: library names without extension, or ALL.
+  void addExcludedLibs(StringRef list);
 
   llvm::StringSet<> excludeSymbols;
   llvm::StringSet<> excludeSymbolPrefixes;
   llvm::StringSet<> excludeSymbolSuffixes;
   llvm::StringSet<> excludeLibs;
   llvm::StringSet<> excludeObjects;
+  bool excludeAllLibs = false;
 
   const llvm::DenseSet<StringRef> &manualExcludeSymbols;
 
