@@ -92,4 +92,10 @@
 # INTERWORK: error: option '-interwork' is only supported by the 32-bit armasm
 # RUN: llvm-armasm64 -nologo -inothere basic.asm -o i.obj 2>&1 | FileCheck %s --check-prefix=NODIR
 # NODIR: warning: include directory 'nothere' from '-inothere' does not exist
+## A glued list is checked one directory at a time.
+# RUN: mkdir -p incA incB
+# RUN: llvm-armasm64 -nologo "-iincA;incB" basic.asm -o i2.obj 2>&1 | count 0
+# RUN: llvm-armasm64 -nologo "-iincA;gone" basic.asm -o i3.obj 2>&1 | FileCheck %s --check-prefix=NODIR2
+# NODIR2: warning: include directory 'gone' from '-iincA;gone' does not exist
+# NODIR2-NOT: incA
 

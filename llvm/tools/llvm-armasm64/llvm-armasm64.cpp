@@ -119,7 +119,13 @@ const char *const HelpText =
     "                           warnings (default) or errors (LLVM extension)\n"
     "\n"
     "Accepted for compatibility: -ignore <n>; ignored with a warning:\n"
-    "-funcOverride:<name>, -errorReport:<mode>.\n";
+    "-funcOverride:<name>, -errorReport:<mode>.\n"
+    "\n"
+    "Options may start with '/' as well as '-'. Outside Windows, an argument\n"
+    "like /usr/include/x is a file name, so write -i and -o there instead of\n"
+    "/i and /o. A name after -list is the listing file unless it starts with\n"
+    "'-' or ends in .asm, .s, .obj or .o; give a source file without an\n"
+    "extension before -list.\n";
 
 class Driver {
 public:
@@ -286,9 +292,15 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
         D = findOpt(Body.substr(0, 1));
         Glued = Body.drop_front();
         // -interwork and the like are not -i with a directory glued on.
-        if (D->Kind == OptKind::Include && !sys::fs::is_directory(Glued))
-          warning("include directory '" + Glued + "' from '" + A +
-                  "' does not exist");
+        // The value may be a list separated by ';'.
+        if (D->Kind == OptKind::Include) {
+          SmallVector<StringRef, 4> Dirs;
+          Glued.split(Dirs, ';', -1, false);
+          for (StringRef Dir : Dirs)
+            if (!Dir.trim().empty() && !sys::fs::is_directory(Dir.trim()))
+              warning("include directory '" + Dir.trim() + "' from '" + A +
+                      "' does not exist");
+        }
       }
     }
     if (!D && Body.starts_with_insensitive("undefined:")) {
@@ -443,7 +455,6 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
     case OptKind::Ignore:
       break;
     case OptKind::List:
-      // An optional listing file name may follow.
       // An optional listing file name may follow: any name that is not an
       // option and not the source or object file.
       Opts.List = true;
@@ -816,8 +827,11 @@ bool Driver::assemble(StringRef Source) {
   std::unique_ptr<MCAsmInfo> MAI(
       TheTarget->createMCAsmInfo(*MRI, TheTriple, MCOptions));
   std::unique_ptr<MCInstrInfo> MCII(TheTarget->createMCInstrInfo());
+  // Every architecture extension (LSE, CRC, AES, SHA, dot product, FP16,
+  // RCPC, SVE and the rest): armasm64 has no option to pick them, and source
+  // written for it uses them freely.
   std::unique_ptr<MCSubtargetInfo> STI(
-      TheTarget->createMCSubtargetInfo(TheTriple, "", ""));
+      TheTarget->createMCSubtargetInfo(TheTriple, "", "+all"));
   if (!MRI || !MAI || !MCII || !STI) {
     error("unable to create the AArch64 target description");
     return false;

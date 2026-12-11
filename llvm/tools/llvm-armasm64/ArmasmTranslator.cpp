@@ -254,10 +254,10 @@ struct Translator::Impl {
   StringMap<int64_t> Consts;
   StringSet<> KnownSyms;
   StringSet<> RegAliases; // names given by RN, DN, QN and SN, lower case
-  // The EQU constants of a first pass over the source. armasm64 rejects an
-  // operand that uses a constant defined further down; with these the error
-  // names the constant instead of leaving a reference to an unknown symbol.
-  StringMap<int64_t> ForwardConsts;
+  // Names that instruction operands used before anything defined them, with
+  // where. armasm64 rejects an operand that uses a constant defined further
+  // down, so defining one of these as a constant is reported at each use.
+  StringMap<SmallVector<Loc, 1>> OperandUses;
   StringSet<> UsedNames; // names written to the output as symbols
   StringSet<> Imported;  // names declared with IMPORT or EXTERN
   StringSet<> DefinedLabels;
@@ -270,6 +270,17 @@ struct Translator::Impl {
   void noteUse(StringRef Name) {
     UsedNames.insert(Name);
     FirstUse.try_emplace(Name, Cur);
+  }
+  // EQU and FIELD constants. Uses that came before are errors.
+  void defineConst(StringRef Name, int64_t V, StringRef Directive) {
+    Consts[Name] = V;
+    auto It = OperandUses.find(Name);
+    if (It == OperandUses.end())
+      return;
+    for (const Loc &L : It->second)
+      diag(Diagnostic::Error, L,
+           "'" + Name + "' is used before its " + Directive + " definition");
+    OperandUses.erase(It);
   }
   StringMap<std::string> OpenedAreas; // area -> .section operands
   StringMap<std::string> AreaStarts;  // area -> label at its start
@@ -1810,22 +1821,15 @@ struct Translator::Impl {
         bool AfterDot = B > 0 && S[B - 1] == '.';
         Value *V = AfterColon || AfterDot ? nullptr : findVar(Tok);
         auto C = AfterColon || AfterDot ? Consts.end() : Consts.find(Tok);
-        auto FC = AfterColon || AfterDot || C != Consts.end()
-                      ? ForwardConsts.end()
-                      : ForwardConsts.find(Tok);
         if (V && V->Kind != Value::Str) {
           R += V->Kind == Value::Int ? std::to_string(V->I)
                                      : std::string(V->B ? "1" : "0");
         } else if (C != Consts.end()) {
           R += std::to_string(C->second);
-        } else if (FC != ForwardConsts.end()) {
-          // armasm64 rejects a constant that is used before its EQU (A2061,
-          // A2248), so report it. The value is still used, so no reference
-          // to an undefined symbol follows from it.
-          error("'" + Tok + "' is used before its EQU definition");
-          R += std::to_string(FC->second);
         } else {
           noteUse(Tok);
+          if (!V && !AfterColon && !AfterDot)
+            OperandUses[Tok].push_back(Cur);
           R += Tok;
         }
         Operand = false;
@@ -2826,7 +2830,7 @@ struct Translator::Impl {
           if (V->Kind == Value::Bool)
             V = Value::mkInt(V->B);
           if (V->Kind == Value::Int) {
-            Consts[St.Label] = V->I;
+            defineConst(St.Label, V->I, "EQU");
             Folded = true;
           }
         }
@@ -2901,7 +2905,7 @@ struct Translator::Impl {
         MapCounter = *V;
     } else if (Op == "FIELD" || Op == "#") {
       if (!St.Label.empty()) {
-        Consts[St.Label] = MapCounter;
+        defineConst(St.Label, MapCounter, "FIELD");
         KnownSyms.insert(St.Label);
         if (UsedNames.count(St.Label))
           emit("\t.set\t" + quoteSym(St.Label) + ", " + Twine(MapCounter));
@@ -2992,14 +2996,6 @@ Translator::Translator(TranslatorOptions Opts, DiagFn Report)
 Translator::~Translator() = default;
 
 bool Translator::run(StringRef FileName, StringRef Contents, std::string &Out) {
-  // A first pass, with no diagnostics and no output, finds the EQU
-  // constants, so that a use before the definition can be reported.
-  TranslatorOptions First = P->Opts;
-  First.CodeView = First.CodeViewObjInfo = First.Listing = false;
-  Impl Pass1(std::move(First), [](const Diagnostic &) {});
-  std::string Ignored;
-  Pass1.run(FileName, Contents, Ignored);
-  P->ForwardConsts = std::move(Pass1.Consts);
   return P->run(FileName, Contents, Out);
 }
 

@@ -69,7 +69,9 @@ $b = "build-armasm\bin"
 - 我們接受 `RN`、`DCI` 和巨集參數預設值（`$n=1`），armasm64 不接受，所以比對案例不使用它們。`RN` 的名稱可以用在任何暫存器運算元的位置。
 - 運算式是 64 位元環繞運算，`INT64_MIN / -1` 得 `INT64_MIN`，`:MOD: -1` 得 0。
 - `AREA` 的 `ALIGN=` 最多 13、`ALIGN` 指示詞最多 8192，這是 COFF 區段對齊的上限，超過就是錯誤。
-- 運算元用到後面才 `EQU` 的常數（`add x0, x1, #OFF`）是錯誤，armasm64 回 A2061 或 A2248（17-forward-equ）。我們先跑一次不輸出的第一遍收集常數，錯誤訊息才能指出是哪個常數，而不是留下對未定義符號的參考。
+- 指令運算元用到後面才 `EQU`（或 `FIELD`）的常數是錯誤，armasm64 對 `add x0, x1, #OFF`、`ldr x0, [x1, #OFF]`、`mov x2, #SIZE` 回 A2061 或 A2248（17-forward-equ）。我們在常數定義時回頭報出前面每個用到它的位置。`ldr x2, =OFF`（18-forward-literal）和不加 `#` 的 `ldr x0, [x1, OFF]`（19-forward-offset）也當成錯誤；`DCQ OFF`、`DCD SIZE` 這類資料指示詞可以用後面才定義的常數（20-forward-data）。這三個案例還要和 armasm64 比對確認。
+- 所有架構擴充都開著：LSE 原子操作、CRC32、AES、SHA、`pmull`、dot product、FP16、RCPC（21-extensions）以及 SVE（22-sve）。armasm64 沒有選擇擴充的選項；22-sve 若被 armasm64 拒絕，接受 SVE 就是 LLVM 擴充。
+- `z0`–`z31`、`p0`–`p15` 一律當成暫存器名稱，不能拿來當符號名稱。
 - armasm64 的 `GET` 不接受數字開頭的檔名。
 - armasm64 的 `GET` 檔必須以 `END` 結尾，否則是錯誤。
 - `$變數` 代換算術變數時寫成 8 位十六進位數字（例如 `0000000A`），SDK 的 `Temp.` 標籤就是這樣來的。
