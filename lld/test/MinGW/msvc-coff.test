@@ -52,10 +52,14 @@ LIB3: {{[/\\]}}a{{[/\\]}}libfoo.a {{.*}}{{[/\\]}}c{{[/\\]}}libbar.a
 RUN: ld.lld -### -m i386pep --msvc-coff -lkernel32 -lws2_32.lib 2>&1 | FileCheck -check-prefix=LIB4 %s
 LIB4: kernel32.lib ws2_32.lib
 
-GNU options without a PE/COFF meaning are ignored with a warning.
-RUN: ld.lld -### -m i386pep --msvc-coff --version-script=foo.map -soname foo.dll foo.obj 2>&1 \
+GNU options without a PE/COFF meaning are ignored with a warning;
+--version-script controls exports (see msvc-coff-exports.test).
+RUN: ld.lld -### -m i386pep --msvc-coff -soname foo.dll foo.obj 2>&1 \
 RUN:   | FileCheck -check-prefix=IGN %s
-IGN: warning: parameter --version-script=foo.map has no effect on PE/COFF targets
+IGN: warning: parameter -soname foo.dll has no effect on PE/COFF targets
+RUN: not ld.lld -### -m i386pep --msvc-coff --version-script=missing.map foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=NOMAP %s
+NOMAP: error: cannot open missing.map
 RUN: not ld.lld -### -m i386pep --version-script=foo.map foo.obj 2>&1 \
 RUN:   | FileCheck -check-prefix=IGN-MINGW %s
 IGN-MINGW: error: unknown argument: --version-script=foo.map

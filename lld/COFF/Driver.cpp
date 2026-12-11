@@ -39,6 +39,8 @@
 #include "llvm/Support/LEB128.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Parallel.h"
+#include "llvm/Demangle/Demangle.h"
+#include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/TarWriter.h"
@@ -286,8 +288,23 @@ InputFile *LinkerDriver::addObjectFile(COFFLinkerContext &ctx,
         IRObjectFile::findBitcodeInObject(*coffObj);
 
     if (!errorToBool(fatLTOData.takeError())) {
-      obj = BitcodeFile::create(ctx, *fatLTOData, archiveName, offsetInArchive,
-                                lazy);
+      if (!ctx.config.fatLTOFallback) {
+        obj = BitcodeFile::create(ctx, *fatLTOData, archiveName,
+                                  offsetInArchive, lazy);
+      } else if (Expected<BitcodeFile *> bc = BitcodeFile::tryCreate(
+                     ctx, *fatLTOData, archiveName, offsetInArchive, lazy)) {
+        obj = *bc;
+      } else {
+        // For example bitcode from another LLVM version: link the native
+        // code of the fat object instead.
+        std::string name = mb.getBufferIdentifier().str();
+        if (!archiveName.empty())
+          name = (archiveName + "(" + name + ")").str();
+        Warn(ctx) << name
+                  << ": cannot use the bitcode of this fat LTO object, "
+                     "using its native code: "
+                  << bc.takeError();
+      }
     }
   }
 
@@ -785,6 +802,11 @@ void LinkerDriver::setMachine(MachineTypes machine) {
   addWinSysRootLibSearchPaths();
 }
 
+static bool hasNonEmptyEnv(const char *name) {
+  std::optional<std::string> value = Process::GetEnv(name);
+  return value && !StringRef(*value).trim().empty();
+}
+
 void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
   IntrusiveRefCntPtr<vfs::FileSystem> VFS = vfs::getRealFileSystem();
 
@@ -803,9 +825,12 @@ void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
   // Portable toolchain: <install root>/sysroot/msvc (an xwin splat with the
   // /winsysroot layout) takes the place of the Visual Studio installation
   // search, unless a sysroot, VC tools or SDK directory is given explicitly.
-  // %LIB% (unless /lldignoreenv) is still searched, before the sysroot.
+  // A %LIB% set by the user (and not ignored with /lldignoreenv) also takes
+  // precedence: the link then uses only %LIB%, as upstream, so libraries
+  // from two different CRT/SDK installations are never mixed.
   if (!WinSysRoot && !VCToolsDir && !Args.hasArg(OPT_winsdkdir) &&
       !installRoot.empty() &&
+      (Args.hasArg(OPT_lldignoreenv) || !hasNonEmptyEnv("LIB")) &&
       Args.hasFlag(OPT_portablesysroot, OPT_portablesysroot_no, true)) {
     SmallString<128> root(installRoot), vc, sdk;
     path::append(root, "sysroot", "msvc");
@@ -1546,8 +1571,29 @@ void LinkerDriver::pullArm64ECIcallHelper() {
 // explicitly specified. The automatic behavior can be disabled using the
 // -exclude-all-symbols option, so that lld-link behaves like link.exe rather
 // than MinGW in the case that nothing is explicitly exported.
+//
+// /exportglob and /exportglobcxx (from ld.lld --msvc-coff --version-script)
+// export the defined symbols that match, with the same exclusions; with
+// -export-all-symbols every eligible symbol is exported anyway. In MSVC mode
+// (not MinGW) nothing is exported automatically unless one of these options
+// is given.
 void LinkerDriver::maybeExportMinGWSymbols(const opt::InputArgList &args) {
-  if (!args.hasArg(OPT_export_all_symbols)) {
+  bool exportAll = args.hasArg(OPT_export_all_symbols);
+  std::vector<GlobPattern> cGlobs, cxxGlobs;
+  for (auto *arg : args.filtered(OPT_exportglob, OPT_exportglobcxx)) {
+    Expected<GlobPattern> pat = GlobPattern::create(arg->getValue());
+    if (!pat) {
+      Err(ctx) << "/" << arg->getSpelling() << ": " << pat.takeError();
+      continue;
+    }
+    (arg->getOption().matches(OPT_exportglob) ? cGlobs : cxxGlobs)
+        .push_back(std::move(*pat));
+  }
+  bool useGlobs = !exportAll && (!cGlobs.empty() || !cxxGlobs.empty());
+
+  if (!exportAll && !useGlobs) {
+    if (!ctx.config.mingw)
+      return;
     if (!ctx.config.dll)
       return;
 
@@ -1571,10 +1617,47 @@ void LinkerDriver::maybeExportMinGWSymbols(const opt::InputArgList &args) {
       for (StringRef sym : vec)
         exporter.addExcludedSymbol(symtab.mangle(sym));
     }
+    for (auto *arg : args.filtered(OPT_exclude_libs))
+      exporter.addExcludedLibs(arg->getValue());
+
+    auto matchesGlobs = [&](StringRef name) {
+      if (name.starts_with("?")) {
+        if (cxxGlobs.empty())
+          return false;
+        // GNU ld matches the demangled name without return type, e.g.
+        // "ns::f(int)" or "ns::f()".
+        std::string demangled;
+        if (char *d = microsoftDemangle(
+                std::string_view(name.data(), name.size()), nullptr, nullptr,
+                MSDemangleFlags(MSDF_NoAccessSpecifier |
+                                MSDF_NoCallingConvention | MSDF_NoReturnType |
+                                MSDF_NoMemberType | MSDF_NoVariableType |
+                                MSDF_NoTagSpecifier | MSDF_NoVoidParameter))) {
+          demangled = d;
+          std::free(d);
+        } else {
+          demangled = name.str();
+        }
+        return llvm::any_of(cxxGlobs, [&](const GlobPattern &g) {
+          return g.match(demangled);
+        });
+      }
+      // Match the C name: without the i386 leading underscore.
+      StringRef cName = name;
+      if (symtab.machine == I386)
+        cName.consume_front("_");
+      // Also without a stdcall/fastcall "@<bytes>" suffix.
+      StringRef plain = cName.take_until([](char c) { return c == '@'; });
+      return llvm::any_of(cGlobs, [&](const GlobPattern &g) {
+        return g.match(cName) || (!plain.empty() && g.match(plain));
+      });
+    };
 
     symtab.forEachSymbol([&](Symbol *s) {
       auto *def = dyn_cast<Defined>(s);
       if (!exporter.shouldExport(def))
+        return;
+      if (useGlobs && !matchesGlobs(def->getName()))
         return;
 
       if (!def->isGCRoot) {
@@ -2297,14 +2380,24 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
 
   // Handle /fat-lto-objects
   // LLD_DEFAULT_FAT_LTO_OBJECTS makes it the default for MSVC links;
-  // MinGW mode keeps the upstream default.
+  // MinGW mode keeps the upstream default. /ltcg (link.exe's whole program
+  // optimization switch) also turns it on, unless it is /ltcg:off.
 #ifdef LLD_DEFAULT_FAT_LTO_OBJECTS
   bool defaultFatLTO = !config->mingw;
 #else
   bool defaultFatLTO = false;
 #endif
-  config->fatLTOObjects = args.hasFlag(OPT_fat_lto_objects,
-                                       OPT_fat_lto_objects_no, defaultFatLTO);
+  if (auto *arg = args.getLastArg(OPT_ltcg, OPT_ltcg_opt))
+    if (arg->getOption().getID() == OPT_ltcg ||
+        !StringRef(arg->getValue()).equals_insensitive("off"))
+      defaultFatLTO = true;
+  auto *fatArg = args.getLastArg(OPT_fat_lto_objects, OPT_fat_lto_objects_no);
+  config->fatLTOObjects =
+      fatArg ? fatArg->getOption().getID() == OPT_fat_lto_objects
+             : defaultFatLTO;
+  // Without an explicit /fat-lto-objects, bitcode that cannot be used falls
+  // back to the native code of the object instead of failing the link.
+  config->fatLTOFallback = !fatArg;
 
   // Handle /dwodir
   config->dwoDir = args.getLastArgValue(OPT_dwodir);
@@ -2858,11 +2951,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
   ctx.forEachSymtab([](SymbolTable &symtab) {
     symtab.hadExplicitExports = !symtab.exports.empty();
   });
-  if (config->mingw) {
-    // In MinGW, all symbols are automatically exported if no symbols
-    // are chosen to be exported.
-    maybeExportMinGWSymbols(args);
-  }
+  // In MinGW, all symbols are automatically exported if no symbols are chosen
+  // to be exported. MSVC links only export more when asked to.
+  maybeExportMinGWSymbols(args);
 
   // Do LTO by compiling bitcode input files to a set of native COFF files then
   // link those files (unless -thinlto-index-only was given, in which case we

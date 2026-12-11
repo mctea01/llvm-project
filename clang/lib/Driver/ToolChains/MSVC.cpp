@@ -286,17 +286,6 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                             llvm::archToLegacyVCArch(TC.getArch()));
     CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + DIAPath));
   }
-  // Portable toolchain: %LIB% is searched first and the portable sysroot
-  // after it, so build systems that put their libraries (or a full MSVC
-  // environment) into LIB keep working and the CRT/SDK are still found.
-  // lld-link gets -lldignoreenv, so LIB is passed here to keep that order.
-  if (TC.usingPortableSysroot())
-    if (std::optional<std::string> Env = llvm::sys::Process::GetEnv("LIB")) {
-      SmallVector<StringRef, 8> Dirs;
-      StringRef(*Env).split(Dirs, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
-      for (StringRef Dir : Dirs)
-        CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + Dir));
-    }
   if (!llvm::sys::Process::GetEnv("LIB") || TC.usingPortableSysroot() ||
       Args.hasArg(options::OPT__SLASH_vctoolsdir,
                   options::OPT__SLASH_vctoolsversion,
@@ -505,7 +494,7 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (Linker.equals_insensitive("ld.lld")) {
     GNUStyle = true;
   } else if (Linker.equals_insensitive("lld") ||
-             (Linker.empty() && TC.usingPortableSysroot())) {
+             (Linker.empty() && TC.defaultsToLLDLink())) {
     GNUStyle = !C.getDriver().IsCLMode() && hasGNULinkerFlags(Args);
     Linker = "lld-link";
   }
@@ -530,7 +519,8 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     Linker = "lld-link";
 
   if (Linker == "lld-link" || GNUStyle) {
-    // Portable toolchain: never fall back to %LIB% from a host environment.
+    // Portable toolchain: the sysroot was chosen because INCLUDE/LIB are not
+    // set; keep lld-link on the library paths passed here.
     if (TC.usingPortableSysroot())
       CmdArgs.push_back("-lldignoreenv");
     // The driver passes the library directories it chose itself, so keep
@@ -769,12 +759,19 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
     WinSysRoot = A->getValue();
 
   // Portable toolchain: use <driver dir>/../sysroot/msvc as an implicit
-  // /winsysroot unless the user selected a sysroot or SDK explicitly.
+  // /winsysroot unless the user selected a sysroot or SDK explicitly, or set
+  // INCLUDE/LIB (e.g. a vcvars environment). In that case those variables are
+  // used alone, as upstream, so headers and libraries from two different
+  // CRT/SDK installations are never mixed.
   if (!VCToolsDir && !WinSdkDir && !WinSysRoot &&
       !Args.hasArg(options::OPT__sysroot_EQ)) {
     std::string Root;
     switch (getPortableSysroot(D, Root)) {
     case PortableSysrootState::Complete:
+      if (hasMSVCEnvironmentPaths()) {
+        PortableSysrootSkippedForEnv = true;
+        break;
+      }
       PortableSysRoot = std::move(Root);
       WinSysRoot = StringRef(*PortableSysRoot);
       break;
@@ -836,7 +833,19 @@ MSVCToolChain::getPortableSysroot(const Driver &D, std::string &Root) {
   return PortableSysrootState::Missing;
 }
 
+bool MSVCToolChain::hasMSVCEnvironmentPaths() {
+  for (const char *Var : {"INCLUDE", "EXTERNAL_INCLUDE", "LIB"})
+    if (std::optional<std::string> V = llvm::sys::Process::GetEnv(Var))
+      if (!StringRef(*V).trim().empty())
+        return true;
+  return false;
+}
+
 bool MSVCToolChain::hasMSVCInstallation(const Driver &D) {
+  // INCLUDE/LIB set by the user (e.g. a vcvars environment) select MSVC
+  // without probing for an installation.
+  if (hasMSVCEnvironmentPaths())
+    return true;
   std::string Root;
   if (getPortableSysroot(D, Root) == PortableSysrootState::Complete)
     return true;
@@ -1129,15 +1138,15 @@ void MSVCToolChain::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
 
   // Honor %INCLUDE% and %EXTERNAL_INCLUDE%. It should have essential search
   // paths set by vcvarsall.bat. Skip if the user expressly set any of the
-  // Windows SDK or VC Tools options. With the portable sysroot they are
-  // searched first and the sysroot directories follow as a fallback.
+  // Windows SDK or VC Tools options. (The portable sysroot is not used when
+  // they are set.)
   if (!DriverArgs.hasArg(
           options::OPT__SLASH_vctoolsdir, options::OPT__SLASH_vctoolsversion,
           options::OPT__SLASH_winsysroot, options::OPT__SLASH_winsdkdir,
           options::OPT__SLASH_winsdkversion)) {
     bool Found = AddSystemIncludesFromEnv("INCLUDE");
     Found |= AddSystemIncludesFromEnv("EXTERNAL_INCLUDE");
-    if (Found && !usingPortableSysroot())
+    if (Found)
       return;
   }
 

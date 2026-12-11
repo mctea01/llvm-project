@@ -4469,7 +4469,7 @@ void Driver::handleArguments(Compilation &C, DerivedArgList &Args,
       const ToolChain &TC = C.getDefaultToolChain();
       bool Portable = UseLinker.empty() && TC.getTriple().isOSBinFormatCOFF() &&
                       static_cast<const toolchains::MSVCToolChain &>(TC)
-                          .usingPortableSysroot();
+                          .defaultsToLLDLink();
       // Fat LTO objects carry native code that any COFF linker can use.
       bool FatLTO = Args.hasFlag(options::OPT_ffat_lto_objects,
                                  options::OPT_fno_fat_lto_objects, false);

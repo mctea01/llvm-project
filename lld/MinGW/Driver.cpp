@@ -275,6 +275,115 @@ static StringRef machineForTriple(const Triple &t) {
   }
 }
 
+// Converts a GNU ld version script into lld-link export options for
+// --msvc-coff: global C names become /exportglob, names inside extern "C++"
+// become /exportglobcxx (matched against demangled names), and exact local
+// names become /exclude-symbols. Version tags and dependencies are ignored.
+static bool parseVersionScript(StringRef text, StringRef path,
+                               function_ref<void(const Twine &)> add) {
+  std::vector<std::pair<StringRef, bool>> tokens; // text, quoted
+  while (!text.empty()) {
+    char c = text.front();
+    if (isSpace(c)) {
+      text = text.drop_front();
+    } else if (c == '#') {
+      text = text.drop_until([](char ch) { return ch == '\n'; });
+    } else if (text.starts_with("/*")) {
+      size_t end = text.find("*/", 2);
+      text = end == StringRef::npos ? StringRef() : text.drop_front(end + 2);
+    } else if (c == '"') {
+      size_t end = text.find('"', 1);
+      if (end == StringRef::npos) {
+        error(path + ": unterminated quoted string");
+        return false;
+      }
+      tokens.push_back({text.slice(1, end), true});
+      text = text.drop_front(end + 1);
+    } else if (StringRef("{};:").contains(c)) {
+      tokens.push_back({text.take_front(), false});
+      text = text.drop_front();
+    } else {
+      // A name ends at whitespace or punctuation; "::" inside C++ names
+      // (ns::f) is part of the name.
+      size_t n = 0;
+      while (n < text.size()) {
+        char ch = text[n];
+        if (ch == ':' && n + 1 < text.size() && text[n + 1] == ':') {
+          n += 2;
+          continue;
+        }
+        if (isSpace(ch) || StringRef("{};:\"#").contains(ch))
+          break;
+        ++n;
+      }
+      StringRef tok = text.take_front(n);
+      tokens.push_back({tok, false});
+      text = text.drop_front(tok.size());
+    }
+  }
+
+  auto escape = [](StringRef name) {
+    std::string out;
+    for (char c : name) {
+      if (StringRef("*?[]\\").contains(c))
+        out += '\\';
+      out += c;
+    }
+    return out;
+  };
+
+  int depth = 0;
+  bool global = true;
+  std::vector<bool> cxxStack; // per extern block: true for C++
+  for (size_t i = 0; i < tokens.size(); ++i) {
+    auto [tok, quoted] = tokens[i];
+    if (!quoted && tok == "{") {
+      ++depth;
+      if (depth == 1)
+        global = true;
+      continue;
+    }
+    if (!quoted && tok == "}") {
+      if (depth > 1 && !cxxStack.empty())
+        cxxStack.pop_back();
+      depth = std::max(depth - 1, 0);
+      continue;
+    }
+    if (!quoted && (tok == ";" || tok == ":"))
+      continue;
+    if (depth == 0)
+      continue; // version tag or dependency
+    if (!quoted && (tok == "global" || tok == "local") && i + 1 < tokens.size() &&
+        tokens[i + 1].first == ":" && !tokens[i + 1].second) {
+      global = tok == "global";
+      continue;
+    }
+    if (!quoted && tok == "extern" && i + 2 < tokens.size() &&
+        tokens[i + 1].second && tokens[i + 2].first == "{") {
+      StringRef lang = tokens[i + 1].first;
+      if (lang != "C" && lang != "C++")
+        warn(path + ": unsupported language in extern: " + lang);
+      cxxStack.push_back(lang == "C++");
+      i += 2;
+      ++depth;
+      continue;
+    }
+    bool cxx = !cxxStack.empty() && cxxStack.back();
+    std::string pat = quoted ? escape(tok) : tok.str();
+    if (global) {
+      add((cxx ? "-exportglobcxx:" : "-exportglob:") + pat);
+    } else if (!cxx && (quoted || !tok.contains_insensitive("*")) &&
+               !tok.contains('?') && !tok.contains('[')) {
+      add("-exclude-symbols:" + tok);
+    }
+  }
+  if (depth != 0) {
+    error(path + ": unbalanced braces");
+    return false;
+  }
+  return true;
+}
+
 static bool isI386Target(const opt::InputArgList &args,
                          const Triple &defaultTarget) {
   auto *a = args.getLastArg(OPT_m);
@@ -619,14 +728,31 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
 
   if (auto *a = args.getLastArg(OPT_rpath))
     warn("parameter " + a->getSpelling() + " has no effect on PE/COFF targets");
-  for (auto *a : args.filtered(OPT_soname, OPT_version_script)) {
+  for (auto *a : args.filtered(OPT_soname)) {
     if (msvcCoff)
       warn("parameter " + a->getAsString(args) +
-           " has no effect on PE/COFF targets; use __declspec(dllexport) "
-           "or a .def file to control exports");
+           " has no effect on PE/COFF targets");
     else
       error("unknown argument: " + a->getAsString(args));
   }
+  for (auto *a : args.filtered(OPT_version_script)) {
+    if (!msvcCoff) {
+      error("unknown argument: " + a->getAsString(args));
+      continue;
+    }
+    // The global: names become exports; local: names are kept out of
+    // --export-all-symbols. Symbol versions have no PE/COFF equivalent.
+    ErrorOr<std::unique_ptr<MemoryBuffer>> mb =
+        MemoryBuffer::getFile(a->getValue(), /*IsText=*/true);
+    if (!mb) {
+      error("cannot open " + StringRef(a->getValue()) + ": " +
+            mb.getError().message());
+      continue;
+    }
+    parseVersionScript((*mb)->getBuffer(), a->getValue(), add);
+  }
+  for (auto *a : args.filtered(OPT_exclude_libs))
+    add("-exclude-libs:" + StringRef(a->getValue()));
 
   for (auto *a : args.filtered(OPT_mllvm))
     add("-mllvm:" + StringRef(a->getValue()));

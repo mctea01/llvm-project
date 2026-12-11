@@ -26,30 +26,46 @@
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/winrt"
 // INC: "-internal-isystem" "[[ROOT]]/include"
 
-// INCLUDE and EXTERNAL_INCLUDE are searched before the portable sysroot.
+// INCLUDE, EXTERNAL_INCLUDE or LIB set by the user take precedence: they are
+// used alone and the portable sysroot is not, so headers and libraries from
+// two CRT/SDK installations are never mixed.
 // RUN: env INCLUDE=/env/include EXTERNAL_INCLUDE=/env/external %t/bin/clang \
 // RUN:   -no-canonical-prefixes --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
-// RUN:   | FileCheck --check-prefix=ENVINC -DROOT=%t %s
+// RUN:   | FileCheck --check-prefix=ENVINC %s
 // ENVINC: "-internal-isystem" "/env/include"
 // ENVINC-SAME: "-internal-isystem" "/env/external"
-// ENVINC-SAME: "-internal-isystem" "[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/include"
+// ENVINC-NOT: sysroot/msvc
+// RUN: env LIB=/env/lib %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOPORT %s
+// An empty variable does not count as set.
+// RUN: env INCLUDE= LIB= %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=INC -DROOT=%t %s
 
 // Same for clang-cl.
 // RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
 // RUN:   -### -c -- %s 2>&1 | FileCheck --check-prefix=INC -DROOT=%t %s
 
-// Linking defaults to lld-link with the portable library paths; LIB entries
-// come first.
-// RUN: env LIB="/env/lib1;/env/lib2" %t/bin/clang -no-canonical-prefixes \
+// Linking defaults to lld-link with the portable library paths.
+// RUN: %t/bin/clang -no-canonical-prefixes \
 // RUN:   --target=x86_64-pc-windows-msvc -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LINK -DROOT=%t %s
 // LINK: "{{[^"]*}}lld-link{{(.exe)?}}"
-// LINK-SAME: "-libpath:/env/lib1" "-libpath:/env/lib2"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/lib/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/um/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/lib"
 // LINK-SAME: "-lldignoreenv"
+
+// With LIB set, lld-link is still the default linker, but it searches LIB
+// itself: no portable library paths and no -lldignoreenv.
+// RUN: env LIB=/env/lib %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=ENVLINK --implicit-check-not=sysroot/msvc \
+// RUN:     --implicit-check-not=-lldignoreenv %s
+// ENVLINK: "{{[^"]*}}lld-link{{(.exe)?}}"
+// ENVLINK-SAME: "-portablesysroot:no"
 
 // Explicit -L directories are searched before <prefix>/lib.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \

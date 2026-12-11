@@ -27,16 +27,22 @@
 # RUN: %t.dir/bin/lld-link %p/Inputs/hello64.obj extra.obj rt.obj /defaultlib:std64 \
 # RUN:   /entry:main /include:extra /include:rt /out:%t.dir/c.exe
 
-## A LIB environment variable is searched first; the portable sysroot stays
-## available after it.
+## A LIB environment variable takes precedence: the link then uses only LIB,
+## not the portable sysroot, so two CRT/SDK installations are never mixed.
 # RUN: mkdir -p %t.dir/envlib && cp %p/Inputs/std64.lib %t.dir/envlib/env64.lib
 # RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link %p/Inputs/hello64.obj env64.lib \
 # RUN:   /entry:main /out:%t.dir/d.exe
-# RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link %p/Inputs/hello64.obj \
-# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d2.exe
+# RUN: env LIB=%t.dir/envlib not %t.dir/bin/lld-link %p/Inputs/hello64.obj \
+# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d2.exe 2>&1 | FileCheck --check-prefix=NO64 %s
+## /lldignoreenv ignores LIB, so the portable sysroot is used again; an empty
+## LIB does not count as set.
 # RUN: env LIB=%t.dir/envlib not %t.dir/bin/lld-link /lldignoreenv %p/Inputs/hello64.obj \
 # RUN:   env64.lib /entry:main /out:%t.dir/d3.exe 2>&1 | FileCheck --check-prefix=NOENV %s
 # NOENV: could not open 'env64.lib'
+# RUN: env LIB=%t.dir/envlib %t.dir/bin/lld-link /lldignoreenv %p/Inputs/hello64.obj \
+# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d4.exe
+# RUN: env LIB= %t.dir/bin/lld-link %p/Inputs/hello64.obj \
+# RUN:   /defaultlib:std64 /entry:main /out:%t.dir/d5.exe
 
 ## An explicit sysroot, or /portablesysroot:no, turns it off.
 # RUN: not %t.dir/bin/lld-link %p/Inputs/hello64.obj /winsysroot:%t.dir/other \

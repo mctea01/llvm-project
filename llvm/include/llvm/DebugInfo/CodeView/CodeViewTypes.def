@@ -83,10 +83,14 @@ TYPE_RECORD(LF_STRING_ID, 0x1605, StringId)
 TYPE_RECORD(LF_UDT_SRC_LINE, 0x1606, UdtSourceLine)
 TYPE_RECORD(LF_UDT_MOD_SRC_LINE, 0x1607, UdtModSourceLine)
 
-CV_TYPE(LF_CLASS2, 0x1608)
-CV_TYPE(LF_STRUCTURE2, 0x1609)
-CV_TYPE(LF_UNION2, 0x160a)
-CV_TYPE(LF_INTERFACE2, 0x160b)
+// Newer MSVC versions emit these for UDTs. They differ from LF_CLASS and
+// friends only in the layout of the fixed part: a 32-bit property field
+// replaces the 16-bit member count and property fields, and the member count
+// moves into the variable part as a numeric leaf in front of the size.
+TYPE_RECORD_ALIAS(LF_CLASS2, 0x1608, Class2, Class)
+TYPE_RECORD_ALIAS(LF_STRUCTURE2, 0x1609, Struct2, Class)
+TYPE_RECORD_ALIAS(LF_UNION2, 0x160a, Union2, Union)
+TYPE_RECORD_ALIAS(LF_INTERFACE2, 0x160b, Interface2, Class)
 
 TYPE_RECORD(LF_METHODLIST, 0x1206, MethodOverloadList)
 

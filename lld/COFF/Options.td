@@ -259,6 +259,15 @@ def end_lib : F<"end-lib">,
   HelpText<"End group of objects treated as if they were in a library">;
 def exclude_all_symbols : F<"exclude-all-symbols">;
 def export_all_symbols : F<"export-all-symbols">;
+// Export control for MSVC links (also usable in MinGW mode).
+def exclude_libs : P<"exclude-libs",
+    "Do not export symbols from these libraries automatically (ALL for every "
+    "library)">, MetaVarName<"<lib[,lib,...]>">;
+def exportglob : P<"exportglob",
+    "Export the defined symbols whose C name matches the glob pattern">;
+def exportglobcxx : P<"exportglobcxx",
+    "Export the defined C++ symbols whose demangled name matches the glob "
+    "pattern">;
 defm demangle : B<"demangle",
     "Demangle symbols in output (default)",
     "Do not demangle symbols in output">;
@@ -310,6 +319,12 @@ def thinlto_remote_compiler_arg : P<"thinlto-remote-compiler-arg",
 defm fat_lto_objects: B<"fat-lto-objects",
     "Use the .llvm.lto section, which contains LLVM bitcode, in fat LTO object files to perform LTO.",
     "Ignore the .llvm.lto section in relocatable object files.">;
+// link.exe's whole program optimization switch. Turns on /fat-lto-objects
+// unless that is given explicitly. The /ltcg:<value> forms of link.exe do the
+// same, except /ltcg:off, which leaves the default unchanged.
+def ltcg : F<"ltcg">,
+    HelpText<"Use the bitcode in fat LTO object files (like /fat-lto-objects)">;
+def ltcg_opt : P_priv<"ltcg">;
 def lto_obj_path : P<
     "lto-obj-path",
     "output native object for merged LTO unit to this path">;
@@ -378,7 +393,6 @@ def summary : F<"summary">;
 //==============================================================================
 
 def ignoreidl : F<"ignoreidl">;
-def ltcg : F<"ltcg">;
 def assemblydebug : F<"assemblydebug">;
 def nologo : F<"nologo">;
 def throwingnew : F<"throwingnew">;
@@ -399,7 +413,6 @@ def delay : P_priv<"delay">;
 def errorreport : P_priv<"errorreport">;
 def idlout : P_priv<"idlout">;
 def ilk : P_priv<"ilk">;
-def ltcg_opt : P_priv<"ltcg">;
 def assemblydebug_opt : P_priv<"assemblydebug">;
 def ltcgout : P_priv<"ltcgout">;
 def maxilksize : P_priv<"maxilksize">;

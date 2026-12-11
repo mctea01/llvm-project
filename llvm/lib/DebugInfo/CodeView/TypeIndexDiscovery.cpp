@@ -324,12 +324,18 @@ static void discoverTypeIndices(ArrayRef<uint8_t> Content, TypeLeafKind Kind,
   case TypeLeafKind::LF_ARRAY:
     Refs.push_back({TiRefKind::TypeRef, 0, 2});
     break;
+  // The *2 variants replace two 16-bit fields with one 32-bit property field,
+  // so the type indices stay at offset 4.
   case TypeLeafKind::LF_CLASS:
   case TypeLeafKind::LF_STRUCTURE:
   case TypeLeafKind::LF_INTERFACE:
+  case TypeLeafKind::LF_CLASS2:
+  case TypeLeafKind::LF_STRUCTURE2:
+  case TypeLeafKind::LF_INTERFACE2:
     Refs.push_back({TiRefKind::TypeRef, 4, 3});
     break;
   case TypeLeafKind::LF_UNION:
+  case TypeLeafKind::LF_UNION2:
     Refs.push_back({TiRefKind::TypeRef, 4, 1});
     break;
   case TypeLeafKind::LF_ENUM:

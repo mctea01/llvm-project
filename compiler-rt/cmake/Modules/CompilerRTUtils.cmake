@@ -674,8 +674,12 @@ function(get_compiler_rt_lto_flags out_cflags out_ldflags)
     if(MSVC)
       # clang-cl only forwards -ffat-lto-objects through /clang:.
       set(cflags -flto=${mode} /clang:-ffat-lto-objects)
+      # lld-link uses the bitcode with /fat-lto-objects; another linker such
+      # as link.exe gets /LTCG and links the native code of the fat objects.
       if(CMAKE_LINKER MATCHES "lld-link")
         set(ldflags /fat-lto-objects)
+      else()
+        set(ldflags /LTCG)
       endif()
     else()
       set(cflags -flto=${mode} -ffat-lto-objects)

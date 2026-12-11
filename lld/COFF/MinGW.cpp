@@ -129,6 +129,49 @@ AutoExporter::AutoExporter(
     excludeSymbols.insert("__chpe_metadata");
     excludeSymbolPrefixes.insert("__os_arm64x_");
   }
+
+  // MSVC links (lld-link, ld.lld --msvc-coff): keep the static CRT, C++
+  // library and compiler runtime libraries out, and the compiler generated
+  // COMDAT constants and EH/RTTI data that MSVC never exports.
+  if (!symtab.ctx.config.mingw) {
+    for (StringRef lib :
+         {"libcmt", "libcmtd", "msvcrt", "msvcrtd", "libvcruntime",
+          "libvcruntimed", "vcruntime", "vcruntimed", "libucrt", "libucrtd",
+          "ucrt", "ucrtd", "libcpmt", "libcpmtd", "libcpmt1", "libcpmtd0",
+          "libcpmtd1", "msvcprt", "msvcprtd", "libconcrt", "libconcrtd",
+          "concrt", "concrtd", "oldnames", "legacy_stdio_definitions",
+          "legacy_stdio_wide_specifiers", "chkstk", "uuid", "libomp",
+          "libiomp5md", "c++", "libc++", "flang_rt.runtime",
+          "flang_rt.runtime.static", "flang_rt.runtime.dynamic"})
+      excludeLibs.insert(lib);
+    for (StringRef prefix :
+         {"??_C@", "??_R", "__real@", "__xmm@", "__ymm@", "__zmm@", "_CT??",
+          "_CTA1", "_CTA2", "_CTA3", "_CTA4", "_TI1", "_TI2", "_TI3", "_TI4",
+          "__catch$", "__unwind$", "$", "__guard_",
+          "__security_", "__xc_", "__xi_", "__xp_", "__xt_", "__dyn_tls_",
+          "__sancov", "__asan_", "__ubsan_", "_tls_"})
+      excludeSymbolPrefixes.insert(prefix);
+    for (StringRef sym :
+         {"_DllMainCRTStartup", "__DllMainCRTStartup@12", "_DllMain@12",
+          "DllMain", "__ImageBase", "___ImageBase", "_fltused", "__fltused",
+          "_load_config_used", "__load_config_used", "_tls_index",
+          "__tls_index", "__chkstk", "___chkstk_ms", "_alloca_probe",
+          "__alloca_probe_16"})
+      excludeSymbols.insert(sym);
+  }
+}
+
+void AutoExporter::addExcludedLibs(StringRef list) {
+  SmallVector<StringRef, 4> libs;
+  list.split(libs, ',', -1, false);
+  for (StringRef lib : libs) {
+    if (lib.equals_insensitive("ALL")) {
+      excludeAllLibs = true;
+      continue;
+    }
+    lib = sys::path::filename(lib);
+    excludeLibs.insert(lib.substr(0, lib.rfind('.')));
+  }
 }
 
 void AutoExporter::addWholeArchive(StringRef path) {
@@ -174,8 +217,17 @@ bool AutoExporter::shouldExport(Defined *sym) const {
 
   // Drop the file extension.
   libName = libName.substr(0, libName.rfind('.'));
-  if (!libName.empty())
-    return !excludeLibs.contains(libName);
+  if (!libName.empty()) {
+    if (excludeAllLibs || excludeLibs.contains(libName))
+      return false;
+    // Library names are case-insensitive for MSVC (LIBCMT.lib, MSVCRT.lib).
+    if (!symtab.ctx.config.mingw) {
+      std::string lower = libName.lower();
+      if (excludeLibs.contains(lower) || StringRef(lower).starts_with("clang_rt."))
+        return false;
+    }
+    return true;
+  }
 
   StringRef fileName = sys::path::filename(sym->getFile()->getName());
   return !excludeObjects.contains(fileName);

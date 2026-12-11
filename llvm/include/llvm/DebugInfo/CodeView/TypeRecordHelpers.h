@@ -42,6 +42,13 @@ inline bool isIdRecord(TypeLeafKind K) {
   }
 }
 
+/// Returns true for the LF_CLASS2, LF_STRUCTURE2, LF_INTERFACE2 and LF_UNION2
+/// records, which use a 32-bit property field.
+inline bool isUdtRecord2(TypeLeafKind Kind) {
+  return Kind == LF_CLASS2 || Kind == LF_STRUCTURE2 ||
+         Kind == LF_INTERFACE2 || Kind == LF_UNION2;
+}
+
 /// Given an arbitrary codeview type, determine if it is an LF_STRUCTURE,
 /// LF_CLASS, LF_INTERFACE, LF_UNION.
 inline bool isAggregate(CVType CVT) {
@@ -50,6 +57,10 @@ inline bool isAggregate(CVType CVT) {
   case LF_CLASS:
   case LF_INTERFACE:
   case LF_UNION:
+  case LF_STRUCTURE2:
+  case LF_CLASS2:
+  case LF_INTERFACE2:
+  case LF_UNION2:
     return true;
   default:
     return false;

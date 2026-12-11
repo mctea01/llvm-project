@@ -210,6 +210,10 @@ struct Configuration {
 
   // Used for /fat-lto-objects
   bool fatLTOObjects = false;
+  // Use the native code of a fat LTO object whose bitcode cannot be used
+  // (unreadable, or for a target this linker does not support) instead of
+  // failing. Set unless /fat-lto-objects was given explicitly.
+  bool fatLTOFallback = false;
 
   // Used for /opt:[no]ltodebugpassmanager
   bool ltoDebugPassManager = false;
