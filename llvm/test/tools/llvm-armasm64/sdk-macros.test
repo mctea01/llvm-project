@@ -57,10 +57,12 @@
 
 # RUN: not llvm-armasm64 -nologo -i %S/Inputs %S/Inputs/sdkerrors.asm \
 # RUN:   -o %t2.obj 2>&1 | FileCheck %s --check-prefix=ERR \
-# RUN:   -DFILE=%S/Inputs/sdkerrors.asm -DINC=%S/Inputs/unwind.inc
+# RUN:   -DFILE=%S/Inputs/sdkerrors.asm
 # ERR:      [[FILE]](4) : error: RELOC must follow a DCD, DCDU, DCW or DCWU directive
 # ERR:      [[FILE]](6) : error: RELOC 5 is not supported after DCD
 # ERR:      [[FILE]](8) : error: RELOC 2 is not supported after DCB
-# ERR:      [[INC]](29) : error: TEST: only fp is supported, not lr
+## The include file is found through -i, so on Windows its path ends in
+## Inputs\unwind.inc.
+# ERR:      {{.*}}Inputs{{[/\\]}}unwind.inc(29) : error: TEST: only fp is supported, not lr
 # ERR:      [[FILE]](10) : error: :RCONST: needs a register name
 # ERR:      [[FILE]](11) : error: invalid AREA name '|.x|oops'
