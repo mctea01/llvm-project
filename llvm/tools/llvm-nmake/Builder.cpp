@@ -159,7 +159,17 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
     }
 
     auto Emit = [&](const FileMacros &F) {
-      std::string Text = MF.expand(Rest, &F);
+      // In a command NMAKE turns %% into a single %, so a makefile can write
+      // "for %%V in (...)" for cmd.exe.
+      std::string Text;
+      {
+        std::string E = MF.expand(Rest, &F);
+        for (size_t I = 0; I < E.size(); ++I) {
+          Text += E[I];
+          if (E[I] == '%' && I + 1 < E.size() && E[I + 1] == '%')
+            ++I;
+        }
+      }
       std::vector<JobCommand::InlineOut> Inlines;
       size_t Pos = 0;
       for (const InlineFile &IF : C.Inlines) {

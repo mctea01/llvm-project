@@ -1,0 +1,18 @@
+# UNSUPPORTED: system-windows
+## %% in a command becomes a single %, and a backslash followed only by
+## blanks is a literal backslash, not a line continuation.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /s /f p.mak | FileCheck %s
+# CHECK:      [.\output\x]
+# CHECK-NEXT: pct=100%
+# CHECK-NEXT: two=a%%b
+
+#--- p.mak
+TARGET_DIR = .\output\ 
+NEXT = x
+
+all:
+    echo '[$(TARGET_DIR)$(NEXT)]'
+    echo pct=100%%
+    echo two=a%%%%b

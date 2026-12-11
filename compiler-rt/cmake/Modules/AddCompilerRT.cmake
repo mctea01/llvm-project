@@ -176,14 +176,10 @@ function(add_compiler_rt_runtime name type)
     "OS;ARCHS;SOURCES;CFLAGS;LINK_FLAGS;DEFS;DEPS;LINK_LIBS;OBJECT_LIBS;ADDITIONAL_HEADERS"
     ${ARGN})
   set(libnames)
-  # Until we support this some other way, build compiler-rt runtime without LTO
-  # to allow non-LTO projects to link with it. GPU targets can currently only be
-  # distributed as LLVM-IR and ignore this.
-  if(COMPILER_RT_HAS_FNO_LTO_FLAG AND NOT COMPILER_RT_GPU_BUILD)
-    set(NO_LTO_FLAGS "-fno-lto")
-  else()
-    set(NO_LTO_FLAGS "")
-  endif()
+  # Build compiler-rt runtime without LTO to allow non-LTO projects to link
+  # with it, unless fat LTO objects are requested (they work for both). GPU
+  # targets can currently only be distributed as LLVM-IR and ignore this.
+  get_compiler_rt_lto_flags(NO_LTO_FLAGS LTO_LINK_FLAGS)
 
   # The GPU build does not support shared libraries, just suppress them here as
   # there is no global config for this.
@@ -230,7 +226,7 @@ function(add_compiler_rt_runtime name type)
         set(libname "${name}_${os}")
       else()
         set(libname "${name}_${os}_dynamic")
-        set(extra_link_flags_${libname} ${DARWIN_${os}_LINK_FLAGS} ${LIB_LINK_FLAGS})
+        set(extra_link_flags_${libname} ${DARWIN_${os}_LINK_FLAGS} ${LTO_LINK_FLAGS} ${LIB_LINK_FLAGS})
       endif()
       list_intersect(LIB_ARCHS_${libname} DARWIN_${os}_ARCHS LIB_ARCHS)
       if(LIB_ARCHS_${libname})
@@ -269,7 +265,7 @@ function(add_compiler_rt_runtime name type)
       else()
         set(libname "${name}-dynamic-${arch}")
         set(extra_cflags_${libname} ${TARGET_${arch}_CFLAGS} ${LIB_CFLAGS})
-        set(extra_link_flags_${libname} ${TARGET_${arch}_LINK_FLAGS} ${LIB_LINK_FLAGS})
+        set(extra_link_flags_${libname} ${TARGET_${arch}_LINK_FLAGS} ${LTO_LINK_FLAGS} ${LIB_LINK_FLAGS})
         if(WIN32)
           set_output_name(output_name_${libname} ${name}_dynamic ${arch})
         else()

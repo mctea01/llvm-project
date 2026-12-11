@@ -14,36 +14,42 @@
 // RUN: ln -s %clang %t/bin/clang
 // RUN: ln -s %clang %t/bin/clang-cl
 
-// Include paths come from the portable sysroot; INCLUDE is ignored; the
-// global <prefix>/include comes last.
-// RUN: env INCLUDE=/bogus/include %t/bin/clang -no-canonical-prefixes \
+// Include paths come from the portable sysroot; the global <prefix>/include
+// comes last.
+// RUN: %t/bin/clang -no-canonical-prefixes \
 // RUN:   --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=INC -DROOT=%t %s
-// INC-NOT: /bogus/include
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/include"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/ucrt"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/shared"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/um"
 // INC: "-internal-isystem" "[[ROOT]]/sysroot/msvc/Windows Kits/10/Include/10.0.26100.0/winrt"
 // INC: "-internal-isystem" "[[ROOT]]/include"
-// INC-NOT: /bogus/include
+
+// INCLUDE and EXTERNAL_INCLUDE are searched before the portable sysroot.
+// RUN: env INCLUDE=/env/include EXTERNAL_INCLUDE=/env/external %t/bin/clang \
+// RUN:   -no-canonical-prefixes --target=x86_64-pc-windows-msvc -### -c %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=ENVINC -DROOT=%t %s
+// ENVINC: "-internal-isystem" "/env/include"
+// ENVINC-SAME: "-internal-isystem" "/env/external"
+// ENVINC-SAME: "-internal-isystem" "[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/include"
 
 // Same for clang-cl.
 // RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
 // RUN:   -### -c -- %s 2>&1 | FileCheck --check-prefix=INC -DROOT=%t %s
 
-// Linking defaults to lld-link with the portable library paths; LIB is
-// ignored.
-// RUN: env LIB=/bogus/lib %t/bin/clang -no-canonical-prefixes \
+// Linking defaults to lld-link with the portable library paths; LIB entries
+// come first.
+// RUN: env LIB="/env/lib1;/env/lib2" %t/bin/clang -no-canonical-prefixes \
 // RUN:   --target=x86_64-pc-windows-msvc -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LINK -DROOT=%t %s
 // LINK: "{{[^"]*}}lld-link{{(.exe)?}}"
+// LINK-SAME: "-libpath:/env/lib1" "-libpath:/env/lib2"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/VC/Tools/MSVC/14.44.35207/lib/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/ucrt/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/sysroot/msvc/Windows Kits/10/Lib/10.0.26100.0/um/x64"
 // LINK-SAME: "-libpath:[[ROOT]]/lib"
 // LINK-SAME: "-lldignoreenv"
-// LINK-NOT: /bogus/lib
 
 // Explicit -L directories are searched before <prefix>/lib.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
@@ -162,3 +168,61 @@
 // RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -Wl,--gc-sections \
 // RUN:   -### %s 2>&1 | FileCheck --check-prefix=PLAIN-GNU %s
 // PLAIN-GNU: ld.lld{{(.exe)?}}" "-m" "i386pep" "--msvc-coff"
+
+// The driver passes its own library paths, so lld-link is told not to add
+// <prefix>/sysroot/msvc again (also when the user picked another sysroot).
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=NOIMPLICIT %s
+// RUN: %t/bin/clang-cl -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -fuse-ld=lld /winsysroot %t/other -### -- %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOIMPLICIT %s
+// NOIMPLICIT: lld-link{{(.exe)?}}"
+// NOIMPLICIT-SAME: "-portablesysroot:no"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -Wl,--gc-sections -### %s 2>&1 | FileCheck --check-prefix=NOIMPLICIT-GNU %s
+// NOIMPLICIT-GNU: "--msvc-coff"
+// NOIMPLICIT-GNU-SAME: "-Xlink=-portablesysroot:no"
+// RUN: %clang --target=x86_64-pc-windows-msvc -fuse-ld=lld -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=PLAIN-NOIMPLICIT %s
+// PLAIN-NOIMPLICIT-NOT: -portablesysroot
+
+// -ffat-lto-objects / -fno-fat-lto-objects at link time select whether the
+// linker uses the bitcode in fat LTO objects; otherwise its default applies.
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -flto -ffat-lto-objects -### %s 2>&1 | FileCheck --check-prefix=FAT %s
+// FAT: lld-link{{(.exe)?}}"
+// FAT-SAME: "-fat-lto-objects"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -ffat-lto-objects -fno-fat-lto-objects -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOFAT %s
+// NOFAT: lld-link{{(.exe)?}}"
+// NOFAT-SAME: "-fat-lto-objects:no"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -### %s 2>&1 | FileCheck --check-prefix=FATDEFAULT %s
+// FATDEFAULT-NOT: fat-lto-objects
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -ffat-lto-objects -Wl,--gc-sections -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=FAT-GNU %s
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -fno-fat-lto-objects -Wl,--gc-sections -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOFAT-GNU %s
+// FAT-GNU: "--msvc-coff"
+// FAT-GNU-SAME: "--fat-lto-objects"
+// NOFAT-GNU: "--msvc-coff"
+// NOFAT-GNU-SAME: "--no-fat-lto-objects"
+
+// A bare .obj or .lib name that is not in the current directory is left to
+// the linker's library search (e.g. setargv.obj from the CRT), like clang-cl.
+// RUN: cd %t && %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc setargv.obj ole32.lib -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=BAREOBJ %s
+// BAREOBJ-NOT: error:
+// BAREOBJ: lld-link{{(.exe)?}}"
+// BAREOBJ-SAME: "setargv.obj" "ole32.lib"
+// Paths with a directory, and other targets, are still checked.
+// RUN: cd %t && not %t/bin/clang -no-canonical-prefixes \
+// RUN:   --target=x86_64-pc-windows-msvc sub/setargv.obj -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=MISSING %s
+// RUN: cd %t && not %clang --target=x86_64-linux-gnu setargv.obj -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=MISSING %s
+// MISSING: error: no such file or directory: '{{.*}}setargv.obj'

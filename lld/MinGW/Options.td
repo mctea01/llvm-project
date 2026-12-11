@@ -265,7 +265,8 @@ defm: EqNoHelp<"minor-image-version">;
 def: F<"no-undefined">;
 def: F<"pic-executable">;
 defm: EqNoHelp<"plugin">;
-defm: EqNoHelp<"sysroot">;
+// Ignored, except that --msvc-coff passes it on as /winsysroot.
+defm sysroot: EqNoHelp<"sysroot">;
 def: F<"sort-common">;
 def: F<"start-group">;
 

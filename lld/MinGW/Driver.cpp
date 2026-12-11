@@ -37,6 +37,10 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Option/Arg.h"
 #include "llvm/Option/ArgList.h"
+#include "llvm/Bitcode/BitcodeReader.h"
+#include "llvm/BinaryFormat/COFF.h"
+#include "llvm/BinaryFormat/Magic.h"
+#include "llvm/Object/COFF.h"
 #include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
@@ -207,6 +211,70 @@ static std::string searchLibraryMSVC(StringRef name,
   return (name + ".lib").str();
 }
 
+// Target triple of the first COFF object or bitcode file on the command
+// line, used by --msvc-coff when no -m option is given.
+static std::optional<Triple> inferInputTriple(const opt::InputArgList &args) {
+  for (auto *a : args.filtered(OPT_INPUT)) {
+    StringRef path = a->getValue();
+    if (path.ends_with_insensitive(".def") || !sys::fs::exists(path))
+      continue;
+    ErrorOr<std::unique_ptr<MemoryBuffer>> mb =
+        MemoryBuffer::getFile(path, /*IsText=*/false,
+                              /*RequiresNullTerminator=*/false);
+    if (!mb)
+      continue;
+    MemoryBufferRef ref = (*mb)->getMemBufferRef();
+    switch (identify_magic(ref.getBuffer())) {
+    case file_magic::coff_object: {
+      Expected<std::unique_ptr<object::COFFObjectFile>> obj =
+          object::COFFObjectFile::create(ref);
+      if (!obj) {
+        consumeError(obj.takeError());
+        continue;
+      }
+      Triple t;
+      t.setArch((*obj)->getArch());
+      if ((*obj)->getMachine() == COFF::IMAGE_FILE_MACHINE_ARM64EC)
+        t.setArch(Triple::aarch64, Triple::AArch64SubArch_arm64ec);
+      t.setOS(Triple::Win32);
+      t.setEnvironment(Triple::MSVC);
+      if (t.getArch() != Triple::UnknownArch)
+        return t;
+      continue;
+    }
+    case file_magic::bitcode: {
+      Expected<std::string> triple = getBitcodeTargetTriple(ref);
+      if (!triple) {
+        consumeError(triple.takeError());
+        continue;
+      }
+      return Triple(*triple);
+    }
+    default:
+      continue;
+    }
+  }
+  return std::nullopt;
+}
+
+static StringRef machineForTriple(const Triple &t) {
+  if (t.isWindowsArm64EC())
+    return "arm64ec";
+  switch (t.getArch()) {
+  case Triple::x86:
+    return "x86";
+  case Triple::x86_64:
+    return "x64";
+  case Triple::arm:
+  case Triple::thumb:
+    return "arm";
+  case Triple::aarch64:
+    return "arm64";
+  default:
+    return "";
+  }
+}
+
 static bool isI386Target(const opt::InputArgList &args,
                          const Triple &defaultTarget) {
   auto *a = args.getLastArg(OPT_m);
@@ -270,9 +338,23 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
   // library conventions apply and no MinGW runtime features are enabled.
   bool msvcCoff = args.hasArg(OPT_msvc_coff);
 
+  // Without -m, take the machine from the first input object instead of the
+  // host, so that symbol decoration and the sysroot libraries match it.
+  StringRef inferredMachine;
+  if (msvcCoff && !args.hasArg(OPT_m)) {
+    if (std::optional<Triple> t = inferInputTriple(args)) {
+      defaultTarget = *t;
+      inferredMachine = machineForTriple(*t);
+    }
+  }
+
   add("lld-link");
   if (!msvcCoff)
     add("-lldmingw");
+  // GNU --sysroot selects the MSVC sysroot (xwin /winsysroot layout).
+  if (msvcCoff)
+    if (auto *a = args.getLastArg(OPT_sysroot))
+      add("-winsysroot:" + StringRef(a->getValue()));
 
   if (auto *a = args.getLastArg(OPT_entry)) {
     StringRef s = a->getValue();
@@ -511,6 +593,8 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
       add("-machine:mips");
     else
       error("unknown parameter: -m" + s);
+  } else if (!inferredMachine.empty()) {
+    add("-machine:" + inferredMachine);
   }
 
   if (args.hasFlag(OPT_guard_cf, OPT_no_guard_cf, false)) {
@@ -582,9 +666,10 @@ bool link(ArrayRef<const char *> argsArr, llvm::raw_ostream &stdoutOS,
     add("-thinlto-object-suffix-replace:" + StringRef(arg->getValue()));
   if (auto *arg = args.getLastArg(OPT_thinlto_prefix_replace_eq))
     add("-thinlto-prefix-replace:" + StringRef(arg->getValue()));
-  if (args.hasFlag(OPT_fat_lto_objects, OPT_no_fat_lto_objects, false))
-    add("-fat-lto-objects");
-  else
+  if (auto *a = args.getLastArg(OPT_fat_lto_objects, OPT_no_fat_lto_objects))
+    add(a->getOption().matches(OPT_fat_lto_objects) ? "-fat-lto-objects"
+                                                    : "-fat-lto-objects:no");
+  else if (!msvcCoff)
     add("-fat-lto-objects:no");
 
   for (auto *a : args.filtered(OPT_plugin_opt_eq_minus))

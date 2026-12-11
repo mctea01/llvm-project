@@ -146,6 +146,9 @@ public:
 
   /// Returns <driver dir>/.. (the toolchain install prefix).
   std::string getPortablePrefix() const;
+  // <prefix>/sysroot/msvc exists, whether or not it is used for this
+  // compilation.
+  bool hasPortableSysrootDir() const;
 
   enum class PortableSysrootState { Missing, Incomplete, Complete };
 

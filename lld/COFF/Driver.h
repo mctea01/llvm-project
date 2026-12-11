@@ -204,6 +204,11 @@ private:
   llvm::SmallString<128> universalCRTLibPath;
   int sdkMajor = 0;
   llvm::SmallString<128> windowsSdkLibPath;
+  // Installation root (the parent of bin) and the per-target runtime
+  // directories below it, searched once the machine type is known.
+  llvm::SmallString<128> installRoot;
+  // <root>/sysroot/msvc when it is used as an implicit /winsysroot.
+  std::string portableSysRoot;
 
   // For linkreprofullpathrsp
   std::unique_ptr<llvm::raw_fd_ostream> reproFile;
