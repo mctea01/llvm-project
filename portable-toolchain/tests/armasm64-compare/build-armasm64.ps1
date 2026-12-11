@@ -8,8 +8,9 @@
 #   pwsh -File ...\build-armasm64.ps1 -Compiler D:\Toolchain\bin\clang-cl.exe
 #
 # The compiler is clang-cl or cl from PATH unless -Compiler names one. When
-# INCLUDE is not set, the MSVC environment is loaded with vcvars64.bat from
-# the newest Visual Studio that vswhere finds.
+# the MSVC environment is missing or is not the x64 one, vcvars64.bat from
+# the newest Visual Studio that vswhere finds is loaded. After a failed
+# configure, delete the build directory or pass -Reconfigure.
 param(
     [string]$SourceDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..\..")).Path,
     [string]$BuildDir = (Join-Path (Get-Location).Path "build-armasm"),
@@ -38,8 +39,20 @@ foreach ($t in "cmake", "ninja") {
     if (-not (Find $t)) { throw "$t is not in PATH." }
 }
 
-# Load the MSVC environment when it is missing.
-if (-not $env:INCLUDE) {
+# The tools are built for the x64 host, so the MSVC environment must be the
+# x64 one. A shell opened for ARM64 (or one that ran vcvarsarm64.bat) sets
+# LIB to the ARM64 libraries, and linking then fails with "machine type
+# arm64 conflicts with x64". In that case, or when no environment is set,
+# load vcvars64.bat from a clean INCLUDE, LIB and LIBPATH.
+function Test-X64Env {
+    if (-not $env:INCLUDE -or -not $env:LIB) { return $false }
+    if ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne "x64") { return $false }
+    foreach ($d in $env:LIB.Split(";")) {
+        if ($d -match '\\(arm64|arm64ec|arm|x86)\\?$') { return $false }
+    }
+    return $true
+}
+if (-not (Test-X64Env)) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
     $vs = ""
     if (Test-Path $vswhere) {
@@ -47,10 +60,14 @@ if (-not $env:INCLUDE) {
     }
     $vcvars = if ($vs) { Join-Path $vs "VC\Auxiliary\Build\vcvars64.bat" } else { "" }
     if ($vcvars -and (Test-Path $vcvars)) {
-        Write-Host ">> loading $vcvars"
-        cmd /c "`"$vcvars`" >nul && set" | ForEach-Object {
+        Write-Host ">> loading $vcvars (LIB was: $env:LIB)"
+        $clear = "set INCLUDE=& set LIB=& set LIBPATH=& set VSCMD_ARG_TGT_ARCH=& set VSCMD_ARG_HOST_ARCH=& set VSCMD_VER="
+        cmd /s /c "$clear& call `"$vcvars`" >nul && set" | ForEach-Object {
             if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($Matches[1])" -Value $Matches[2] }
         }
+        if (-not (Test-X64Env)) { throw "vcvars64.bat did not set up an x64 environment (LIB=$env:LIB)." }
+    } elseif ($env:INCLUDE) {
+        throw "The MSVC environment is not the x64 one (LIB=$env:LIB) and no Visual Studio was found. Open an x64 Native Tools prompt."
     } else {
         Write-Warning "INCLUDE is not set and no Visual Studio was found; the compiler must find the Windows headers by itself."
     }
@@ -68,6 +85,8 @@ New-Item -ItemType Directory -Force -Path $BuildDir | Out-Null
 $BuildDir = (Resolve-Path $BuildDir).Path
 
 if ($Reconfigure -or -not (Test-Path (Join-Path $BuildDir "build.ninja"))) {
+    # Start from a clean cache, so a failed compiler check is not reused.
+    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $BuildDir "CMakeCache.txt"), (Join-Path $BuildDir "CMakeFiles")
     $argv = @("-S", (Join-Path $SourceDir "llvm"), "-B", $BuildDir, "-G", "Ninja",
               "-DCMAKE_BUILD_TYPE=Release",
               "-DLLVM_ENABLE_ASSERTIONS=ON",
