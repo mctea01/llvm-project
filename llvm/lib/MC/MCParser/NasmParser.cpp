@@ -1017,6 +1017,8 @@ void NasmParser::definePredefinedMacros() {
   PP.define("__NASM_VER__", "\"2.16.01\"");
   PP.define("__PASS__", "2");
   PP.define("__LLVM_NASM__", "1");
+  // %ifdirective, %ifusable, %ifusing and %ifdef on functions work.
+  PP.define("__NASM_HAS_IFDIRECTIVE__", "1");
   for (const std::string &D : CommandLineDefines)
     PP.defineFromCommandLine(D);
   for (const std::string &U : CommandLineUndefines)

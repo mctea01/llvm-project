@@ -148,7 +148,7 @@ std::vector<Token> NasmPreprocessor::tokenize(StringRef TextRef) {
         Add(TK_Percent, B, I);
         continue;
       }
-      if (D == '[' || D == '{' || D == '!' || D == '*') {
+      if (D == '[' || D == '{' || D == '!' || D == '*' || D == ',') {
         I += 2;
         Add(TK_Percent, B, I);
         continue;
@@ -232,6 +232,85 @@ static std::vector<std::vector<Token>> splitArgs(const std::vector<Token> &Toks,
   return Args;
 }
 
+/// Remove the braces that group an argument ("{a,b}" is "a,b") and the
+/// surrounding whitespace.
+static std::vector<Token> stripBraces(const std::vector<Token> &Toks) {
+  std::vector<Token> R;
+  int Brace = 0;
+  for (const Token &T : Toks) {
+    if (T.Kind == NasmPreprocessor::TK_Op && T.Text == "{" && Brace++ == 0)
+      continue;
+    if (T.Kind == NasmPreprocessor::TK_Op && T.Text == "}" && --Brace == 0)
+      continue;
+    R.push_back(T);
+  }
+  while (!R.empty() && R.back().Kind == NasmPreprocessor::TK_Space)
+    R.pop_back();
+  size_t I = 0;
+  while (I < R.size() && R[I].Kind == NasmPreprocessor::TK_Space)
+    ++I;
+  R.erase(R.begin(), R.begin() + I);
+  return R;
+}
+
+/// Append the tokens of the decimal number \p V.
+static void emitNumber(std::vector<Token> &Out, int64_t V) {
+  if (V < 0) {
+    Out.push_back({NasmPreprocessor::TK_Op, "-"});
+    Out.push_back(
+        {NasmPreprocessor::TK_Number, std::to_string(0 - uint64_t(V))});
+  } else {
+    Out.push_back({NasmPreprocessor::TK_Number, std::to_string(V)});
+  }
+}
+
+static std::string quoteString(StringRef S);
+
+/// \p U in base \p Base (2 to 64), with NASM's 64-symbol digit set.
+static std::string formatUnsigned(uint64_t U, unsigned Base) {
+  static const char Digits[] =
+      "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ@_";
+  std::string R;
+  do {
+    R.insert(R.begin(), Digits[U % Base]);
+    U /= Base;
+  } while (U);
+  return R;
+}
+
+/// The %if conditions; each also has a %is() function.
+static const char *const CondKinds[] = {
+    "",     "def",      "idn",       "idni",   "id",    "num",
+    "str",  "token",    "empty",     "env",    "macro", "ctx",
+    "file", "defalias", "directive", "usable", "using"};
+
+static bool isCondKind(StringRef K) { return is_contained(CondKinds, K); }
+
+/// The index of the token closing the bracket that opens at \p Open ("("
+/// or "%[" for "[" brackets), or In.size() if it is not closed.
+static size_t findClose(const std::vector<Token> &In, size_t Open, StringRef L,
+                        StringRef R) {
+  int Depth = 0, Brace = 0;
+  for (size_t K = Open; K < In.size(); ++K) {
+    const Token &T = In[K];
+    // Braces hide parentheses: %isidn({a,)}).
+    if (L == "(" && T.Kind == NasmPreprocessor::TK_Op) {
+      if (T.Text == "{")
+        ++Brace;
+      else if (T.Text == "}" && Brace > 0)
+        --Brace;
+      if (Brace)
+        continue;
+    }
+    if ((T.Kind == NasmPreprocessor::TK_Op && T.Text == L) ||
+        (T.Kind == NasmPreprocessor::TK_Percent && T.Text == "%" + L.str()))
+      ++Depth;
+    else if (T.Kind == NasmPreprocessor::TK_Op && T.Text == R && --Depth == 0)
+      return K;
+  }
+  return In.size();
+}
+
 static std::string quoteString(StringRef S) {
   // Plain quotes cannot hold control characters, which would also split the
   // line; those strings use backquotes with escapes.
@@ -305,7 +384,8 @@ bool NasmPreprocessor::loadFile(unsigned BufferID, StringRef Name) {
   return false;
 }
 
-bool NasmPreprocessor::includeFile(StringRef Name, bool Angle) {
+std::string NasmPreprocessor::findIncludeFile(StringRef Name,
+                                              bool Angle) const {
   SmallVector<std::string, 8> Candidates;
   if (!Angle)
     Candidates.push_back(Name.str());
@@ -330,16 +410,21 @@ bool NasmPreprocessor::includeFile(StringRef Name, bool Angle) {
   }
   if (Angle)
     Candidates.push_back(Name.str());
-  for (const std::string &C : Candidates) {
-    if (!sys::fs::is_regular_file(C))
-      continue;
-    auto BufOrErr = MemoryBuffer::getFile(C, /*IsText=*/true);
-    if (!BufOrErr)
-      continue;
-    unsigned ID = SM.AddNewSourceBuffer(std::move(*BufOrErr), CurLoc);
-    if (!is_contained(IncludedFiles, C))
-      IncludedFiles.push_back(C);
-    return loadFile(ID, C);
+  for (const std::string &C : Candidates)
+    if (sys::fs::is_regular_file(C))
+      return C;
+  return std::string();
+}
+
+bool NasmPreprocessor::includeFile(StringRef Name, bool Angle) {
+  std::string C = findIncludeFile(Name, Angle);
+  if (!C.empty()) {
+    if (auto BufOrErr = MemoryBuffer::getFile(C, /*IsText=*/true)) {
+      unsigned ID = SM.AddNewSourceBuffer(std::move(*BufOrErr), CurLoc);
+      if (!is_contained(IncludedFiles, C))
+        IncludedFiles.push_back(C);
+      return loadFile(ID, C);
+    }
   }
   error("unable to open include file `" + Name + "'");
   return true;
@@ -369,13 +454,22 @@ bool NasmPreprocessor::nextLine(Line &L) {
 const NasmPreprocessor::SLMacro *
 NasmPreprocessor::findMacro(StringRef NameRef, int NArgs,
                             const std::vector<const SLMacro *> &Active) const {
-  std::string Name = canonicalName(NameRef);
+  std::string Name = canonicalName(resolveAlias(NameRef));
   auto Pick = [&](const std::vector<SLMacro> &Defs,
                   bool CaseInsensitiveOnly) -> const SLMacro * {
     for (const SLMacro &M : Defs) {
       if (CaseInsensitiveOnly && !M.CaseInsensitive)
         continue;
-      if (M.NParams == NArgs && !is_contained(Active, &M))
+      if (M.NParams == NArgs && !M.Greedy && !is_contained(Active, &M))
+        return &M;
+    }
+    // A greedy macro takes any number of arguments from one less than its
+    // parameter count up.
+    for (const SLMacro &M : Defs) {
+      if (CaseInsensitiveOnly && !M.CaseInsensitive)
+        continue;
+      if (M.Greedy && NArgs >= M.NParams - 1 && NArgs >= 0 &&
+          !is_contained(Active, &M))
         return &M;
     }
     return nullptr;
@@ -391,8 +485,30 @@ NasmPreprocessor::findMacro(StringRef NameRef, int NArgs,
   return nullptr;
 }
 
+std::string NasmPreprocessor::resolveAlias(StringRef NameRef) const {
+  std::string Name = NameRef.str();
+  if (!AliasesEnabled)
+    return Name;
+  for (unsigned I = 0; I < 32; ++I) {
+    auto It = Aliases.find(Name);
+    if (It == Aliases.end()) {
+      It = IAliases.find(StringRef(Name).lower());
+      if (It == IAliases.end())
+        break;
+    }
+    Name = It->second;
+  }
+  return Name;
+}
+
+bool NasmPreprocessor::isAlias(StringRef Name) const {
+  return Aliases.count(Name) || IAliases.count(Name.lower());
+}
+
 bool NasmPreprocessor::isDefined(StringRef NameRef) const {
-  std::string Name = canonicalName(NameRef);
+  if (isFunction(NameRef))
+    return true;
+  std::string Name = canonicalName(resolveAlias(NameRef));
   auto It = Macros.find(Name);
   if (It != Macros.end() && !It->second.empty())
     return true;
@@ -401,7 +517,7 @@ bool NasmPreprocessor::isDefined(StringRef NameRef) const {
 }
 
 void NasmPreprocessor::addMacro(StringRef NameRef, SLMacro M) {
-  std::string Name = canonicalName(NameRef);
+  std::string Name = canonicalName(resolveAlias(NameRef));
   auto Replace = [&](std::vector<SLMacro> &Defs) {
     llvm::erase_if(Defs,
                    [&](const SLMacro &D) { return D.NParams == M.NParams; });
@@ -424,7 +540,7 @@ void NasmPreprocessor::addMacro(StringRef NameRef, SLMacro M) {
 }
 
 void NasmPreprocessor::removeMacro(StringRef NameRef) {
-  std::string Name = canonicalName(NameRef);
+  std::string Name = canonicalName(resolveAlias(NameRef));
   Macros.erase(Name);
   auto IIt = IMacros.find(StringRef(Name).lower());
   if (IIt != IMacros.end())
@@ -513,6 +629,76 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
   }
   for (size_t I = 0; I < In.size(); ++I) {
     const Token &T = In[I];
+    if (T.Kind == TK_Percent) {
+      std::string L = StringRef(T.Text).lower();
+      // Preprocessor function: "%name(args)".
+      if (I + 1 < In.size() && In[I + 1].Kind == TK_Op &&
+          In[I + 1].Text == "(" && isFunction(L)) {
+        size_t K = findClose(In, I + 1, "(", ")");
+        if (K == In.size()) {
+          error("`" + T.Text + "': expected `)'");
+          --ExpansionDepth;
+          return true;
+        }
+        std::vector<Token> Inner(In.begin() + I + 2, In.begin() + K);
+        if (expandFunction(L, Inner, Out, Active)) {
+          --ExpansionDepth;
+          return true;
+        }
+        I = K;
+        continue;
+      }
+      // "%[...]": expand the contents, then join them with the adjacent
+      // tokens, as in Foo%[__BITS__].
+      if (T.Text == "%[") {
+        size_t K = findClose(In, I, "[", "]");
+        if (K == In.size()) {
+          error("`%[': expected `]'");
+          --ExpansionDepth;
+          return true;
+        }
+        std::vector<Token> Inner(In.begin() + I + 1, In.begin() + K), E;
+        if (expand(Inner, E, Active)) {
+          --ExpansionDepth;
+          return true;
+        }
+        std::string Text = join(trim(E));
+        auto Joins = [](const Token &X) {
+          return X.Kind == TK_Ident || X.Kind == TK_Number;
+        };
+        std::string Before;
+        if (!Out.empty() && Joins(Out.back())) {
+          Before = Out.back().Text;
+          Out.pop_back();
+        }
+        std::string After;
+        if (K + 1 < In.size() && Joins(In[K + 1]))
+          After = In[++K].Text;
+        std::vector<Token> Merged = tokenize(Before + Text + After), R;
+        if (expand(Merged, R, Active)) {
+          --ExpansionDepth;
+          return true;
+        }
+        Out.insert(Out.end(), R.begin(), R.end());
+        I = K;
+        continue;
+      }
+      // "%!NAME" or "%!'NAME'": the value of an environment variable.
+      if (T.Text == "%!" && I + 1 < In.size() &&
+          (In[I + 1].Kind == TK_Ident || In[I + 1].Kind == TK_String)) {
+        std::string Name = In[I + 1].Text, E;
+        if (In[I + 1].Kind == TK_String)
+          nasm::unquoteString(In[I + 1].Text, Name, E);
+        if (const char *V = std::getenv(Name.c_str())) {
+          std::vector<Token> VT = tokenize(V);
+          Out.insert(Out.end(), VT.begin(), VT.end());
+        } else {
+          warning("environment variable `" + Name + "' does not exist");
+        }
+        ++I;
+        continue;
+      }
+    }
     if (T.Kind != TK_Ident) {
       Out.push_back(T);
       continue;
@@ -549,21 +735,15 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
         std::vector<Token> Inner(In.begin() + J + 1, In.begin() + K);
         std::vector<std::vector<Token>> Args;
         if (!trim(Inner).empty())
-          Args = splitArgs(Inner);
+          Args = splitArgs(Inner, /*StripBraces=*/false);
         const SLMacro *M = findMacro(T.Text, Args.size(), Active);
         // "F()" also calls a one-parameter macro with an empty argument.
         if (!M && Args.empty() && (M = findMacro(T.Text, 1, Active)))
           Args.emplace_back();
         if (M) {
-          // Arguments are expanded before substitution so that pasting
-          // sees their final spelling.
-          for (std::vector<Token> &A : Args) {
-            std::vector<Token> E;
-            if (expand(A, E, Active)) {
-              --ExpansionDepth;
-              return true;
-            }
-            A = std::move(E);
+          if (substituteArgs(*M, Args, Active)) {
+            --ExpansionDepth;
+            return true;
           }
           std::vector<Token> Body;
           for (const Token &B : M->Body) {
@@ -610,6 +790,100 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
   return false;
 }
 
+bool NasmPreprocessor::substituteArgs(const SLMacro &M,
+                                      std::vector<std::vector<Token>> &Args,
+                                      std::vector<const SLMacro *> &Active) {
+  // A greedy last parameter takes the remaining arguments, commas included.
+  if (M.Greedy) {
+    size_t Last = M.NParams - 1;
+    if (Args.size() <= Last) {
+      Args.resize(Last + 1);
+    } else {
+      for (size_t I = Last + 1; I < Args.size(); ++I) {
+        Args[Last].push_back({TK_Op, ","});
+        Args[Last].insert(Args[Last].end(), Args[I].begin(), Args[I].end());
+      }
+      Args.resize(Last + 1);
+    }
+  }
+  for (size_t I = 0; I < Args.size(); ++I) {
+    unsigned F = I < M.PFlags.size() ? M.PFlags[I] : 0;
+    std::vector<Token> A = F & PF_NoStrip ? Args[I] : stripBraces(Args[I]);
+    // Arguments are expanded before substitution so that pasting sees their
+    // final spelling.
+    std::vector<Token> E;
+    if (expand(A, E, Active))
+      return true;
+    if (F & PF_Eval) {
+      int64_t V;
+      if (evaluate(E, V))
+        return true;
+      E.clear();
+      char R = I < M.PRadix.size() ? M.PRadix[I] : 0;
+      bool Unsigned = F & PF_Unsigned;
+      if (!R) {
+        if (Unsigned)
+          E.push_back({TK_Number, std::to_string(uint64_t(V))});
+        else
+          emitNumber(E, V);
+      } else {
+        unsigned Base = StringSwitch<unsigned>(StringRef(&R, 1).lower())
+                            .Cases({"b", "y"}, 2)
+                            .Cases({"o", "q"}, 8)
+                            .Cases({"d", "t"}, 10)
+                            .Default(16);
+        bool Neg = !Unsigned && V < 0;
+        uint64_t U = Neg ? 0 - uint64_t(V) : uint64_t(V);
+        std::string Digits = formatUnsigned(U, Base);
+        if (R == 'X')
+          Digits = StringRef(Digits).upper();
+        if (Neg)
+          E.push_back({TK_Op, "-"});
+        E.push_back({TK_Number, std::string("0") + R + Digits});
+      }
+    } else if (F & (PF_Str | PF_StrCond)) {
+      std::vector<Token> X = F & PF_NoStrip ? E : trim(E);
+      if (!(F & PF_StrCond) || X.size() != 1 || X[0].Kind != TK_String)
+        X = {{TK_String, quoteString(join(X))}};
+      E = std::move(X);
+    }
+    Args[I] = std::move(E);
+  }
+  return false;
+}
+
+/// Resolve "%,": a comma unless only whitespace follows it, up to the end
+/// or the next "%,".
+static void resolveCondComma(std::vector<Token> &Toks, bool TopOnly = false) {
+  int Depth = 0;
+  for (size_t I = 0; I < Toks.size(); ++I) {
+    // A "%," inside the parentheses of a call belongs to that call.
+    if (Toks[I].Kind == NasmPreprocessor::TK_Op) {
+      if (Toks[I].Text == "(")
+        ++Depth;
+      else if (Toks[I].Text == ")")
+        --Depth;
+    }
+    if ((TopOnly && Depth != 0) ||
+        Toks[I].Kind != NasmPreprocessor::TK_Percent || Toks[I].Text != "%,")
+      continue;
+    size_t J = I + 1;
+    while (J < Toks.size() && Toks[J].Kind == NasmPreprocessor::TK_Space)
+      ++J;
+    bool Empty = J == Toks.size() ||
+                 (Toks[J].Kind == NasmPreprocessor::TK_Percent &&
+                  Toks[J].Text == "%,") ||
+                 (Toks[J].Kind == NasmPreprocessor::TK_Op &&
+                  (Toks[J].Text == ")" || Toks[J].Text == ","));
+    if (Empty) {
+      Toks.erase(Toks.begin() + I);
+      --I;
+    } else {
+      Toks[I] = {NasmPreprocessor::TK_Op, ","};
+    }
+  }
+}
+
 bool NasmPreprocessor::expandLine(std::vector<Token> &Toks) {
   for (unsigned Iter = 0; Iter < 16; ++Iter) {
     std::vector<Token> Out;
@@ -621,6 +895,7 @@ bool NasmPreprocessor::expandLine(std::vector<Token> &Toks) {
     if (!Pasted)
       break;
   }
+  resolveCondComma(Toks);
   return false;
 }
 
@@ -862,6 +1137,16 @@ static std::vector<std::string> significant(const std::vector<Token> &Toks) {
   return R;
 }
 
+/// Get a single string operand (after expansion), unquoted.
+static bool getStringArg(const std::vector<Token> &Arg, std::string &Out) {
+  std::vector<std::string> Sig = significant(Arg);
+  if (Sig.size() != 1 || Sig[0].empty() ||
+      (Sig[0][0] != '\'' && Sig[0][0] != '"' && Sig[0][0] != '`'))
+    return true;
+  std::string Err;
+  return nasm::unquoteString(Sig[0], Out, Err);
+}
+
 bool NasmPreprocessor::evaluateCondition(StringRef Kind,
                                          std::vector<Token> Args, bool &Res) {
   Args = trim(Args);
@@ -890,7 +1175,23 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
     Res = std::getenv(Name.c_str()) != nullptr;
     return false;
   }
-  if (Kind == "macro" || Kind == "ctx") {
+  if (Kind == "defalias") {
+    Res = false;
+    for (const Token &T : Args)
+      if ((T.Kind == TK_Ident || T.Kind == TK_Percent) && isAlias(T.Text))
+        Res = true;
+    return false;
+  }
+  if (Kind == "directive") {
+    // A quoted name is not expanded either way.
+    std::string Name = join(Args), E;
+    if (Args.size() == 1 && Args[0].Kind == TK_String)
+      nasm::unquoteString(Args[0].Text, Name, E);
+    Res = isDirective(Name);
+    return false;
+  }
+  // No standard macro packages are provided.
+  if (Kind == "macro" || Kind == "ctx" || Kind == "usable" || Kind == "using") {
     Res = false;
     return false;
   }
@@ -951,11 +1252,546 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
     Res = Sig.size() == 1;
   } else if (Kind == "empty") {
     Res = Sig.empty();
+  } else if (Kind == "file") {
+    std::string S;
+    if (getStringArg(Args, S)) {
+      error("`%iffile' expects a quoted file name");
+      return true;
+    }
+    Res = sys::fs::exists(S) && !sys::fs::is_directory(S);
   } else {
     error("unknown conditional `%if" + Kind + "'");
     return true;
   }
   return false;
+}
+
+//===----------------------------------------------------------------------===//
+// Preprocessor functions
+//===----------------------------------------------------------------------===//
+
+static const char *const FunctionNames[] = {
+    "abs",  "b2hs",   "chr",    "cond",       "count",    "depend", "env",
+    "eval", "find",   "findi",  "hex",        "hs2b",     "limit",  "map",
+    "null", "num",    "ord",    "pathsearch", "realpath", "sel",    "selbits",
+    "str",  "strcat", "strlen", "substr",     "tok"};
+
+bool NasmPreprocessor::isFunction(StringRef NameRef) const {
+  std::string L = NameRef.lower();
+  StringRef N(L);
+  if (!N.consume_front("%"))
+    return false;
+  if (is_contained(FunctionNames, N))
+    return true;
+  if (!N.consume_front("is"))
+    return false;
+  return isCondKind(N) || (N.starts_with("n") && isCondKind(N.drop_front()));
+}
+
+unsigned NasmPreprocessor::currentBits() const {
+  std::vector<const SLMacro *> None;
+  unsigned Bits = 16;
+  if (const SLMacro *M = findMacro("__BITS__", -1, None))
+    StringRef(join(M->Body)).trim().getAsInteger(10, Bits);
+  return Bits;
+}
+
+bool NasmPreprocessor::isDirective(StringRef NameRef) const {
+  std::string L = NameRef.trim().lower();
+  StringRef N(L);
+  if (N.consume_front("%")) {
+    StringRef K = N;
+    if (K.consume_front("if") || K.consume_front("elif"))
+      return isCondKind(K) ||
+             (K.starts_with("n") && isCondKind(K.drop_front()));
+    static const char *const PP[] = {
+        "define",     "idefine",    "xdefine",     "ixdefine", "undef",
+        "assign",     "iassign",    "defstr",      "idefstr",  "deftok",
+        "ideftok",    "strlen",     "istrlen",     "strcat",   "istrcat",
+        "substr",     "isubstr",    "include",     "require",  "rep",
+        "endrep",     "exitrep",    "error",       "fatal",    "warning",
+        "note",       "clear",      "line",        "pragma",   "use",
+        "depend",     "pathsearch", "ipathsearch", "defalias", "idefalias",
+        "undefalias", "aliases",    "null",        "else",     "endif"};
+    return is_contained(PP, N);
+  }
+  // Assembler directives and pseudo-instructions; STRUC, ALIGN, TIMES and
+  // the like are standard macros or prefixes in NASM and do not count.
+  static const char *const Asm[] = {
+      "section", "segment", "global",   "extern",   "common",    "static",
+      "bits",    "default", "cpu",      "absolute", "sectalign", "warning",
+      "list",    "float",   "required", "db",       "dw",        "dd",
+      "dq",      "dt",      "do",       "dy",       "dz",        "resb",
+      "resw",    "resd",    "resq",     "rest",     "reso",      "resy",
+      "resz",    "incbin",  "equ"};
+  if (is_contained(Asm, N))
+    return true;
+  // ORG and MAP only exist in the flat binary format.
+  std::vector<const SLMacro *> None;
+  if (N == "org" || N == "map")
+    if (const SLMacro *M = findMacro("__OUTPUT_FORMAT__", -1, None))
+      return StringRef(join(M->Body)).trim() == "bin";
+  return false;
+}
+
+bool NasmPreprocessor::expandFunction(StringRef Name,
+                                      const std::vector<Token> &Inner,
+                                      std::vector<Token> &Out,
+                                      std::vector<const SLMacro *> &Active) {
+  StringRef F = Name.drop_front();
+  // "%[...]" in the arguments is expanded before they are split, so that
+  // %count(%[list]) counts the elements of list.
+  std::vector<Token> Raw;
+  for (size_t I = 0; I < Inner.size(); ++I) {
+    if (Inner[I].Kind != TK_Percent || Inner[I].Text != "%[") {
+      Raw.push_back(Inner[I]);
+      continue;
+    }
+    size_t K = findClose(Inner, I, "[", "]");
+    std::vector<Token> X(Inner.begin() + I,
+                         Inner.begin() + std::min(K + 1, Inner.size())),
+        E;
+    if (expand(X, E, Active))
+      return true;
+    Raw.insert(Raw.end(), E.begin(), E.end());
+    I = K;
+  }
+  resolveCondComma(Raw, /*TopOnly=*/true);
+  bool NoArgs = trim(Raw).empty();
+  std::vector<std::vector<Token>> Args = splitArgs(Raw);
+  for (auto &A : Args)
+    A = trim(A);
+
+  auto Ex = [&](const std::vector<Token> &A, std::vector<Token> &R) {
+    R.clear();
+    if (expand(A, R, Active))
+      return true;
+    R = trim(R);
+    return false;
+  };
+  auto Eval = [&](const std::vector<Token> &A, int64_t &V) {
+    std::vector<Token> R;
+    return Ex(A, R) || evaluate(R, V);
+  };
+  // A string argument; an unquoted one stands for its own text.
+  auto Str = [&](const std::vector<Token> &A, std::string &S) {
+    std::vector<Token> R;
+    if (Ex(A, R))
+      return true;
+    std::string E;
+    if (R.size() == 1 && R[0].Kind == TK_String &&
+        !nasm::unquoteString(R[0].Text, S, E))
+      return false;
+    S = join(R);
+    return false;
+  };
+  auto PushStr = [&](StringRef S) {
+    Out.push_back({TK_String, quoteString(S)});
+  };
+  auto Has = [&](size_t I) { return I < Args.size() && !Args[I].empty(); };
+  auto Need = [&](size_t N) {
+    if (Args.size() >= N && !(N > 0 && NoArgs))
+      return false;
+    error("`" + Name + "()' expects at least " + Twine(N) + " argument" +
+          (N == 1 ? "" : "s"));
+    return true;
+  };
+  auto Slice = [&](StringRef S, int64_t Start, int64_t Len) {
+    int64_t Size = S.size();
+    int64_t B = std::clamp<int64_t>(Start - 1, 0, Size);
+    int64_t E = Len < 0 ? Size + Len + 1 : B + Len;
+    E = std::clamp<int64_t>(E, B, Size);
+    return S.substr(B, E - B);
+  };
+
+  if (F.starts_with("is")) {
+    StringRef Kind = F.drop_front(2);
+    bool Negate = false;
+    if (!isCondKind(Kind)) {
+      Negate = true;
+      Kind = Kind.drop_front();
+    }
+    // The whole argument may be braced to hide its commas and parentheses.
+    std::vector<Token> A = trim(Raw);
+    if (!A.empty() && A[0].Kind == TK_Op && A[0].Text == "{" &&
+        findClose(A, 0, "{", "}") == A.size() - 1)
+      A = std::vector<Token>(A.begin() + 1, A.end() - 1);
+    bool Res = false;
+    if (evaluateCondition(Kind, A, Res))
+      return true;
+    Out.push_back({TK_Number, (Res ^ Negate) ? "1" : "0"});
+    return false;
+  }
+  if (F == "null")
+    return false;
+  if (F == "count") {
+    Out.push_back({TK_Number, std::to_string(Args.size())});
+    return false;
+  }
+  if (F == "abs") {
+    int64_t V;
+    if (Need(1) || Eval(Args[0], V))
+      return true;
+    Out.push_back(
+        {TK_Number, std::to_string(V < 0 ? 0 - uint64_t(V) : uint64_t(V))});
+    return false;
+  }
+  if (F == "eval" || F == "hex") {
+    if (Need(1))
+      return true;
+    for (size_t I = 0; I < Args.size(); ++I) {
+      int64_t V;
+      if (Eval(Args[I], V))
+        return true;
+      if (I)
+        Out.push_back({TK_Op, ","});
+      if (F == "hex")
+        Out.push_back({TK_Number, "0x" + formatUnsigned(V, 16)});
+      else
+        emitNumber(Out, V);
+    }
+    return false;
+  }
+  if (F == "chr") {
+    std::string S;
+    if (!NoArgs)
+      for (auto &A : Args) {
+        int64_t V;
+        if (Eval(A, V))
+          return true;
+        S += char(V & 0xff);
+      }
+    PushStr(S);
+    return false;
+  }
+  if (F == "cond" || F == "sel" || F == "selbits") {
+    size_t Idx;
+    if (F == "selbits") {
+      if (Need(1))
+        return true;
+      unsigned Bits = currentBits();
+      Idx = std::min<size_t>(Bits == 64   ? 2
+                             : Bits == 32 ? 1
+                                          : 0,
+                             Args.size() - 1);
+    } else {
+      int64_t V;
+      if (Need(F == "cond" ? 2 : 1) || Eval(Args[0], V))
+        return true;
+      if (F == "cond") {
+        Idx = V ? 1 : 2;
+      } else {
+        if (V < 1 || uint64_t(V) >= Args.size()) {
+          warning("%sel(" + Twine(V) + ") exceeds the number of arguments");
+          return false;
+        }
+        Idx = V;
+      }
+    }
+    // The arguments not selected are never expanded.
+    if (Idx < Args.size()) {
+      std::vector<Token> R;
+      if (Ex(Args[Idx], R))
+        return true;
+      Out.insert(Out.end(), R.begin(), R.end());
+    }
+    return false;
+  }
+  if (F == "find" || F == "findi") {
+    if (Need(1))
+      return true;
+    auto Spell = [&](const std::vector<Token> &A, std::string &S) {
+      if (Str(A, S))
+        return true;
+      if (F == "findi")
+        S = StringRef(S).lower();
+      return false;
+    };
+    std::string Key;
+    if (Spell(Args[0], Key))
+      return true;
+    size_t Found = 0;
+    for (size_t I = 1; I < Args.size() && !Found; ++I) {
+      std::string S;
+      if (Spell(Args[I], S))
+        return true;
+      if (S == Key)
+        Found = I;
+    }
+    Out.push_back({TK_Number, std::to_string(Found)});
+    return false;
+  }
+  if (F == "env") {
+    std::string N;
+    if (Need(1) || Str(Args[0], N))
+      return true;
+    if (const char *V = std::getenv(N.c_str())) {
+      PushStr(V);
+    } else if (Args.size() > 1) {
+      std::vector<Token> Rest = Args[1], R;
+      for (size_t I = 2; I < Args.size(); ++I) {
+        Rest.push_back({TK_Op, ","});
+        Rest.insert(Rest.end(), Args[I].begin(), Args[I].end());
+      }
+      if (Ex(Rest, R))
+        return true;
+      Out.insert(Out.end(), R.begin(), R.end());
+    } else {
+      PushStr("");
+    }
+    return false;
+  }
+  if (F == "str") {
+    std::vector<Token> R;
+    if (Ex(stripBraces(Raw), R))
+      return true;
+    PushStr(join(R));
+    return false;
+  }
+  if (F == "strcat") {
+    // An argument that expands to a list adds each of its elements.
+    std::string R;
+    if (!NoArgs)
+      for (auto &A : Args) {
+        std::vector<Token> E;
+        if (Ex(A, E))
+          return true;
+        for (auto &P : splitArgs(E)) {
+          P = trim(P);
+          std::string S, Err;
+          if (P.size() != 1 || P[0].Kind != TK_String ||
+              nasm::unquoteString(P[0].Text, S, Err))
+            S = join(P);
+          R += S;
+        }
+      }
+    PushStr(R);
+    return false;
+  }
+  if (F == "tok") {
+    std::string S;
+    std::vector<Token> R;
+    if (Need(1) || Str(Args[0], S) || Ex(trim(tokenize(S)), R))
+      return true;
+    Out.insert(Out.end(), R.begin(), R.end());
+    return false;
+  }
+  if (F == "strlen" || F == "depend" || F == "pathsearch" || F == "realpath") {
+    std::string S;
+    if (Need(1) || Str(Args[0], S))
+      return true;
+    if (F == "strlen") {
+      Out.push_back({TK_Number, std::to_string(S.size())});
+    } else if (F == "depend") {
+      if (!is_contained(IncludedFiles, S))
+        IncludedFiles.push_back(S);
+      PushStr(S);
+    } else if (F == "pathsearch") {
+      std::string P = findIncludeFile(S, /*Angle=*/false);
+      PushStr(P.empty() ? S : P);
+    } else {
+      SmallString<256> P;
+      PushStr(sys::fs::real_path(S, P) ? StringRef(S) : StringRef(P));
+    }
+    return false;
+  }
+  if (F == "substr" || F == "ord") {
+    std::string S;
+    int64_t Start = 1, Len = F == "ord" ? 1 : -1;
+    if (Need(F == "ord" ? 1 : 2) || Str(Args[0], S) ||
+        (Has(1) && Eval(Args[1], Start)) || (Has(2) && Eval(Args[2], Len)))
+      return true;
+    StringRef Sub = Slice(S, Start, Len);
+    if (F == "substr") {
+      PushStr(Sub);
+      return false;
+    }
+    for (size_t I = 0; I < Sub.size(); ++I) {
+      if (I)
+        Out.push_back({TK_Op, ","});
+      Out.push_back(
+          {TK_Number, std::to_string(static_cast<unsigned char>(Sub[I]))});
+    }
+    return false;
+  }
+  if (F == "num") {
+    int64_t V, Digits = -1, Base = 10;
+    if (Need(1) || Eval(Args[0], V) || (Has(1) && Eval(Args[1], Digits)) ||
+        (Has(2) && Eval(Args[2], Base)))
+      return true;
+    std::string Prefix;
+    if (Base < 0) {
+      Prefix = StringSwitch<std::string>(std::to_string(Base))
+                   .Case("-2", "0b")
+                   .Case("-8", "0q")
+                   .Case("-10", "0d")
+                   .Case("-16", "0x")
+                   .Default("");
+      if (Prefix.empty()) {
+        error("`%num()': invalid base " + Twine(Base));
+        return true;
+      }
+      Base = -Base;
+    }
+    if (Base < 2 || Base > 64) {
+      error("`%num()': invalid base " + Twine(Base));
+      return true;
+    }
+    std::string D = formatUnsigned(V, Base);
+    if (Digits > 0) {
+      if (D.size() < size_t(Digits))
+        D.insert(0, Digits - D.size(), '0');
+      else
+        D = D.substr(D.size() - Digits);
+    }
+    PushStr(Prefix + D);
+    return false;
+  }
+  if (F == "b2hs") {
+    std::string S, Sep;
+    if (Need(1) || Str(Args[0], S) || (Has(1) && Str(Args[1], Sep)))
+      return true;
+    static const char Hex[] = "0123456789abcdef";
+    std::string R;
+    for (size_t I = 0; I < S.size(); ++I) {
+      if (I)
+        R += Sep;
+      unsigned char C = S[I];
+      R += Hex[C >> 4];
+      R += Hex[C & 15];
+    }
+    PushStr(R);
+    return false;
+  }
+  if (F == "hs2b") {
+    std::string R;
+    for (auto &A : Args) {
+      std::string S;
+      if (!A.empty() && Str(A, S))
+        return true;
+      // A separator, or the end of a string, ends a byte.
+      int Nibbles = 0;
+      unsigned Byte = 0;
+      for (char C : S) {
+        if (isHexDigit(C)) {
+          Byte = Byte << 4 | hexDigitValue(C);
+          if (++Nibbles == 2) {
+            R += char(Byte);
+            Nibbles = 0;
+            Byte = 0;
+          }
+        } else if (Nibbles) {
+          R += char(Byte);
+          Nibbles = 0;
+          Byte = 0;
+        }
+      }
+      if (Nibbles)
+        R += char(Byte);
+    }
+    PushStr(R);
+    return false;
+  }
+  if (F == "limit") {
+    std::string N, Which = "current";
+    if (Need(1) || Str(Args[0], N) || (Has(1) && Str(Args[1], Which)))
+      return true;
+    // NASM's execution limits; the preprocessor does not change them.
+    const uint64_t Unlimited = (uint64_t(1) << 62) - 1;
+    N = StringRef(N).lower();
+    uint64_t Def = StringSwitch<uint64_t>(N)
+                       .Cases({"", "unlimited", "passes"}, Unlimited)
+                       .Case("stalled-passes", 1000)
+                       .Case("macro-levels", 10000)
+                       .Case("macro-tokens", 10000000)
+                       .Case("mmacros", 100000)
+                       .Case("rep", 1000000)
+                       .Case("eval", 8192)
+                       .Case("lines", 2000000000)
+                       .Case("params", 16383)
+                       .Default(0);
+    uint64_t V = Def;
+    if (Def && StringRef(Which).equals_insensitive("maximum"))
+      V = N == "params" ? 1073741823 : Unlimited;
+    Out.push_back({TK_Number, std::to_string(V)});
+    return false;
+  }
+  if (F == "map") {
+    if (Need(1))
+      return true;
+    // "name[:(fixed args)][:group]".
+    const std::vector<Token> &Spec = Args[0];
+    if (Spec.empty() || Spec[0].Kind != TK_Ident) {
+      error("`%map()' expects a macro name");
+      return true;
+    }
+    std::vector<Token> Fixed;
+    bool HasFixed = false;
+    int64_t Group = 1;
+    size_t P = 1;
+    auto SkipSpace = [&] {
+      while (P < Spec.size() && Spec[P].Kind == TK_Space)
+        ++P;
+    };
+    auto IsColon = [&] {
+      SkipSpace();
+      return P < Spec.size() && Spec[P].Kind == TK_Op && Spec[P].Text == ":";
+    };
+    if (IsColon()) {
+      ++P;
+      SkipSpace();
+      if (P < Spec.size() && Spec[P].Kind == TK_Op && Spec[P].Text == "(") {
+        size_t K = findClose(Spec, P, "(", ")");
+        if (K == Spec.size()) {
+          error("`%map()': expected `)'");
+          return true;
+        }
+        Fixed.assign(Spec.begin() + P + 1, Spec.begin() + K);
+        HasFixed = true;
+        P = K + 1;
+      }
+      if (IsColon()) {
+        ++P;
+        std::vector<Token> G(Spec.begin() + P, Spec.end());
+        P = Spec.size();
+        if (!trim(G).empty() && Eval(G, Group))
+          return true;
+        if (Group < 1) {
+          error("`%map()': invalid group size");
+          return true;
+        }
+      }
+    }
+    SkipSpace();
+    if (P != Spec.size()) {
+      error("`%map()': invalid macro specification");
+      return true;
+    }
+    for (size_t I = 1; I < Args.size(); I += Group) {
+      std::vector<Token> Call = {Spec[0], {TK_Op, "("}};
+      bool First = true;
+      if (HasFixed) {
+        Call.insert(Call.end(), Fixed.begin(), Fixed.end());
+        First = false;
+      }
+      for (size_t J = I; J < I + Group && J < Args.size(); ++J) {
+        if (!First)
+          Call.push_back({TK_Op, ","});
+        First = false;
+        Call.insert(Call.end(), Args[J].begin(), Args[J].end());
+      }
+      Call.push_back({TK_Op, ")"});
+      std::vector<Token> R;
+      if (Ex(Call, R))
+        return true;
+      if (I > 1)
+        Out.push_back({TK_Op, ","});
+      Out.insert(Out.end(), R.begin(), R.end());
+    }
+    return false;
+  }
+  error("unknown preprocessor function `" + Name + "'");
+  return true;
 }
 
 //===----------------------------------------------------------------------===//
@@ -975,26 +1811,83 @@ bool NasmPreprocessor::parseDefine(std::vector<Token> Args,
   std::string Name = Args[0].Text;
   size_t I = 1;
   if (I < Args.size() && Args[I].Kind == TK_Op && Args[I].Text == "(") {
-    M.NParams = 0;
-    ++I;
-    for (; I < Args.size(); ++I) {
-      const Token &T = Args[I];
-      if (T.Kind == TK_Space || (T.Kind == TK_Op && T.Text == ","))
-        continue;
-      if (T.Kind == TK_Op && T.Text == ")")
-        break;
-      if (T.Kind != TK_Ident) {
-        error("`%define': parameter identifier expected");
-        return true;
-      }
-      M.Params.push_back(T.Text);
-      ++M.NParams;
-    }
-    if (I == Args.size()) {
+    size_t K = findClose(Args, I, "(", ")");
+    if (K == Args.size()) {
       error("`%define': expected `)'");
       return true;
     }
-    ++I;
+    // Each parameter: [=|&|&&|!]... NAME [/radix-and-sign] [+]. A name may
+    // be empty, and "()" is one unnamed parameter.
+    std::vector<Token> List(Args.begin() + I + 1, Args.begin() + K);
+    std::vector<std::vector<Token>> Parts = splitArgs(List, false);
+    M.NParams = 0;
+    for (size_t PI = 0; PI < Parts.size(); ++PI) {
+      std::vector<Token> P = trim(Parts[PI]);
+      unsigned Flags = 0;
+      char Radix = 0;
+      size_t J = 0;
+      auto Skip = [&] {
+        while (J < P.size() && P[J].Kind == TK_Space)
+          ++J;
+      };
+      for (Skip(); J < P.size() && P[J].Kind == TK_Op; Skip()) {
+        if (P[J].Text == "=")
+          Flags |= PF_Eval;
+        else if (P[J].Text == "&")
+          Flags |= PF_Str;
+        else if (P[J].Text == "&&")
+          Flags |= PF_StrCond;
+        else if (P[J].Text == "!")
+          Flags |= PF_NoStrip;
+        else
+          break;
+        ++J;
+      }
+      std::string PName;
+      if (J < P.size() && P[J].Kind == TK_Ident)
+        PName = P[J++].Text;
+      Skip();
+      if (J < P.size() && P[J].Kind == TK_Op && P[J].Text == "/") {
+        ++J;
+        if (J >= P.size() || P[J].Kind != TK_Ident) {
+          error("`%define': expected a radix or sign after `/'");
+          return true;
+        }
+        for (char C : P[J].Text) {
+          char L = C | 0x20;
+          if (L == 'u')
+            Flags |= PF_Unsigned;
+          else if (L == 's')
+            Flags &= ~PF_Unsigned;
+          else if (StringRef("byoqdthx").contains(L))
+            Radix = C;
+          else {
+            error("`%define': invalid radix or sign `" + P[J].Text + "'");
+            return true;
+          }
+        }
+        ++J;
+        Skip();
+      }
+      if (J < P.size() && P[J].Kind == TK_Op && P[J].Text == "+") {
+        if (PI + 1 != Parts.size()) {
+          error("`%define': only the last parameter can be greedy");
+          return true;
+        }
+        M.Greedy = true;
+        ++J;
+        Skip();
+      }
+      if (J != P.size()) {
+        error("`%define': parameter identifier expected");
+        return true;
+      }
+      M.Params.push_back(PName);
+      M.PFlags.push_back(Flags);
+      M.PRadix.push_back(Radix);
+      ++M.NParams;
+    }
+    I = K + 1;
   }
   M.Body = trim(std::vector<Token>(Args.begin() + I, Args.end()));
   if (ExpandNow) {
@@ -1024,16 +1917,6 @@ bool NasmPreprocessor::parseDefine(std::vector<Token> Args,
   return false;
 }
 
-/// Get a single string operand (after expansion), unquoted.
-static bool getStringArg(const std::vector<Token> &Arg, std::string &Out) {
-  std::vector<std::string> Sig = significant(Arg);
-  if (Sig.size() != 1 || Sig[0].empty() ||
-      (Sig[0][0] != '\'' && Sig[0][0] != '"' && Sig[0][0] != '`'))
-    return true;
-  std::string Err;
-  return nasm::unquoteString(Sig[0], Out, Err);
-}
-
 bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
                                        std::string &Out,
                                        std::vector<SMLoc> &LineMap) {
@@ -1054,18 +1937,23 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     CondKind = D.drop_front(5);
   }
   if (IsIf || IsElif) {
-    static const char *const Kinds[] = {"",      "def", "idn",   "idni",
-                                        "id",    "num", "str",   "token",
-                                        "empty", "env", "macro", "ctx"};
     bool Negate = false;
-    if (!is_contained(Kinds, CondKind) && CondKind.starts_with("n") &&
-        is_contained(Kinds, CondKind.drop_front())) {
+    if (!isCondKind(CondKind) && CondKind.starts_with("n") &&
+        isCondKind(CondKind.drop_front())) {
       Negate = true;
       CondKind = CondKind.drop_front();
     }
-    if (!is_contained(Kinds, CondKind)) {
-      if (isActive())
+    if (!isCondKind(CondKind)) {
+      // An unknown conditional still opens a block for %endif balancing;
+      // no branch of it is assembled.
+      if (IsIf && isActive())
         error("unknown preprocessor directive `" + Toks[0].Text + "'");
+      if (IsIf) {
+        Conds.push_back({false, true, false, isActive()});
+      } else if (!Conds.empty()) {
+        Conds.back().Active = false;
+        Conds.back().Done = true;
+      }
       return true;
     }
     if (IsIf) {
@@ -1133,11 +2021,79 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     parseDefine(Args, D[1] == 'i', D.contains("xdefine"));
     return true;
   }
-  if (D == "%undef" || D == "%undefalias") {
-    if (Args.empty() || Args[0].Kind != TK_Ident)
+  if (D == "%undef") {
+    if (Args.empty() ||
+        (Args[0].Kind != TK_Ident && Args[0].Kind != TK_Percent))
       error("`%undef' expects a macro identifier");
     else
       removeMacro(Args[0].Text);
+    return true;
+  }
+  if (D == "%defalias" || D == "%idefalias") {
+    std::vector<std::string> Sig = significant(Args);
+    if (Sig.size() != 2) {
+      error("`" + Toks[0].Text + "' expects an alias name and a macro name");
+      return true;
+    }
+    if (D == "%idefalias")
+      IAliases[StringRef(Sig[0]).lower()] = Sig[1];
+    else
+      Aliases[Sig[0]] = Sig[1];
+    return true;
+  }
+  if (D == "%undefalias") {
+    std::vector<std::string> Sig = significant(Args);
+    if (Sig.size() != 1) {
+      error("`%undefalias' expects an alias name");
+      return true;
+    }
+    Aliases.erase(Sig[0]);
+    IAliases.erase(StringRef(Sig[0]).lower());
+    return true;
+  }
+  if (D == "%aliases") {
+    std::string V = StringRef(join(Args)).trim().lower();
+    if (V == "on" || V == "off")
+      AliasesEnabled = V == "on";
+    else
+      error("`%aliases' expects `on' or `off'");
+    return true;
+  }
+  if (D == "%null")
+    return true;
+  if (D == "%pathsearch" || D == "%ipathsearch" || D == "%depend") {
+    bool IsDepend = D == "%depend";
+    std::string Name;
+    std::vector<Token> Rest = Args;
+    if (!IsDepend) {
+      if (Args.empty() || Args[0].Kind != TK_Ident) {
+        error("`" + Toks[0].Text + "' expects a macro identifier");
+        return true;
+      }
+      Name = Args[0].Text;
+      Rest.erase(Rest.begin());
+    }
+    if (expandLine(Rest))
+      return true;
+    std::string File;
+    std::vector<std::string> Sig = significant(Rest);
+    if (getStringArg(Rest, File)) {
+      if (Sig.size() != 1) {
+        error("`" + Toks[0].Text + "' expects a file name");
+        return true;
+      }
+      File = Sig[0];
+    }
+    if (IsDepend) {
+      if (!is_contained(IncludedFiles, File))
+        IncludedFiles.push_back(File);
+      return true;
+    }
+    std::string P = findIncludeFile(File, /*Angle=*/false);
+    SLMacro M;
+    M.CaseInsensitive = D == "%ipathsearch";
+    M.Body.push_back({TK_String, quoteString(P.empty() ? File : P)});
+    addMacro(Name, std::move(M));
     return true;
   }
   if (D == "%assign" || D == "%iassign") {
@@ -1332,12 +2288,33 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     return true;
   }
   if (D == "%clear") {
-    Macros.clear();
-    IMacros.clear();
+    // "%clear [global|context|all] [define|defalias|alldefine|macro|all]".
+    std::vector<std::string> Sig = significant(Args);
+    bool Defines = Sig.empty(), Alias = Sig.empty();
+    for (const std::string &W : Sig) {
+      std::string L = StringRef(W).lower();
+      if (L == "define" || L == "alldefine" || L == "all")
+        Defines = true;
+      if (L == "defalias" || L == "alldefine" || L == "all")
+        Alias = true;
+    }
+    if (!Defines && !Alias && all_of(Sig, [](const std::string &W) {
+          std::string L = StringRef(W).lower();
+          return L == "global" || L == "context";
+        }))
+      Defines = Alias = true;
+    if (Defines) {
+      Macros.clear();
+      IMacros.clear();
+    }
+    if (Alias) {
+      Aliases.clear();
+      IAliases.clear();
+    }
     return true;
   }
-  if (D == "%line" || D == "%pragma" || D == "%use" || D == "%depend" ||
-      D == "%warning" || D == "%note")
+  if (D == "%line" || D == "%pragma" || D == "%use" || D == "%warning" ||
+      D == "%note")
     return true;
   if (D == "%macro" || D == "%imacro" || D == "%rmacro" || D == "%irmacro" ||
       D == "%endmacro" || D == "%unmacro" || D == "%push" || D == "%pop" ||
@@ -1390,8 +2367,11 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
     size_t F = 0;
     while (F < Toks.size() && Toks[F].Kind == TK_Space)
       ++F;
+    bool FunctionCall = F + 1 < Toks.size() && Toks[F + 1].Kind == TK_Op &&
+                        Toks[F + 1].Text == "(" && isFunction(Toks[F].Text);
     if (F < Toks.size() && Toks[F].Kind == TK_Percent &&
-        Toks[F].Text.size() > 1 && isAlphaChar(Toks[F].Text[1])) {
+        Toks[F].Text.size() > 1 && isAlphaChar(Toks[F].Text[1]) &&
+        !FunctionCall) {
       handleDirective(Toks, Out, LineMap);
       continue;
     }

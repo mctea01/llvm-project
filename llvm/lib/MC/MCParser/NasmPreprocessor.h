@@ -56,10 +56,21 @@ public:
   }
 
 private:
+  /// Single-line macro parameter modifiers (NASM 2.15).
+  enum ParamFlag : unsigned {
+    PF_Eval = 1,     // "=x": evaluate as a numeric expression.
+    PF_Str = 2,      // "&x": turn into a quoted string.
+    PF_StrCond = 4,  // "&&x": quote unless already a quoted string.
+    PF_NoStrip = 8,  // "!x": keep whitespace and braces.
+    PF_Unsigned = 16 // "=x/u": format the value as unsigned.
+  };
   struct SLMacro {
     int NParams = -1; // -1 for an object-like macro.
     bool CaseInsensitive = false;
+    bool Greedy = false; // The last parameter takes the remaining arguments.
     std::vector<std::string> Params;
+    std::vector<unsigned> PFlags; // ParamFlag bits for each parameter.
+    std::vector<char> PRadix;     // Radix letter of an "=" parameter, or 0.
     std::vector<Token> Body;
   };
   struct Line {
@@ -92,6 +103,9 @@ private:
   StringMap<int64_t> EquValues;
   void recordEqu(const std::vector<Token> &Toks);
   std::vector<std::string> IncludedFiles;
+  // %defalias aliases: alias name to target, exact and lower-case keyed.
+  StringMap<std::string> Aliases, IAliases;
+  bool AliasesEnabled = true;
   SMLoc CurLoc;
   bool HadError = false;
   unsigned ExpansionDepth = 0;
@@ -112,6 +126,17 @@ private:
 
   const SLMacro *findMacro(StringRef Name, int NArgs,
                            const std::vector<const SLMacro *> &Active) const;
+  std::string resolveAlias(StringRef Name) const;
+  bool isAlias(StringRef Name) const;
+  std::string findIncludeFile(StringRef Name, bool Angle) const;
+  unsigned currentBits() const;
+  bool isFunction(StringRef Name) const;
+  bool expandFunction(StringRef Name, const std::vector<Token> &Inner,
+                      std::vector<Token> &Out,
+                      std::vector<const SLMacro *> &Active);
+  bool substituteArgs(const SLMacro &M, std::vector<std::vector<Token>> &Args,
+                      std::vector<const SLMacro *> &Active);
+  bool isDirective(StringRef Name) const;
   bool isDefined(StringRef Name) const;
   void addMacro(StringRef Name, SLMacro M);
   void removeMacro(StringRef Name);
