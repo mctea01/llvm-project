@@ -241,10 +241,15 @@ public:
   /// encoder.
   virtual bool takeNasmAddressSizePrefix() { return false; }
 
-  /// NASM: returns true, and clears it, when an O64 prefix is pending for
-  /// the instruction being parsed. The target merges REX.W into the
-  /// instruction's own REX prefix.
-  virtual bool takeNasmRexW() { return false; }
+  /// NASM: returns, and clears, the operand size (16, 32 or 64) set by an
+  /// O16/O32/O64 prefix for the instruction being parsed, or 0. The target
+  /// adds or removes the operand-size prefix and REX.W to match.
+  virtual unsigned takeNasmOpSize() { return 0; }
+
+  /// NASM: moves the prefix bytes written before the instruction (LOCK, REP,
+  /// segment overrides and an unused A16/A32) into \p Bytes, so the target
+  /// can merge them with the instruction's own prefixes.
+  virtual void takeNasmPrefixBytes(SmallVectorImpl<uint8_t> &Bytes) {}
 
   /// NASM: build "L Op R" with NASM operator semantics for an operand whose
   /// value is known only after layout (for example the unsigned "/" and "%").

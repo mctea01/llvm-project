@@ -146,7 +146,8 @@ class NasmParser : public MCAsmParser {
   bool InAbsolute = false;
   unsigned CurBits = 32;
   bool PendingAddrPrefix = false;
-  bool PendingRexW = false;
+  unsigned PendingOpSize = 0;
+  SmallVector<uint8_t, 4> PendingPrefixBytes;
   int64_t AbsCounter = 0;
   bool InStruc = false;
   std::string StrucName;
@@ -191,10 +192,14 @@ public:
                                  SMLoc Loc) override {
     return foldBinary(Op, L, R, Loc);
   }
-  bool takeNasmRexW() override {
-    bool P = PendingRexW;
-    PendingRexW = false;
-    return P;
+  unsigned takeNasmOpSize() override {
+    unsigned S = PendingOpSize;
+    PendingOpSize = 0;
+    return S;
+  }
+  void takeNasmPrefixBytes(SmallVectorImpl<uint8_t> &Bytes) override {
+    Bytes.append(PendingPrefixBytes.begin(), PendingPrefixBytes.end());
+    PendingPrefixBytes.clear();
   }
   bool takeNasmAddressSizePrefix() override {
     bool P = PendingAddrPrefix;
@@ -1207,42 +1212,68 @@ bool NasmParser::parseInstructionStatement() {
     return true;
   std::string Opcode = ID.getIdentifier().lower();
   Lex();
-  // Operand and address size prefixes: emit the prefix byte when it differs
-  // from the current mode, then assemble the rest of the line.
-  if (Opcode.size() == 3 && (Opcode[0] == 'o' || Opcode[0] == 'a') &&
-      (Opcode.substr(1) == "16" || Opcode.substr(1) == "32" ||
-       Opcode.substr(1) == "64")) {
-    unsigned Size = std::stoi(Opcode.substr(1));
-    if (Size == 64 && CurBits != 64)
-      return Error(IDLoc, "`" + Opcode + "' is only valid in 64-bit mode");
-    if (Opcode[0] == 'o') {
-      if (Size == 64)
-        PendingRexW = true;
-      else if ((Size == 16) != (CurBits == 16))
-        Out.emitIntValue(0x66, 1);
-    } else if (Size != 64 && Size != CurBits) {
-      if (CurBits == 64 && Size == 16)
-        return Error(IDLoc, "16-bit addressing is not available in 64-bit "
-                            "mode");
-      // A memory operand with registers of that size already gets the
-      // prefix from the encoder; emit it only for implicit operands.
-      PendingAddrPrefix = true;
+  // Instruction prefixes, in any order. The bytes are kept for the target,
+  // which merges them with the instruction's own prefixes.
+  uint8_t PrefixByte = StringSwitch<uint8_t>(Opcode)
+                           .Case("lock", 0xf0)
+                           .Cases({"rep", "repe", "repz"}, 0xf3)
+                           .Cases({"repne", "repnz"}, 0xf2)
+                           .Case("xacquire", 0xf2)
+                           .Case("xrelease", 0xf3)
+                           .Case("es", 0x26)
+                           .Case("cs", 0x2e)
+                           .Case("ss", 0x36)
+                           .Case("ds", 0x3e)
+                           .Case("fs", 0x64)
+                           .Case("gs", 0x65)
+                           .Default(0);
+  bool SizePrefix = Opcode.size() == 3 && (Opcode[0] == 'o' || Opcode[0] == 'a') &&
+                    (Opcode.substr(1) == "16" || Opcode.substr(1) == "32" ||
+                     Opcode.substr(1) == "64");
+  if (PrefixByte || SizePrefix) {
+    if (PrefixByte) {
+      PendingPrefixBytes.push_back(PrefixByte);
+    } else {
+      unsigned Size = std::stoi(Opcode.substr(1));
+      if (Size == 64 && CurBits != 64)
+        return Error(IDLoc, "`" + Opcode + "' is only valid in 64-bit mode");
+      if (Opcode[0] == 'o') {
+        PendingOpSize = Size;
+      } else if (Size != 64 && Size != CurBits) {
+        if (CurBits == 64 && Size == 16)
+          return Error(IDLoc, "16-bit addressing is not available in 64-bit "
+                              "mode");
+        // A memory operand with registers of that size already gets the
+        // prefix from the encoder; emit it only for implicit operands.
+        PendingAddrPrefix = true;
+      }
     }
     if (getTok().is(AsmToken::EndOfStatement)) {
-      // A prefix alone on its line is emitted there, as NASM does.
-      if (PendingAddrPrefix) {
-        Out.emitIntValue(0x67, 1);
-        PendingAddrPrefix = false;
-      }
-      if (PendingRexW) {
+      // Prefixes alone on their line are emitted there, as NASM does.
+      if (PendingAddrPrefix)
+        PendingPrefixBytes.push_back(0x67);
+      if (PendingOpSize && PendingOpSize != 64 &&
+          (PendingOpSize == 16) != (CurBits == 16))
+        PendingPrefixBytes.push_back(0x66);
+      static const uint8_t Order[] = {0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65,
+                                      0x67, 0xf0, 0x66, 0xf2, 0xf3};
+      for (uint8_t O : Order)
+        if (llvm::is_contained(PendingPrefixBytes, O))
+          Out.emitIntValue(O, 1);
+      if (PendingOpSize == 64)
         Out.emitIntValue(0x48, 1);
-        PendingRexW = false;
-      }
+      PendingAddrPrefix = false;
+      PendingOpSize = 0;
+      PendingPrefixBytes.clear();
       Lex();
       return false;
     }
-    if (getTok().isNot(AsmToken::Identifier))
+    if (getTok().isNot(AsmToken::Identifier)) {
+      PendingAddrPrefix = false;
+      PendingOpSize = 0;
+      PendingPrefixBytes.clear();
       return TokError("instruction expected after prefix");
+    }
     return parseInstructionStatement();
   }
   SmallVector<AsmRewrite, 4> Rewrites;
@@ -1264,19 +1295,23 @@ bool NasmParser::parseInstructionStatement() {
   }
   if (ParseError || hasPendingError()) {
     PendingAddrPrefix = false;
-    PendingRexW = false;
+    PendingOpSize = 0;
+    PendingPrefixBytes.clear();
     return true;
   }
   if (PendingAddrPrefix) {
     // No memory operand took the prefix (for example a string instruction
-    // with implicit operands), so emit it here.
+    // with implicit operands), so it goes with the other prefixes.
     PendingAddrPrefix = false;
-    Out.emitIntValue(0x67, 1);
+    PendingPrefixBytes.push_back(0x67);
   }
   uint64_t ErrorInfo;
   unsigned Opc = 0;
-  if (getTargetParser().matchAndEmitInstruction(IDLoc, Opc, Operands, Out,
-                                                ErrorInfo, false))
+  bool MatchError = getTargetParser().matchAndEmitInstruction(
+      IDLoc, Opc, Operands, Out, ErrorInfo, false);
+  PendingOpSize = 0;
+  PendingPrefixBytes.clear();
+  if (MatchError)
     return true;
   // A prefix such as "lock" or a segment override parsed as a separate
   // instruction leaves the rest of the line for the next one.
