@@ -77,13 +77,36 @@ private:
     std::string Text;
     SMLoc Loc;
   };
+  /// A multi-line macro defined with %macro or %imacro.
+  struct MLMacro {
+    std::string Name;
+    bool CaseInsensitive = false;
+    bool Greedy = false;    // "+": the last parameter takes the rest.
+    bool UsesLabel = false; // The body refers to %00.
+    int MinParams = 0;
+    int MaxParams = 0; // -1 for "*".
+    std::vector<std::vector<Token>> Defaults;
+    std::vector<Line> Body;
+  };
   struct Source {
     std::vector<Line> Lines;
     size_t Pos = 0;
     int64_t RepLeft = 0;  // Remaining iterations of a %rep block, 0 for files.
-    size_t CondDepth = 0; // Conditional nesting depth at the %rep.
+    size_t CondDepth = 0; // Conditional nesting depth at the %rep or call.
     bool IsRep = false;
     std::string FileName;
+    // Multi-line macro expansion state.
+    std::shared_ptr<MLMacro> Macro;
+    std::vector<std::vector<Token>> Params;
+    size_t Rotate = 0;
+    uint64_t Unique = 0;
+    std::string Label;       // %00
+    std::string InvokedName; // %?
+    SMLoc CallLoc;
+  };
+  struct Context {
+    std::string Name;
+    uint64_t Id;
   };
   struct CondState {
     bool Active; // The current branch is being assembled.
@@ -96,6 +119,14 @@ private:
   StringMap<std::vector<SLMacro>> Macros;  // Keyed by exact name.
   StringMap<std::vector<SLMacro>> IMacros; // Keyed by lower-case name.
   std::vector<std::unique_ptr<Source>> Sources;
+  size_t LineSource = 0; // Index in Sources of the last line read.
+  std::vector<std::shared_ptr<MLMacro>> MLMacros;
+  std::vector<Context> Contexts;
+  std::vector<std::string> UsedPackages; // %use, lower-case names.
+  uint64_t UniqueCounter = 0;
+  // %stacksize, %arg and %local state.
+  std::string StackBase = "ebp";
+  int64_t StackSlot = 4, ArgStart = 8, ArgOffset = 8, LocalOffset = 0;
   std::vector<CondState> Conds;
   // Constants defined with EQU so far. NASM evaluates %if in its final pass,
   // where EQU values from earlier passes are known; this covers the common
@@ -119,6 +150,7 @@ private:
   void error(const Twine &Msg);
   void warning(const Twine &Msg);
   void note(const Twine &Msg);
+  void macroNotes();
 
   static std::vector<Token> tokenize(StringRef Text);
   static std::string join(const std::vector<Token> &Toks, size_t Begin = 0,
@@ -152,6 +184,21 @@ private:
 
   bool evaluate(const std::vector<Token> &Toks, int64_t &Value);
   bool evaluateCondition(StringRef Kind, std::vector<Token> Args, bool &Res);
+
+  bool collectBody(std::vector<Line> &Body, StringRef What);
+  bool parseMacroSpec(StringRef Dir, std::vector<Token> Args, MLMacro &M,
+                      bool ForDefinition);
+  bool matchesName(const MLMacro &M, StringRef Name) const;
+  bool isExpanding(const MLMacro &M) const;
+  Source *currentMacro();
+  bool substituteParams(std::vector<Token> &Toks, Source &S);
+  bool invokeMacro(std::vector<Token> &Toks, std::string &Out,
+                   std::vector<SMLoc> &LineMap);
+  bool mangleContext(StringRef Name, std::string &Out);
+  std::string localName(StringRef Name) const;
+  bool stackDirective(StringRef Dir, const std::vector<Token> &Args);
+  bool usePackage(const std::vector<Token> &Args);
+  void rewriteMasmPtr(std::vector<Token> &Toks);
 
   bool handleDirective(const std::vector<Token> &Toks, std::string &Out,
                        std::vector<SMLoc> &LineMap);

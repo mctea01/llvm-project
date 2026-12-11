@@ -319,6 +319,10 @@ private:
   bool parseCommon();
   bool parseBits(unsigned Bits, SMLoc Loc);
   bool parseAlign(bool IsAlignB, SMLoc Loc);
+  bool emitSmartAlign(int64_t A);
+  // The smartalign package's ALIGNMODE: empty until the package is used.
+  std::string SmartAlignMode;
+  int64_t SmartAlignJump = -1;
   bool parseAbsolute(SMLoc Loc);
   bool parseStruc(SMLoc Loc);
   bool parseEndStruc(SMLoc Loc);
@@ -963,6 +967,17 @@ bool NasmParser::parsePragma() {
   if (getTok().isNot(AsmToken::Identifier))
     return Skip();
   std::string D = getTok().getIdentifier().lower();
+  if (NS == "__smartalign") {
+    // From the smartalign package: "[pragma __smartalign MODE THRESHOLD]".
+    SmartAlignMode = D;
+    Lex();
+    int64_t T = -1;
+    if (getTok().isNot(AsmToken::RBrac) &&
+        getTok().isNot(AsmToken::EndOfStatement) && parseAbsoluteExpression(T))
+      return true;
+    SmartAlignJump = T;
+    return endDirective();
+  }
   if ((NS == "macho" || NS == "output") && Format == OF_MachO &&
       D == "build_version") {
     Lex();
@@ -1832,6 +1847,23 @@ bool NasmParser::emitDataBytes(StringRef Bytes, unsigned Size) {
 }
 
 bool NasmParser::parseDataItem(unsigned Size) {
+  // A size keyword sets the size of this item: "dw qword 1" is 8 bytes.
+  if (getTok().is(AsmToken::Identifier)) {
+    unsigned S = StringSwitch<unsigned>(getTok().getIdentifier().lower())
+                     .Case("byte", 1)
+                     .Case("word", 2)
+                     .Case("dword", 4)
+                     .Case("qword", 8)
+                     .Case("tword", 10)
+                     .Case("oword", 16)
+                     .Case("yword", 32)
+                     .Case("zword", 64)
+                     .Default(0);
+    if (S) {
+      Lex();
+      Size = S;
+    }
+  }
   const AsmToken &T = getTok();
   SMLoc Loc = T.getLoc();
   // A string standing alone is a sequence of bytes.
@@ -1992,10 +2024,21 @@ bool NasmParser::parseTimes(SMLoc Loc) {
   SMLoc EndLoc;
   if (parseExpression(CountE, EndLoc))
     return true;
+  // The count is a signed 32-bit value: x86inc.asm relies on
+  // "((a-$)>>31)+1" wrapping to 0 when a is before $.
+  {
+    MCContext &C = getContext();
+    auto K = [&](int64_t V) { return MCConstantExpr::create(V, C); };
+    CountE = MCBinaryExpr::createSub(
+        MCBinaryExpr::createXor(
+            MCBinaryExpr::createAnd(CountE, K(0xffffffff), C), K(0x80000000),
+            C),
+        K(0x80000000), C);
+  }
   int64_t Count;
   if (evaluateNow(CountE, Count)) {
     if (Count < 0)
-      return Error(Loc, "`times' count must not be negative");
+      return Error(Loc, "TIMES value " + Twine(Count) + " is negative");
     if (Count == 0) {
       eatToEndOfStatement();
       return false;
@@ -2017,6 +2060,22 @@ bool NasmParser::parseTimes(SMLoc Loc) {
   if (getTok().is(AsmToken::Identifier)) {
     std::string L = getTok().getIdentifier().lower();
     unsigned Size = dataSize(L) ? dataSize(L) : reserveSize(L);
+    // A lone one-byte prefix or instruction, as in x86inc.asm's
+    // "times ((last_branch_adr-$)>>31)+1 rep".
+    int OneByte = StringSwitch<int>(L)
+                      .Cases({"rep", "repe", "repz", "xrelease"}, 0xf3)
+                      .Cases({"repne", "repnz", "xacquire"}, 0xf2)
+                      .Case("lock", 0xf0)
+                      .Case("nop", 0x90)
+                      .Cases({"int3", "int03"}, 0xcc)
+                      .Default(-1);
+    if (OneByte >= 0 && Lexer.peekTok().is(AsmToken::EndOfStatement)) {
+      Lex();
+      if (checkForValidSection())
+        return true;
+      Out.emitFill(*CountE, 1, OneByte, Loc);
+      return parseEOL();
+    }
     if (Size && Size <= 8) {
       bool IsReserve = reserveSize(L) != 0;
       Lex();
@@ -2514,7 +2573,8 @@ bool NasmParser::parseAlign(bool IsAlignB, SMLoc Loc) {
   if (A <= 0 || !isPowerOf2_64(A))
     return Error(Loc, "alignment must be a power of two");
   int64_t Fill = IsAlignB ? 0 : 0x90;
-  if (getTok().is(AsmToken::Comma)) {
+  bool ExplicitFill = getTok().is(AsmToken::Comma);
+  if (ExplicitFill) {
     Lex();
     // The padding is described by an instruction or data directive.
     if (getTok().isNot(AsmToken::Identifier))
@@ -2546,7 +2606,120 @@ bool NasmParser::parseAlign(bool IsAlignB, SMLoc Loc) {
     return true;
   if (getStreamer().getCurrentSectionOnly()->isBssSection())
     Fill = 0;
+  else if (!IsAlignB && !ExplicitFill && !SmartAlignMode.empty())
+    return emitSmartAlign(A);
   Out.emitValueToAlignment(Align(A), Fill & 0xff, 1, 0);
+  return false;
+}
+
+// smartalign padding. The pad length P is known only after layout, so every
+// piece is a fill whose repeat count is an expression of P that is 0 or the
+// number of times the piece appears. Up to the jump threshold the padding is
+// whole groups of the mode's longest NOP sequence followed by the sequence
+// for the rest; past it, a jump over 0x90 bytes.
+bool NasmParser::emitSmartAlign(int64_t A) {
+  MCContext &C = getContext();
+  MCSymbol *Begin = getStreamer().getCurrentSectionOnly()->getBeginSymbol();
+  if (!Begin) {
+    Out.emitCodeAlignment(Align(A), getTargetParser().getSTI());
+    return false;
+  }
+  // NOP sequences of 1 to N bytes, by mode and code size; the last one is
+  // the group used for longer padding.
+  static const char *const K8[] = {"90", "6690", "666690", "66666690"};
+  static const char *const P6[] = {
+      "90",         "6690",         "0f1f00",         "0f1f4000",
+      "0f1f440000", "660f1f440000", "0f1f8000000000", "0f1f840000000000"};
+  static const char *const Generic32[] = {
+      "90",         "89f6",         "8d7600",        "8d742600",
+      "908d742600", "8db600000000", "8db42600000000"};
+  static const char *const Generic16[] = {
+      "90",         "89f6",         "8d7400",         "8db40000",
+      "8db4000090", "8db4000089ff", "8db400008d7d00", "8db400008dbd0000"};
+  static const char *const K7_32[] = {
+      "90",         "8bc0",         "8d0420",        "8d442000",
+      "8d44200090", "8d8000000000", "8d040500000000"};
+  static const char *const K7_16[] = {
+      "90",         "6690",         "666690",         "66666690",
+      "8db4000090", "8db4000089ff", "8db400008d7d00", "8db400008dbd0000"};
+  static const char *const Nop[] = {"90"};
+  ArrayRef<const char *> Seq;
+  const std::string &M = SmartAlignMode;
+  if (M == "p6")
+    Seq = CurBits == 16 ? ArrayRef(P6).take_front(4) : ArrayRef(P6);
+  else if (M == "nop")
+    Seq = Nop;
+  else if (CurBits == 64 || M == "k8")
+    Seq = K8;
+  else if (M == "k7")
+    Seq = CurBits == 16 ? ArrayRef(K7_16) : ArrayRef(K7_32);
+  else
+    Seq = CurBits == 16 ? ArrayRef(Generic16) : ArrayRef(Generic32);
+  auto Value = [](StringRef Hex) {
+    uint64_t V = 0;
+    for (size_t I = 0; I < Hex.size(); I += 2)
+      V |= uint64_t(hexDigitValue(Hex[I]) * 16 + hexDigitValue(Hex[I + 1]))
+           << (I * 4);
+    return V;
+  };
+  auto K = [&](int64_t V) -> const MCExpr * {
+    return MCConstantExpr::create(V, C);
+  };
+  auto Bin = [&](MCBinaryExpr::Opcode Op, const MCExpr *L,
+                 const MCExpr *R) -> const MCExpr * {
+    return MCBinaryExpr::create(Op, L, R, C);
+  };
+  // MC comparisons are -1 when true; counts need 1.
+  auto Cmp = [&](MCBinaryExpr::Opcode Op, const MCExpr *L, int64_t R) {
+    return Bin(MCBinaryExpr::LAnd, Bin(Op, L, K(R)), K(1));
+  };
+  const MCExpr *Off = Bin(MCBinaryExpr::Sub,
+                          MCSymbolRefExpr::create(currentLocationSymbol(), C),
+                          MCSymbolRefExpr::create(Begin, C));
+  const MCExpr *P = Bin(
+      MCBinaryExpr::Mod,
+      Bin(MCBinaryExpr::Sub, K(A), Bin(MCBinaryExpr::Mod, Off, K(A))), K(A));
+  SMLoc Loc = getTok().getLoc();
+  auto Fill = [&](const MCExpr *Count, int64_t Size, uint64_t V) {
+    Out.emitFill(*Count, Size, V, Loc);
+  };
+  // A jump needs two bytes; one byte of padding is always a NOP.
+  int64_t T = SmartAlignJump < 0 ? -1 : std::max<int64_t>(SmartAlignJump, 1);
+  bool CanJump = T >= 0 && A - 1 > T;
+  const MCExpr *NoJump = CanJump ? Cmp(MCBinaryExpr::LTE, P, T) : K(1);
+  int64_t G = Seq.size();
+  Fill(Bin(MCBinaryExpr::Mul, NoJump, Bin(MCBinaryExpr::Div, P, K(G))), G,
+       Value(Seq[G - 1]));
+  for (int64_t R = 1; R < G; ++R)
+    Fill(Bin(MCBinaryExpr::Mul, NoJump,
+             Cmp(MCBinaryExpr::EQ, Bin(MCBinaryExpr::Mod, P, K(G)), R)),
+         R, Value(Seq[R - 1]));
+  if (!CanJump)
+    return false;
+  // A short jump reaches over up to 127 bytes; longer padding needs a near
+  // jump, whose displacement is written one byte at a time.
+  for (int64_t V = T + 1; V < A && V <= 129; ++V)
+    Fill(Cmp(MCBinaryExpr::EQ, P, V), 2, 0xeb | uint64_t(V - 2) << 8);
+  const MCExpr *Short = Bin(MCBinaryExpr::LAnd, Cmp(MCBinaryExpr::GT, P, T),
+                            Cmp(MCBinaryExpr::LTE, P, 129));
+  const MCExpr *Pad =
+      Bin(MCBinaryExpr::Mul, Short, Bin(MCBinaryExpr::Sub, P, K(2)));
+  if (A - 1 >= 130) {
+    int64_t Len = CurBits == 16 ? 3 : 5;
+    const MCExpr *Near = Cmp(MCBinaryExpr::GTE, P, 130);
+    const MCExpr *Rel = Bin(MCBinaryExpr::Sub, P, K(Len));
+    Fill(Near, 1, 0xe9);
+    for (int64_t B = 0; B < Len - 1; ++B) {
+      const MCExpr *Byte = Bin(MCBinaryExpr::And,
+                               Bin(MCBinaryExpr::LShr, Rel, K(8 * B)), K(0xff));
+      int64_t MaxByte = std::min<int64_t>(255, (A - 1 - Len) >> (8 * B));
+      for (int64_t V = 0; V <= MaxByte; ++V)
+        Fill(Bin(MCBinaryExpr::LAnd, Near, Cmp(MCBinaryExpr::EQ, Byte, V)), 1,
+             V);
+    }
+    Pad = Bin(MCBinaryExpr::Add, Pad, Bin(MCBinaryExpr::Mul, Near, Rel));
+  }
+  Fill(Pad, 1, 0x90);
   return false;
 }
 

@@ -10,10 +10,13 @@
 #include "NasmSupport.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SourceMgr.h"
+#include <climits>
 #include <cstdlib>
 
 using namespace llvm;
@@ -29,10 +32,23 @@ NasmPreprocessor::~NasmPreprocessor() = default;
 void NasmPreprocessor::error(const Twine &Msg) {
   HadError = true;
   SM.PrintMessage(CurLoc, SourceMgr::DK_Error, Msg);
+  macroNotes();
 }
 
 void NasmPreprocessor::warning(const Twine &Msg) {
   SM.PrintMessage(CurLoc, SourceMgr::DK_Warning, Msg);
+  macroNotes();
+}
+
+void NasmPreprocessor::macroNotes() {
+  // The calls of the macros whose bodies the current line came from.
+  if (Sources.empty())
+    return;
+  for (size_t I = std::min(LineSource, Sources.size() - 1) + 1; I-- > 0;)
+    if (Sources[I]->Macro)
+      SM.PrintMessage(Sources[I]->CallLoc, SourceMgr::DK_Note,
+                      "while expanding macro `" + Sources[I]->Macro->Name +
+                          "' called here");
 }
 
 void NasmPreprocessor::note(const Twine &Msg) {
@@ -339,6 +355,13 @@ static std::string quoteString(StringRef S) {
   return R + "`";
 }
 
+/// An identifier or a context-local "%$name" that can name a macro.
+static bool isMacroName(const Token &T) {
+  return T.Kind == NasmPreprocessor::TK_Ident ||
+         (T.Kind == NasmPreprocessor::TK_Percent && T.Text.size() > 2 &&
+          T.Text[1] == '$');
+}
+
 /// Canonical name for NASM 2.15 "__?NAME?__" spellings of standard macros.
 static std::string canonicalName(StringRef Name) {
   if (Name.size() > 6 && Name.starts_with("__?") && Name.ends_with("?__"))
@@ -435,6 +458,7 @@ bool NasmPreprocessor::nextLine(Line &L) {
     Source &S = *Sources.back();
     if (S.Pos < S.Lines.size()) {
       L = S.Lines[S.Pos++];
+      LineSource = Sources.size() - 1;
       return true;
     }
     if (S.IsRep && S.RepLeft > 1) {
@@ -454,7 +478,7 @@ bool NasmPreprocessor::nextLine(Line &L) {
 const NasmPreprocessor::SLMacro *
 NasmPreprocessor::findMacro(StringRef NameRef, int NArgs,
                             const std::vector<const SLMacro *> &Active) const {
-  std::string Name = canonicalName(resolveAlias(NameRef));
+  std::string Name = canonicalName(resolveAlias(localName(NameRef)));
   auto Pick = [&](const std::vector<SLMacro> &Defs,
                   bool CaseInsensitiveOnly) -> const SLMacro * {
     for (const SLMacro &M : Defs) {
@@ -508,7 +532,7 @@ bool NasmPreprocessor::isAlias(StringRef Name) const {
 bool NasmPreprocessor::isDefined(StringRef NameRef) const {
   if (isFunction(NameRef))
     return true;
-  std::string Name = canonicalName(resolveAlias(NameRef));
+  std::string Name = canonicalName(resolveAlias(localName(NameRef)));
   if (Name == "__FILE__" || Name == "__LINE__")
     return true;
   auto It = Macros.find(Name);
@@ -519,7 +543,7 @@ bool NasmPreprocessor::isDefined(StringRef NameRef) const {
 }
 
 void NasmPreprocessor::addMacro(StringRef NameRef, SLMacro M) {
-  std::string Name = canonicalName(resolveAlias(NameRef));
+  std::string Name = canonicalName(resolveAlias(localName(NameRef)));
   auto Replace = [&](std::vector<SLMacro> &Defs) {
     llvm::erase_if(Defs,
                    [&](const SLMacro &D) { return D.NParams == M.NParams; });
@@ -542,7 +566,7 @@ void NasmPreprocessor::addMacro(StringRef NameRef, SLMacro M) {
 }
 
 void NasmPreprocessor::removeMacro(StringRef NameRef) {
-  std::string Name = canonicalName(resolveAlias(NameRef));
+  std::string Name = canonicalName(resolveAlias(localName(NameRef)));
   Macros.erase(Name);
   auto IIt = IMacros.find(StringRef(Name).lower());
   if (IIt != IMacros.end())
@@ -630,7 +654,18 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
     return true;
   }
   for (size_t I = 0; I < In.size(); ++I) {
-    const Token &T = In[I];
+    // A context-local name "%$name" becomes the identifier "..@N.name".
+    Token Local;
+    const Token *TP = &In[I];
+    if (In[I].Kind == TK_Percent && In[I].Text.size() > 2 &&
+        In[I].Text[1] == '$') {
+      std::string M;
+      if (!mangleContext(In[I].Text, M)) {
+        Local = {TK_Ident, M};
+        TP = &Local;
+      }
+    }
+    const Token &T = *TP;
     if (T.Kind == TK_Percent) {
       std::string L = StringRef(T.Text).lower();
       // Preprocessor function: "%name(args)".
@@ -758,7 +793,6 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
               Body.push_back(B);
             }
           }
-          paste(Body);
           size_t Next = appendTrailingCall(Body, In, K);
           Active.push_back(M);
           bool Err = expand(Body, Out, Active);
@@ -774,7 +808,6 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
     }
     if (const SLMacro *M = findMacro(T.Text, -1, Active)) {
       std::vector<Token> Body = M->Body;
-      paste(Body);
       size_t Next = appendTrailingCall(Body, In, I);
       Active.push_back(M);
       bool Err = expand(Body, Out, Active);
@@ -1149,6 +1182,289 @@ static bool getStringArg(const std::vector<Token> &Arg, std::string &Out) {
   return nasm::unquoteString(Sig[0], Out, Err);
 }
 
+//===----------------------------------------------------------------------===//
+// Standard macro packages (%use). These are written for this implementation
+// from the behavior described in the NASM manual.
+//===----------------------------------------------------------------------===//
+
+static const char PkgAltreg[] = R"(%idefine r0 rax
+%idefine r1 rcx
+%idefine r2 rdx
+%idefine r3 rbx
+%idefine r4 rsp
+%idefine r5 rbp
+%idefine r6 rsi
+%idefine r7 rdi
+%idefine r0d eax
+%idefine r1d ecx
+%idefine r2d edx
+%idefine r3d ebx
+%idefine r4d esp
+%idefine r5d ebp
+%idefine r6d esi
+%idefine r7d edi
+%idefine r0w ax
+%idefine r1w cx
+%idefine r2w dx
+%idefine r3w bx
+%idefine r4w sp
+%idefine r5w bp
+%idefine r6w si
+%idefine r7w di
+%idefine r0b al
+%idefine r1b cl
+%idefine r2b dl
+%idefine r3b bl
+%idefine r4b spl
+%idefine r5b bpl
+%idefine r6b sil
+%idefine r7b dil
+%idefine r0l al
+%idefine r1l cl
+%idefine r2l dl
+%idefine r3l bl
+%idefine r4l spl
+%idefine r5l bpl
+%idefine r6l sil
+%idefine r7l dil
+%idefine r0h ah
+%idefine r1h ch
+%idefine r2h dh
+%idefine r3h bh
+%idefine r8l r8b
+%idefine r9l r9b
+%idefine r10l r10b
+%idefine r11l r11b
+%idefine r12l r12b
+%idefine r13l r13b
+%idefine r14l r14b
+%idefine r15l r15b
+%idefine r16l r16b
+%idefine r17l r17b
+%idefine r18l r18b
+%idefine r19l r19b
+%idefine r20l r20b
+%idefine r21l r21b
+%idefine r22l r22b
+%idefine r23l r23b
+%idefine r24l r24b
+%idefine r25l r25b
+%idefine r26l r26b
+%idefine r27l r27b
+%idefine r28l r28b
+%idefine r29l r29b
+%idefine r30l r30b
+%idefine r31l r31b
+)";
+
+static const char PkgSmartalign[] = R"(%imacro alignmode 1-2.nolist
+%ifidni %1,generic
+%assign %%jmp 8
+%elifidni %1,nop
+%assign %%jmp 16
+%elifidni %1,k7
+%assign %%jmp 16
+%elifidni %1,k8
+%assign %%jmp 16
+%elifidni %1,p6
+%assign %%jmp 16
+%else
+%error unknown alignment mode: %1
+%exitmacro
+%endif
+%if %0 > 1
+%ifidni %2,nojmp
+%assign %%jmp -1
+%else
+%assign %%jmp %2
+%endif
+%endif
+%xdefine __?ALIGNMODE?__ %1,%[%%jmp]
+[pragma __smartalign %1 %[%%jmp]]
+%endmacro
+alignmode generic
+)";
+
+static const char PkgFp[] = R"(%define Inf __?Infinity?__
+%define NaN __?QNaN?__
+%define QNaN __?QNaN?__
+%define SNaN __?SNaN?__
+%define float8(x) __?float8?__(x)
+%define float16(x) __?float16?__(x)
+%define bfloat16(x) __?bfloat16?__(x)
+%define float32(x) __?float32?__(x)
+%define float64(x) __?float64?__(x)
+%define float80m(x) __?float80m?__(x)
+%define float80e(x) __?float80e?__(x)
+%define float128l(x) __?float128l?__(x)
+%define float128h(x) __?float128h?__(x)
+%imacro bf16 1-*.nolist
+%rep %0
+dw __?bfloat16?__(%1)
+%rotate 1
+%endrep
+%endmacro
+)";
+
+static const char PkgIfunc[] = R"(%idefine ilog2(x) (__?ilog2e?__(x))
+%idefine ilog2e(x) (__?ilog2e?__(x))
+%idefine ilog2w(x) (__?ilog2w?__(x))
+%idefine ilog2f(x) (__?ilog2f?__(x))
+%idefine ilog2fw(x) (__?ilog2w?__(x))
+%idefine ilog2c(x) (__?ilog2c?__(x))
+%idefine ilog2cw(x) (__?ilog2cw?__(x))
+)";
+
+static const char PkgMasm[] = R"(%idefine flat __?masm_flat?__
+%idefine ptr __?masm_ptr?__
+%idefine offset
+%idefine tbyte tword
+%idefine st(x) st %+ x
+%imacro proc 0-*.nolist
+%00:
+%ifidni %1,far
+%idefine ret retf
+%else
+%idefine ret retn
+%endif
+%endmacro
+%imacro endp 0.nolist
+%null %00
+%undef ret
+%endmacro
+%imacro segment 0-1+.nolist
+%ifnempty %00
+[segment %00 %1]
+%else
+[segment %1]
+%endif
+%endmacro
+%imacro ends 0.nolist
+%null %00
+%endmacro
+%imacro end 0-*.nolist
+%endmacro
+default rel
+)";
+
+static const char PkgVtern[] = R"(%imacro vpternlogd 4.nolist
+%define a 0xaa
+%define b 0xcc
+%define c 0xf0
+%xdefine %%imm (%4)
+%undef a
+%undef b
+%undef c
+%? %1,%2,%3,%%imm
+%endmacro
+%imacro vpternlogq 4.nolist
+%define a 0xaa
+%define b 0xcc
+%define c 0xf0
+%xdefine %%imm (%4)
+%undef a
+%undef b
+%undef c
+%? %1,%2,%3,%%imm
+%endmacro
+)";
+
+static const char *findPackage(StringRef Name) {
+  return StringSwitch<const char *>(Name)
+      .Case("altreg", PkgAltreg)
+      .Case("smartalign", PkgSmartalign)
+      .Case("fp", PkgFp)
+      .Case("ifunc", PkgIfunc)
+      .Case("masm", PkgMasm)
+      .Case("vtern", PkgVtern)
+      .Default(nullptr);
+}
+
+bool NasmPreprocessor::usePackage(const std::vector<Token> &Args) {
+  std::vector<Token> A = trim(Args);
+  std::string Name = join(A), E;
+  if (A.size() == 1 && A[0].Kind == TK_String)
+    nasm::unquoteString(A[0].Text, Name, E);
+  Name = StringRef(Name).trim().lower();
+  if (Name.empty()) {
+    error("`%use' expects a package name");
+    return true;
+  }
+  const char *Text = findPackage(Name);
+  if (!Text) {
+    error("unknown `%use' package: `" + Name + "'");
+    return true;
+  }
+  if (is_contained(UsedPackages, Name))
+    return false;
+  UsedPackages.push_back(Name);
+  auto Src = std::make_unique<Source>();
+  if (!Sources.empty())
+    Src->FileName = Sources.back()->FileName;
+  StringRef Rest(Text);
+  while (!Rest.empty()) {
+    auto [L, R] = Rest.split('\n');
+    Src->Lines.push_back({L.str(), CurLoc});
+    Rest = R;
+  }
+  Sources.push_back(std::move(Src));
+  return false;
+}
+
+/// "dword ptr foo" from the masm package: the operand after PTR is a memory
+/// reference even without brackets. "flat:" is dropped.
+void NasmPreprocessor::rewriteMasmPtr(std::vector<Token> &Toks) {
+  for (size_t I = 0; I < Toks.size(); ++I) {
+    if (Toks[I].Kind != TK_Ident)
+      continue;
+    std::string N = canonicalName(Toks[I].Text);
+    if (N == "__masm_flat__") {
+      size_t J = I + 1;
+      while (J < Toks.size() && Toks[J].Kind == TK_Space)
+        ++J;
+      if (J < Toks.size() && Toks[J].Kind == TK_Op && Toks[J].Text == ":")
+        Toks.erase(Toks.begin() + I, Toks.begin() + J + 1);
+      else
+        Toks.erase(Toks.begin() + I);
+      --I;
+      continue;
+    }
+    if (N != "__masm_ptr__")
+      continue;
+    Toks.erase(Toks.begin() + I);
+    size_t J = I;
+    while (J < Toks.size() && Toks[J].Kind == TK_Space)
+      ++J;
+    // Already a memory reference: "[x]" or "seg:[x]".
+    bool HasBracket = false;
+    for (size_t K = J; K < Toks.size(); ++K) {
+      if (Toks[K].Kind == TK_Op && Toks[K].Text == ",")
+        break;
+      if (Toks[K].Kind == TK_Op && Toks[K].Text == "[")
+        HasBracket = true;
+    }
+    if (HasBracket || J == Toks.size())
+      continue;
+    int Depth = 0;
+    size_t K = J;
+    for (; K < Toks.size(); ++K) {
+      const Token &T = Toks[K];
+      if (T.Kind != TK_Op)
+        continue;
+      if (T.Text == "(" || T.Text == "[" || T.Text == "{")
+        ++Depth;
+      else if (T.Text == ")" || T.Text == "]" || T.Text == "}")
+        --Depth;
+      else if (T.Text == "," && Depth == 0)
+        break;
+    }
+    while (K > J && Toks[K - 1].Kind == TK_Space)
+      --K;
+    Toks.insert(Toks.begin() + K, {TK_Op, "]"});
+    Toks.insert(Toks.begin() + J, {TK_Op, "["});
+  }
+}
+
 bool NasmPreprocessor::evaluateCondition(StringRef Kind,
                                          std::vector<Token> Args, bool &Res) {
   Args = trim(Args);
@@ -1192,9 +1508,34 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
     Res = isDirective(Name);
     return false;
   }
-  // No standard macro packages are provided.
-  if (Kind == "macro" || Kind == "ctx" || Kind == "usable" || Kind == "using") {
-    Res = false;
+  if (Kind == "macro") {
+    MLMacro Q;
+    if (parseMacroSpec("%ifmacro", Args, Q, /*ForDefinition=*/false))
+      return true;
+    int QMax = Q.MaxParams < 0 || Q.Greedy ? INT_MAX : Q.MaxParams;
+    Res = any_of(MLMacros, [&](const std::shared_ptr<MLMacro> &E) {
+      if (!matchesName(*E, Q.Name))
+        return false;
+      if (Q.MinParams < 0)
+        return true;
+      int EMax = E->MaxParams < 0 || E->Greedy ? INT_MAX : E->MaxParams;
+      return E->MinParams <= QMax && Q.MinParams <= EMax;
+    });
+    return false;
+  }
+  if (Kind == "ctx") {
+    std::vector<std::string> Sig = significant(Args);
+    Res = !Contexts.empty() && is_contained(Sig, Contexts.back().Name);
+    return false;
+  }
+  if (Kind == "usable" || Kind == "using") {
+    std::string Name = StringRef(join(Args)).trim().lower(), E;
+    if (Args.size() == 1 && Args[0].Kind == TK_String) {
+      nasm::unquoteString(Args[0].Text, Name, E);
+      Name = StringRef(Name).lower();
+    }
+    Res = Kind == "using" ? is_contained(UsedPackages, Name)
+                          : findPackage(Name) != nullptr;
     return false;
   }
   if (expandLine(Args))
@@ -1207,11 +1548,16 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
       return true;
     Res = V != 0;
   } else if (Kind == "idn" || Kind == "idni") {
-    auto Parts = splitArgs(Args, /*StripBraces=*/false);
-    if (Parts.size() != 2) {
+    // The arguments split at the first comma; nothing groups.
+    auto Comma = find_if(
+        Args, [](const Token &T) { return T.Kind == TK_Op && T.Text == ","; });
+    if (Comma == Args.end()) {
       error("`%ifidn' expects two comma-separated arguments");
       return true;
     }
+    std::vector<std::vector<Token>> Parts = {
+        std::vector<Token>(Args.begin(), Comma),
+        std::vector<Token>(Comma + 1, Args.end())};
     // Strings compare by contents, whatever their quotes.
     auto Spell = [](const std::vector<Token> &Toks) {
       std::vector<std::string> R;
@@ -2015,8 +2361,120 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     return true;
   }
 
+  if (D == "%macro" || D == "%imacro" || D == "%rmacro" || D == "%irmacro") {
+    // The body is collected even in an inactive branch, so its directives
+    // do not affect the enclosing conditionals.
+    if (!isActive()) {
+      std::vector<Line> Body;
+      collectBody(Body, Args.empty() ? StringRef() : StringRef(Args[0].Text));
+      return true;
+    }
+    bool CaseInsensitive = D == "%imacro" || D == "%irmacro";
+    if (D == "%rmacro" || D == "%irmacro")
+      warning("reserved directive `" + Toks[0].Text + "', treating as '" +
+              (CaseInsensitive ? "%imacro" : "%macro") + "'");
+    auto M = std::make_shared<MLMacro>();
+    M->CaseInsensitive = CaseInsensitive;
+    bool Bad = parseMacroSpec(CaseInsensitive ? "%imacro" : "%macro", Args, *M,
+                              /*ForDefinition=*/true);
+    if (collectBody(M->Body, M->Name) || Bad)
+      return true;
+    M->UsesLabel = any_of(M->Body, [](const Line &L) {
+      return StringRef(L.Text).contains("%00");
+    });
+    int MMax = M->MaxParams < 0 || M->Greedy ? INT_MAX : M->MaxParams;
+    bool Redef = false;
+    llvm::erase_if(MLMacros, [&](const std::shared_ptr<MLMacro> &E) {
+      if (E->CaseInsensitive != M->CaseInsensitive || !matchesName(*E, M->Name))
+        return false;
+      int EMax = E->MaxParams < 0 || E->Greedy ? INT_MAX : E->MaxParams;
+      if (E->MinParams > MMax || M->MinParams > EMax)
+        return false;
+      Redef = true;
+      return true;
+    });
+    if (Redef)
+      warning("redefining multi-line macro `" + M->Name + "'");
+    MLMacros.push_back(std::move(M));
+    return true;
+  }
+
   if (!isActive())
     return true;
+
+  if (D == "%endmacro" || D == "%endm") {
+    error("`" + Toks[0].Text + "': not defining a macro");
+    return true;
+  }
+  if (D == "%unmacro" || D == "%unimacro") {
+    MLMacro Q;
+    Q.CaseInsensitive = D == "%unimacro";
+    if (parseMacroSpec(D, Args, Q, /*ForDefinition=*/true))
+      return true;
+    llvm::erase_if(MLMacros, [&](const std::shared_ptr<MLMacro> &E) {
+      return E->CaseInsensitive == Q.CaseInsensitive &&
+             matchesName(*E, Q.Name) && E->MinParams == Q.MinParams &&
+             E->MaxParams == Q.MaxParams && E->Greedy == Q.Greedy;
+    });
+    return true;
+  }
+  if (D == "%rotate") {
+    Source *S = currentMacro();
+    if (!S) {
+      error("`%rotate' invoked outside a macro call");
+      return true;
+    }
+    int64_t V;
+    if (expandLine(Args) || evaluate(Args, V))
+      return true;
+    int64_t N = S->Params.size();
+    if (N)
+      S->Rotate = size_t(((int64_t(S->Rotate) + V) % N + N) % N);
+    return true;
+  }
+  if (D == "%exitmacro") {
+    while (!Sources.empty()) {
+      bool WasMacro = Sources.back()->Macro != nullptr;
+      size_t Depth = Sources.back()->CondDepth;
+      if (!WasMacro && !Sources.back()->IsRep)
+        break;
+      Sources.pop_back();
+      if (WasMacro) {
+        if (Conds.size() > Depth)
+          Conds.resize(Depth);
+        return true;
+      }
+    }
+    error("`%exitmacro' not within `%macro' block");
+    return true;
+  }
+  if (D == "%push") {
+    std::vector<std::string> Sig = significant(Args);
+    Contexts.push_back({Sig.empty() ? std::string() : Sig[0], UniqueCounter++});
+    return true;
+  }
+  if (D == "%pop" || D == "%repl") {
+    if (Contexts.empty()) {
+      error("`" + Toks[0].Text + "': context stack is empty");
+      return true;
+    }
+    std::vector<std::string> Sig = significant(Args);
+    if (D == "%repl") {
+      Contexts.back().Name = Sig.empty() ? std::string() : Sig[0];
+      return true;
+    }
+    if (!Sig.empty() && Sig[0] != Contexts.back().Name) {
+      error("`%pop' in wrong context: " + Contexts.back().Name + ", expected " +
+            Sig[0]);
+      return true;
+    }
+    Contexts.pop_back();
+    return true;
+  }
+  if (D == "%stacksize" || D == "%arg" || D == "%local") {
+    stackDirective(D, Args);
+    return true;
+  }
 
   if (D == "%define" || D == "%idefine" || D == "%xdefine" ||
       D == "%ixdefine") {
@@ -2068,7 +2526,7 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     std::string Name;
     std::vector<Token> Rest = Args;
     if (!IsDepend) {
-      if (Args.empty() || Args[0].Kind != TK_Ident) {
+      if (Args.empty() || !isMacroName(Args[0])) {
         error("`" + Toks[0].Text + "' expects a macro identifier");
         return true;
       }
@@ -2099,7 +2557,7 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     return true;
   }
   if (D == "%assign" || D == "%iassign") {
-    if (Args.empty() || Args[0].Kind != TK_Ident) {
+    if (Args.empty() || !isMacroName(Args[0])) {
       error("`%assign' expects a macro identifier");
       return true;
     }
@@ -2120,7 +2578,7 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
   if (D == "%defstr" || D == "%idefstr" || D == "%deftok" || D == "%ideftok" ||
       D == "%strlen" || D == "%istrlen" || D == "%strcat" || D == "%istrcat" ||
       D == "%substr" || D == "%isubstr") {
-    if (Args.empty() || Args[0].Kind != TK_Ident) {
+    if (Args.empty() || !isMacroName(Args[0])) {
       error("`" + Toks[0].Text + "' expects a macro identifier");
       return true;
     }
@@ -2258,7 +2716,7 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     return true;
   }
   if (D == "%exitrep") {
-    while (!Sources.empty()) {
+    while (!Sources.empty() && !Sources.back()->Macro) {
       bool WasRep = Sources.back()->IsRep;
       size_t Depth = Sources.back()->CondDepth;
       Sources.pop_back();
@@ -2324,15 +2782,12 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     }
     return true;
   }
-  if (D == "%line" || D == "%use" || D == "%warning" || D == "%note")
-    return true;
-  if (D == "%macro" || D == "%imacro" || D == "%rmacro" || D == "%irmacro" ||
-      D == "%endmacro" || D == "%unmacro" || D == "%push" || D == "%pop" ||
-      D == "%repl" || D == "%rotate" || D == "%local" || D == "%arg" ||
-      D == "%stacksize") {
-    error("`" + Toks[0].Text + "' is not supported yet");
+  if (D == "%use") {
+    usePackage(Args);
     return true;
   }
+  if (D == "%line" || D == "%warning" || D == "%note")
+    return true;
   error("unknown preprocessor directive `" + Toks[0].Text + "'");
   return true;
 }
@@ -2424,6 +2879,14 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
   while (nextLine(L)) {
     CurLoc = L.Loc;
     std::vector<Token> Toks = tokenize(L.Text);
+    // Lines read from a macro body, or from a %rep block inside one, have
+    // the parameters of the innermost call substituted first.
+    if (StringRef(L.Text).contains('%'))
+      for (size_t SI = LineSource + 1; SI-- > 0;)
+        if (Sources[SI]->Macro) {
+          substituteParams(Toks, *Sources[SI]);
+          break;
+        }
     size_t F = 0;
     while (F < Toks.size() && Toks[F].Kind == TK_Space)
       ++F;
@@ -2455,6 +2918,9 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
       if (Bad)
         continue;
     }
+    if (invokeMacro(Toks, Out, LineMap))
+      continue;
+    rewriteMasmPtr(Toks);
     trackStandardMacros(Toks);
     recordEqu(Toks);
     if (DollarHex && any_of(Toks, [](const Token &T) {
@@ -2473,4 +2939,486 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
     Conds.clear();
   }
   return HadError;
+}
+
+//===----------------------------------------------------------------------===//
+// Multi-line macros and the context stack
+//===----------------------------------------------------------------------===//
+
+/// Condition codes and their inverses, for %+1 and %-1.
+static const char *const CondCodes[][2] = {
+    {"o", "no"},   {"no", "o"},   {"b", "nb"},   {"c", "nc"},   {"nae", "ae"},
+    {"ae", "nae"}, {"nb", "b"},   {"nc", "c"},   {"e", "ne"},   {"z", "nz"},
+    {"ne", "e"},   {"nz", "z"},   {"be", "nbe"}, {"na", "a"},   {"a", "na"},
+    {"nbe", "be"}, {"s", "ns"},   {"ns", "s"},   {"p", "np"},   {"pe", "po"},
+    {"np", "p"},   {"po", "pe"},  {"l", "nl"},   {"nge", "ge"}, {"ge", "nge"},
+    {"nl", "l"},   {"le", "nle"}, {"ng", "g"},   {"g", "ng"},   {"nle", "le"}};
+
+static std::vector<Token> trimToks(std::vector<Token> Toks) {
+  while (!Toks.empty() && Toks.back().Kind == NasmPreprocessor::TK_Space)
+    Toks.pop_back();
+  size_t I = 0;
+  while (I < Toks.size() && Toks[I].Kind == NasmPreprocessor::TK_Space)
+    ++I;
+  Toks.erase(Toks.begin(), Toks.begin() + I);
+  return Toks;
+}
+
+/// Split macro call arguments at top-level commas. Only braces group; each
+/// argument is trimmed and loses the braces around it.
+static std::vector<std::vector<Token>>
+splitMacroArgs(const std::vector<Token> &Toks, std::vector<size_t> &Starts) {
+  std::vector<std::vector<Token>> Args(1);
+  Starts.assign(1, 0);
+  int Brace = 0;
+  for (size_t I = 0; I < Toks.size(); ++I) {
+    const Token &T = Toks[I];
+    if (T.Kind == NasmPreprocessor::TK_Op) {
+      if (T.Text == "{")
+        ++Brace;
+      else if (T.Text == "}" && Brace > 0)
+        --Brace;
+      else if (T.Text == "," && Brace == 0) {
+        Args.emplace_back();
+        Starts.push_back(I + 1);
+        continue;
+      }
+    }
+    Args.back().push_back(T);
+  }
+  for (auto &A : Args) {
+    A = trimToks(A);
+    if (A.size() >= 2 && A.front().Kind == NasmPreprocessor::TK_Op &&
+        A.front().Text == "{" && A.back().Kind == NasmPreprocessor::TK_Op &&
+        A.back().Text == "}" && findClose(A, 0, "{", "}") == A.size() - 1)
+      A = trimToks(std::vector<Token>(A.begin() + 1, A.end() - 1));
+  }
+  return Args;
+}
+
+std::string NasmPreprocessor::localName(StringRef Name) const {
+  if (!Name.starts_with("%$"))
+    return Name.str();
+  size_t K = 1;
+  while (K < Name.size() && Name[K] == '$')
+    ++K;
+  size_t Depth = K - 1;
+  if (K == Name.size() || Depth > Contexts.size())
+    return Name.str();
+  return "..@" + std::to_string(Contexts[Contexts.size() - Depth].Id) + "." +
+         Name.substr(K).str();
+}
+
+bool NasmPreprocessor::mangleContext(StringRef Name, std::string &Out) {
+  size_t K = 1;
+  while (K < Name.size() && Name[K] == '$')
+    ++K;
+  size_t Depth = K - 1;
+  if (Contexts.empty()) {
+    error("`" + Name + "': context stack is empty");
+    return true;
+  }
+  if (Depth > Contexts.size()) {
+    error("`" + Name + "': context stack is only " + Twine(Contexts.size()) +
+          " level" + (Contexts.size() == 1 ? "" : "s") + " deep");
+    return true;
+  }
+  Out = localName(Name);
+  return false;
+}
+
+bool NasmPreprocessor::matchesName(const MLMacro &M, StringRef Name) const {
+  return M.CaseInsensitive ? StringRef(M.Name).equals_insensitive(Name)
+                           : M.Name == Name;
+}
+
+bool NasmPreprocessor::isExpanding(const MLMacro &M) const {
+  return any_of(Sources, [&](const std::unique_ptr<Source> &S) {
+    return S->Macro.get() == &M;
+  });
+}
+
+NasmPreprocessor::Source *NasmPreprocessor::currentMacro() {
+  for (auto It = Sources.rbegin(); It != Sources.rend(); ++It)
+    if ((*It)->Macro)
+      return It->get();
+  return nullptr;
+}
+
+bool NasmPreprocessor::collectBody(std::vector<Line> &Body, StringRef What) {
+  if (Sources.empty())
+    return true;
+  Source &Cur = *Sources.back();
+  unsigned Depth = 1;
+  while (true) {
+    if (Cur.Pos >= Cur.Lines.size()) {
+      error("end of input while still defining macro `" + What + "'");
+      return true;
+    }
+    Line L = Cur.Lines[Cur.Pos++];
+    std::vector<Token> LT = trim(tokenize(L.Text));
+    if (!LT.empty() && LT[0].Kind == TK_Percent) {
+      std::string Name = StringRef(LT[0].Text).lower();
+      if (Name == "%macro" || Name == "%imacro" || Name == "%rmacro" ||
+          Name == "%irmacro")
+        ++Depth;
+      else if ((Name == "%endmacro" || Name == "%endm") && --Depth == 0)
+        return false;
+    }
+    Body.push_back(std::move(L));
+  }
+}
+
+bool NasmPreprocessor::parseMacroSpec(StringRef Dir, std::vector<Token> Args,
+                                      MLMacro &M, bool ForDefinition) {
+  Args = trim(Args);
+  if (Args.empty() ||
+      (Args[0].Kind != TK_Ident && Args[0].Kind != TK_Percent)) {
+    error("`" + Dir + "' expects a macro name");
+    return true;
+  }
+  M.Name = localName(Args[0].Text);
+  std::string RestStr = join(Args, 1);
+  StringRef R = StringRef(RestStr).ltrim(" \t");
+  auto Digits = [&](int &V) {
+    size_t N = 0;
+    while (N < R.size() && isDigitChar(R[N]))
+      ++N;
+    if (N == 0)
+      return false;
+    R.take_front(N).getAsInteger(10, V);
+    R = R.drop_front(N);
+    return true;
+  };
+  if (!Digits(M.MinParams)) {
+    if (!ForDefinition && R.trim().empty()) {
+      M.MinParams = -1;
+      return false;
+    }
+    error("`" + Dir + "' expects a parameter count");
+    return true;
+  }
+  M.MaxParams = M.MinParams;
+  if (R.consume_front("-")) {
+    if (R.consume_front("*"))
+      M.MaxParams = -1;
+    else if (!Digits(M.MaxParams)) {
+      error("`" + Dir + "' expects a parameter count after `-'");
+      return true;
+    }
+  }
+  if (M.MaxParams >= 0 && M.MaxParams < M.MinParams) {
+    error("minimum parameter count exceeds maximum");
+    return true;
+  }
+  M.Greedy = R.consume_front("+");
+  if (R.size() >= 7 && R.take_front(7).equals_insensitive(".nolist"))
+    R = R.drop_front(7);
+  std::vector<Token> DefToks = trim(tokenize(R));
+  if (!DefToks.empty()) {
+    std::vector<size_t> Starts;
+    M.Defaults = splitMacroArgs(DefToks, Starts);
+    if (M.MaxParams >= 0 &&
+        M.Defaults.size() > size_t(M.MaxParams - M.MinParams))
+      warning("too many default macro parameters in macro `" + M.Name + "'");
+  }
+  return false;
+}
+
+bool NasmPreprocessor::substituteParams(std::vector<Token> &Toks, Source &S) {
+  bool Quiet = !isActive();
+  size_t N = S.Params.size();
+  auto Param = [&](int64_t I) -> const std::vector<Token> * {
+    if (I < 1 || uint64_t(I) > N)
+      return nullptr;
+    return &S.Params[(size_t(I) - 1 + S.Rotate) % N];
+  };
+  bool Changed = false;
+  std::vector<Token> R;
+  auto CondCode = [&](int64_t I, bool Invert, StringRef Spelling) {
+    const std::vector<Token> *P = Param(I);
+    std::string CC = P ? StringRef(join(*P)).trim().str() : std::string();
+    for (const auto &E : CondCodes)
+      if (StringRef(CC).equals_insensitive(E[0])) {
+        R.push_back({TK_Ident, Invert ? std::string(E[1]) : CC});
+        return;
+      }
+    if (!Quiet)
+      error("macro parameter `" + Spelling + "' is not a condition code");
+  };
+  auto AddParam = [&](int64_t I) {
+    if (const std::vector<Token> *P = Param(I))
+      R.insert(R.end(), P->begin(), P->end());
+  };
+  for (size_t I = 0; I < Toks.size(); ++I) {
+    const Token &T = Toks[I];
+    StringRef X(T.Text);
+    if (T.Kind != TK_Percent || X.size() < 2) {
+      R.push_back(T);
+      continue;
+    }
+    Changed = true;
+    if (X == "%0") {
+      R.push_back({TK_Number, std::to_string(N)});
+    } else if (X == "%00") {
+      if (!S.Label.empty())
+        R.push_back({TK_Ident, S.Label});
+    } else if (X.size() > 2 && X[1] == '%') {
+      R.push_back({TK_Ident, "..@" + std::to_string(S.Unique) + "." +
+                                 X.drop_front(2).str()});
+    } else if (isDigitChar(X[1])) {
+      int64_t V = 0;
+      X.drop_front().getAsInteger(10, V);
+      AddParam(V);
+    } else if (X[1] == '-' && X.size() > 2) {
+      int64_t V = 0;
+      X.drop_front(2).getAsInteger(10, V);
+      CondCode(V, true, X);
+    } else if (X == "%+" && I + 1 < Toks.size() &&
+               Toks[I + 1].Kind == TK_Number &&
+               all_of(Toks[I + 1].Text, isDigitChar)) {
+      int64_t V = 0;
+      StringRef(Toks[I + 1].Text).getAsInteger(10, V);
+      CondCode(V, false, "%+" + Toks[I + 1].Text);
+      ++I;
+    } else if (X == "%?") {
+      R.push_back({TK_Ident, S.InvokedName});
+    } else if (X == "%??") {
+      R.push_back({TK_Ident, S.Macro->Name});
+    } else if (X == "%{") {
+      size_t K = I + 1;
+      std::string Inner;
+      while (K < Toks.size() &&
+             !(Toks[K].Kind == TK_Op && Toks[K].Text == "}")) {
+        if (Toks[K].Kind != TK_Space)
+          Inner += Toks[K].Text;
+        ++K;
+      }
+      StringRef In(Inner);
+      auto Num = [](StringRef &Str, int64_t &V) {
+        size_t L = Str.starts_with("-") || Str.starts_with("+") ? 1 : 0;
+        while (L < Str.size() && isDigitChar(Str[L]))
+          ++L;
+        if (L == 0 || Str.take_front(L).getAsInteger(10, V))
+          return false;
+        Str = Str.drop_front(L);
+        return true;
+      };
+      int64_t A = 0, B = 0;
+      StringRef Rest = In;
+      if (K == Toks.size() || !Num(Rest, A)) {
+        R.push_back(T);
+        Changed = false;
+        continue;
+      }
+      if (Rest.empty()) {
+        if (In.starts_with("+"))
+          CondCode(A, false, "%" + In.str());
+        else if (In.starts_with("-"))
+          CondCode(-A, true, "%" + In.str());
+        else
+          AddParam(A);
+      } else if (Rest.consume_front(":") && Num(Rest, B) && Rest.empty()) {
+        if (A < 0)
+          A += N + 1;
+        if (B < 0)
+          B += N + 1;
+        int64_t Step = A <= B ? 1 : -1;
+        bool First = true;
+        for (int64_t P = A;; P += Step) {
+          if (const std::vector<Token> *PT = Param(P)) {
+            if (!First)
+              R.push_back({TK_Op, ","});
+            First = false;
+            R.insert(R.end(), PT->begin(), PT->end());
+          }
+          if (P == B)
+            break;
+        }
+      } else {
+        R.push_back(T);
+        Changed = false;
+        continue;
+      }
+      I = K;
+    } else {
+      R.push_back(T);
+    }
+  }
+  // Substituted text joins the tokens around it: "j%+1" is one word.
+  Toks = Changed ? tokenize(join(R)) : std::move(R);
+  return false;
+}
+
+bool NasmPreprocessor::invokeMacro(std::vector<Token> &Toks, std::string &Out,
+                                   std::vector<SMLoc> &LineMap) {
+  if (MLMacros.empty())
+    return false;
+  auto Named = [&](const Token &T) {
+    return T.Kind == TK_Ident &&
+           any_of(MLMacros, [&](const std::shared_ptr<MLMacro> &M) {
+             return matchesName(*M, T.Text) && !isExpanding(*M);
+           });
+  };
+  size_t I0 = 0;
+  while (I0 < Toks.size() && Toks[I0].Kind == TK_Space)
+    ++I0;
+  if (I0 == Toks.size() || Toks[I0].Kind != TK_Ident)
+    return false;
+  size_t P = I0;
+  std::string Label;
+  if (!Named(Toks[I0])) {
+    // "label: macro ..." or "label macro ...".
+    size_t J = I0 + 1;
+    while (J < Toks.size() && Toks[J].Kind == TK_Space)
+      ++J;
+    if (J < Toks.size() && Toks[J].Kind == TK_Op && Toks[J].Text == ":") {
+      ++J;
+      while (J < Toks.size() && Toks[J].Kind == TK_Space)
+        ++J;
+    } else if (J == I0 + 1) {
+      return false;
+    }
+    if (J == Toks.size() || !Named(Toks[J]))
+      return false;
+    P = J;
+    Label = Toks[I0].Text;
+  }
+  std::vector<Token> ArgToks =
+      trim(std::vector<Token>(Toks.begin() + P + 1, Toks.end()));
+  std::vector<size_t> Starts;
+  std::vector<std::vector<Token>> Args;
+  if (!ArgToks.empty())
+    Args = splitMacroArgs(ArgToks, Starts);
+  int64_t NArgs = Args.size();
+  std::shared_ptr<MLMacro> M;
+  for (auto It = MLMacros.rbegin(); It != MLMacros.rend(); ++It) {
+    const MLMacro &E = **It;
+    if (!matchesName(E, Toks[P].Text) || isExpanding(E))
+      continue;
+    if (NArgs >= E.MinParams &&
+        (E.MaxParams < 0 || NArgs <= E.MaxParams || E.Greedy)) {
+      M = *It;
+      break;
+    }
+  }
+  if (!M) {
+    warning("multi-line macro `" + Toks[P].Text + "' exists, but not taking " +
+            Twine(NArgs) + " parameter" + (NArgs == 1 ? "" : "s"));
+    return false;
+  }
+  // A greedy last parameter takes the remaining arguments, commas included.
+  if (M->Greedy && M->MaxParams > 0 && NArgs > M->MaxParams) {
+    size_t Last = M->MaxParams - 1;
+    Args.resize(Last);
+    Args.push_back(trim(
+        std::vector<Token>(ArgToks.begin() + Starts[Last], ArgToks.end())));
+  }
+  for (size_t K = Args.size();
+       K >= size_t(M->MinParams) && K - M->MinParams < M->Defaults.size() &&
+       (M->MaxParams < 0 || K < size_t(M->MaxParams));
+       ++K)
+    Args.push_back(M->Defaults[K - M->MinParams]);
+
+  if (!Label.empty() && !M->UsesLabel) {
+    Out += Label + ":\n";
+    LineMap.push_back(CurLoc);
+  }
+  auto Src = std::make_unique<Source>();
+  Src->Lines = M->Body;
+  Src->Macro = M;
+  Src->Params = std::move(Args);
+  Src->Unique = UniqueCounter++;
+  Src->Label = Label;
+  Src->InvokedName = Toks[P].Text;
+  Src->CallLoc = CurLoc;
+  Src->CondDepth = Conds.size();
+  if (!Sources.empty())
+    Src->FileName = Sources.back()->FileName;
+  if (Sources.size() >= MaxExpansionDepth) {
+    error("macro calls nested too deeply");
+    return true;
+  }
+  if (!Src->Lines.empty())
+    Sources.push_back(std::move(Src));
+  return true;
+}
+
+bool NasmPreprocessor::stackDirective(StringRef Dir,
+                                      const std::vector<Token> &Args) {
+  std::vector<std::string> Sig = significant(Args);
+  if (Dir == "%stacksize") {
+    std::string K = Sig.size() == 1 ? StringRef(Sig[0]).lower() : "";
+    if (K == "flat") {
+      StackBase = "ebp";
+      StackSlot = 4;
+      ArgStart = 8;
+    } else if (K == "flat64") {
+      StackBase = "rbp";
+      StackSlot = 8;
+      ArgStart = 16;
+    } else if (K == "large") {
+      StackBase = "bp";
+      StackSlot = 2;
+      ArgStart = 4;
+    } else if (K == "small") {
+      StackBase = "bp";
+      StackSlot = 2;
+      ArgStart = 6;
+    } else {
+      error("`%stacksize' invalid size type");
+      return true;
+    }
+    ArgOffset = ArgStart;
+    LocalOffset = 0;
+    return false;
+  }
+  bool IsArg = Dir == "%arg";
+  int64_t Offset = IsArg ? ArgOffset : LocalOffset;
+  for (auto &A : splitArgs(trim(Args))) {
+    std::vector<std::string> Part = significant(A);
+    if (Part.size() != 3 || Part[1] != ":") {
+      error("syntax error processing `" + Dir + "' directive");
+      return true;
+    }
+    int64_t Size = StringSwitch<int64_t>(StringRef(Part[2]).lower())
+                       .Case("byte", 1)
+                       .Case("word", 2)
+                       .Case("dword", 4)
+                       .Case("qword", 8)
+                       .Case("tword", 10)
+                       .Case("oword", 16)
+                       .Case("yword", 32)
+                       .Case("zword", 64)
+                       .Default(0);
+    if (!Size) {
+      error("invalid size type for `" + Dir + "' missing directive");
+      return true;
+    }
+    Size = alignTo(std::max(Size, StackSlot), StackSlot);
+    SLMacro M;
+    if (IsArg) {
+      M.Body = tokenize("(" + StackBase + "+" + std::to_string(Offset) + ")");
+      Offset += Size;
+    } else {
+      Offset += Size;
+      M.Body = tokenize("(" + StackBase + "-" + std::to_string(Offset) + ")");
+      // %local also adds the size to %$localsize.
+      int64_t V = 0;
+      std::string LS;
+      std::vector<const SLMacro *> None;
+      const SLMacro *Cur = nullptr;
+      if (mangleContext("%$localsize", LS) ||
+          !(Cur = findMacro(LS, -1, None)) || evaluate(Cur->Body, V)) {
+        error("expression syntax error");
+      } else {
+        SLMacro NewSize;
+        emitNumber(NewSize.Body, V + Size);
+        addMacro(LS, std::move(NewSize));
+      }
+    }
+    addMacro(Part[0], std::move(M));
+  }
+  (IsArg ? ArgOffset : LocalOffset) = Offset;
+  return false;
 }
