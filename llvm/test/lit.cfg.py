@@ -295,6 +295,7 @@ tools.extend(
         "llvm-nm",
         "llvm-objcopy",
         "llvm-msvc-shim",
+        "llvm-ndisasm",
         "llvm-nmake",
         "llvm-objdump",
         "llvm-otool",

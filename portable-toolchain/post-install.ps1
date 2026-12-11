@@ -9,6 +9,7 @@
 #     undname, nmake, dumpbin, editbin) as hardlinks to llvm-msvc-shim, which
 #     runs the real Microsoft tool inside a Visual Studio developer
 #     environment and the LLVM tool otherwise (LLVM_MSVC_TOOLS=auto|llvm|msvc)
+#     nasm, yasm and ndisasm become hardlinks to llvm-nasm and llvm-ndisasm
 #  4. replace identical copies of executables (clang++, clang-cl, as, windres,
 #     lld-link, ...) with hardlinks to save space
 #
@@ -109,6 +110,34 @@ if (-not $SkipMsvcAliases) {
         }
         Write-Host "Installed $made MSVC tool name(s)"
     }
+}
+
+# 3b. NASM/YASM tool names. These are plain hardlinks: llvm-nasm reads its
+# own name to switch to YASM's command line, and there is no Microsoft tool
+# to dispatch to.
+if (-not $SkipMsvcAliases) {
+    $asmTools = [ordered]@{
+        "nasm.exe"    = "llvm-nasm.exe"
+        "yasm.exe"    = "llvm-nasm.exe"
+        "ndisasm.exe" = "llvm-ndisasm.exe"
+    }
+    $made = 0
+    foreach ($name in $asmTools.Keys) {
+        $target = Join-Path $bin $asmTools[$name]
+        $path = Join-Path $bin $name
+        if (-not (Test-Path $target)) { Write-Warning "Missing $target, $name not created"; continue }
+        $targetHash = (Get-FileHash $target -Algorithm SHA256).Hash
+        if (Test-Path $path) {
+            if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $targetHash) {
+                Write-Warning "$path is not an LLVM tool, left unchanged"
+                continue
+            }
+            Remove-Item -Force $path
+        }
+        New-Item -ItemType HardLink -Path $path -Target $target | Out-Null
+        $made++
+    }
+    Write-Host "Installed $made NASM/YASM tool name(s)"
 }
 
 # 4. Hardlink identical executables.

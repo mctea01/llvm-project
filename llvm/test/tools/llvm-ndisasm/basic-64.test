@@ -1,0 +1,163 @@
+## 64-bit code: REX forms, RIP-relative and absolute addresses, SSE/AVX/AVX-512
+## operands. NDISASM 2.16 prints the EVEX rounding form and the VSIB index of
+## VEX gathers wrongly (xmm instead of zmm, and xmm17 for xmm1); llvm-ndisasm
+## prints the decoded operands.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# RUN: llvm-ndisasm -b 64 %t.bin | FileCheck %s --match-full-lines --strict-whitespace
+
+# HEX:8B05FA0000008B042534120000488B0425896745238B0C25341200004883C005
+# HEX:057856341283C0FF48C7C0FFFFFFFF48B88967452301000000648B000F45C374
+# HEX:1EA4F348AB64A462F174D958401062F1741858C2488D44C4F00F1F04006BC105
+# HEX:6901341200006834120000666A12C20800C81000010FB600F30F2A00DB28DD18
+# HEX:D120D32048FF00FF1048FF288C00D7E460C1E005C120050FBAE003B005C60005
+# HEX:66C7000500C7000500000048C7000500000066B83412B87856341241B8785634
+# HEX:1241B878563412660F70C11BC4E37904C11BC4E37904001B660F3A0AC104E460
+# HEX:E660A910000000A810F60010F700100000004883E0F04825FFFFFF7F14056605
+# HEX:34124180E90531C980388050FF308F00FF00F610FFD0FFE00FB1080FC1088708
+# HEX:919188000FBF004863004863C08D000F01100F01000F01380FAE380F18000FAE
+# HEX:000FAE10D900DF00DF38DFE0DD38D9280F6F00F30F7E00660F6E00660F6EC066
+# HEX:480F6EC0F30F1000F20F10000F1100660FE7000F1600C5FC2800C4E27D1800C4
+# HEX:E269920488F2480F2A00F2480F2AC0660FC40003660FC5C003F20F38F0000FC8
+# HEX:0F94C00F95000F42000F050FA20F0B9F4899489848CF0F070F01F80F31906690
+# HEX:0F1F440000660F1F84000000000048A5AB66ADAE
+
+# CHECK:00000000  8B05FA000000      mov eax,[rel 0x100]
+# CHECK-NEXT:00000006  8B042534120000    mov eax,[0x1234]
+# CHECK-NEXT:0000000D  488B042589674523  mov rax,[0x23456789]
+# CHECK-NEXT:00000015  8B0C2534120000    mov ecx,[0x1234]
+# CHECK-NEXT:0000001C  4883C005          add rax,byte +0x5
+# CHECK-NEXT:00000020  0578563412        add eax,0x12345678
+# CHECK-NEXT:00000025  83C0FF            add eax,byte -0x1
+# CHECK-NEXT:00000028  48C7C0FFFFFFFF    mov rax,0xffffffffffffffff
+# CHECK-NEXT:0000002F  48B8896745230100  mov rax,0x123456789
+# CHECK-NEXT:         -0000
+# CHECK-NEXT:00000039  648B00            mov eax,[fs:rax]
+# CHECK-NEXT:0000003C  0F45C3            cmovnz eax,ebx
+# CHECK-NEXT:0000003F  741E              jz 0x5f
+# CHECK-NEXT:00000041  A4                movsb
+# CHECK-NEXT:00000042  F348AB            rep stosq
+# CHECK-NEXT:00000045  64A4              fs movsb
+# CHECK-NEXT:00000047  62F174D9584010    vaddps zmm0{k1}{z},zmm1,dword [rax+0x40]{1to16}
+# CHECK-NEXT:0000004E  62F1741858C2      vaddps zmm0,zmm1,zmm2,{rn-sae}
+# CHECK-NEXT:00000054  488D44C4F0        lea rax,[rsp+rax*8-0x10]
+# CHECK-NEXT:00000059  0F1F0400          nop dword [rax+rax]
+# CHECK-NEXT:0000005D  6BC105            imul eax,ecx,byte +0x5
+# CHECK-NEXT:00000060  690134120000      imul eax,[rcx],dword 0x1234
+# CHECK-NEXT:00000066  6834120000        push qword 0x1234
+# CHECK-NEXT:0000006B  666A12            o16 push byte +0x12
+# CHECK-NEXT:0000006E  C20800            ret 0x8
+# CHECK-NEXT:00000071  C8100001          enter 0x10,0x1
+# CHECK-NEXT:00000075  0FB600            movzx eax,byte [rax]
+# CHECK-NEXT:00000078  F30F2A00          cvtsi2ss xmm0,dword [rax]
+# CHECK-NEXT:0000007C  DB28              fld tword [rax]
+# CHECK-NEXT:0000007E  DD18              fstp qword [rax]
+# CHECK-NEXT:00000080  D120              shl dword [rax],1
+# CHECK-NEXT:00000082  D320              shl dword [rax],cl
+# CHECK-NEXT:00000084  48FF00            inc qword [rax]
+# CHECK-NEXT:00000087  FF10              call [rax]
+# CHECK-NEXT:00000089  48FF28            jmp far [rax]
+# CHECK-NEXT:0000008C  8C00              mov [rax],es
+# CHECK-NEXT:0000008E  D7                xlatb
+# CHECK-NEXT:0000008F  E460              in al,0x60
+# CHECK-NEXT:00000091  C1E005            shl eax,byte 0x5
+# CHECK-NEXT:00000094  C12005            shl dword [rax],byte 0x5
+# CHECK-NEXT:00000097  0FBAE003          bt eax,byte 0x3
+# CHECK-NEXT:0000009B  B005              mov al,0x5
+# CHECK-NEXT:0000009D  C60005            mov byte [rax],0x5
+# CHECK-NEXT:000000A0  66C7000500        mov word [rax],0x5
+# CHECK-NEXT:000000A5  C70005000000      mov dword [rax],0x5
+# CHECK-NEXT:000000AB  48C70005000000    mov qword [rax],0x5
+# CHECK-NEXT:000000B2  66B83412          mov ax,0x1234
+# CHECK-NEXT:000000B6  B878563412        mov eax,0x12345678
+# CHECK-NEXT:000000BB  41B878563412      mov r8d,0x12345678
+# CHECK-NEXT:000000C1  41B878563412      mov r8d,0x12345678
+# CHECK-NEXT:000000C7  660F70C11B        pshufd xmm0,xmm1,0x1b
+# CHECK-NEXT:000000CC  C4E37904C11B      vpermilps xmm0,xmm1,byte 0x1b
+# CHECK-NEXT:000000D2  C4E37904001B      vpermilps xmm0,oword [rax],byte 0x1b
+# CHECK-NEXT:000000D8  660F3A0AC104      roundss xmm0,xmm1,byte 0x4
+# CHECK-NEXT:000000DE  E460              in al,0x60
+# CHECK-NEXT:000000E0  E660              out 0x60,al
+# CHECK-NEXT:000000E2  A910000000        test eax,0x10
+# CHECK-NEXT:000000E7  A810              test al,0x10
+# CHECK-NEXT:000000E9  F60010            test byte [rax],0x10
+# CHECK-NEXT:000000EC  F70010000000      test dword [rax],0x10
+# CHECK-NEXT:000000F2  4883E0F0          and rax,byte -0x10
+# CHECK-NEXT:000000F6  4825FFFFFF7F      and rax,0x7fffffff
+# CHECK-NEXT:000000FC  1405              adc al,0x5
+# CHECK-NEXT:000000FE  66053412          add ax,0x1234
+# CHECK-NEXT:00000102  4180E905          sub r9b,0x5
+# CHECK-NEXT:00000106  31C9              xor ecx,ecx
+# CHECK-NEXT:00000108  803880            cmp byte [rax],0x80
+# CHECK-NEXT:0000010B  50                push rax
+# CHECK-NEXT:0000010C  FF30              push qword [rax]
+# CHECK-NEXT:0000010E  8F00              pop qword [rax]
+# CHECK-NEXT:00000110  FF00              inc dword [rax]
+# CHECK-NEXT:00000112  F610              not byte [rax]
+# CHECK-NEXT:00000114  FFD0              call rax
+# CHECK-NEXT:00000116  FFE0              jmp rax
+# CHECK-NEXT:00000118  0FB108            cmpxchg [rax],ecx
+# CHECK-NEXT:0000011B  0FC108            xadd [rax],ecx
+# CHECK-NEXT:0000011E  8708              xchg ecx,[rax]
+# CHECK-NEXT:00000120  91                xchg eax,ecx
+# CHECK-NEXT:00000121  91                xchg eax,ecx
+# CHECK-NEXT:00000122  8800              mov [rax],al
+# CHECK-NEXT:00000124  0FBF00            movsx eax,word [rax]
+# CHECK-NEXT:00000127  486300            movsxd rax,dword [rax]
+# CHECK-NEXT:0000012A  4863C0            movsxd rax,eax
+# CHECK-NEXT:0000012D  8D00              lea eax,[rax]
+# CHECK-NEXT:0000012F  0F0110            lgdt [rax]
+# CHECK-NEXT:00000132  0F0100            sgdt [rax]
+# CHECK-NEXT:00000135  0F0138            invlpg [rax]
+# CHECK-NEXT:00000138  0FAE38            clflush [rax]
+# CHECK-NEXT:0000013B  0F1800            prefetchnta byte [rax]
+# CHECK-NEXT:0000013E  0FAE00            fxsave [rax]
+# CHECK-NEXT:00000141  0FAE10            ldmxcsr dword [rax]
+# CHECK-NEXT:00000144  D900              fld dword [rax]
+# CHECK-NEXT:00000146  DF00              fild word [rax]
+# CHECK-NEXT:00000148  DF38              fistp qword [rax]
+# CHECK-NEXT:0000014A  DFE0              fnstsw ax
+# CHECK-NEXT:0000014C  DD38              fnstsw [rax]
+# CHECK-NEXT:0000014E  D928              fldcw [rax]
+# CHECK-NEXT:00000150  0F6F00            movq mm0,[rax]
+# CHECK-NEXT:00000153  F30F7E00          movq xmm0,[rax]
+# CHECK-NEXT:00000157  660F6E00          movd xmm0,[rax]
+# CHECK-NEXT:0000015B  660F6EC0          movd xmm0,eax
+# CHECK-NEXT:0000015F  66480F6EC0        movq xmm0,rax
+# CHECK-NEXT:00000164  F30F1000          movss xmm0,dword [rax]
+# CHECK-NEXT:00000168  F20F1000          movsd xmm0,qword [rax]
+# CHECK-NEXT:0000016C  0F1100            movups oword [rax],xmm0
+# CHECK-NEXT:0000016F  660FE700          movntdq [rax],xmm0
+# CHECK-NEXT:00000173  0F1600            movhps xmm0,qword [rax]
+# CHECK-NEXT:00000176  C5FC2800          vmovaps ymm0,yword [rax]
+# CHECK-NEXT:0000017A  C4E27D1800        vbroadcastss ymm0,dword [rax]
+# CHECK-NEXT:0000017F  C4E269920488      vgatherdps xmm0,dword [rax+xmm1*4],xmm2
+# CHECK-NEXT:00000185  F2480F2A00        cvtsi2sd xmm0,qword [rax]
+# CHECK-NEXT:0000018A  F2480F2AC0        cvtsi2sd xmm0,rax
+# CHECK-NEXT:0000018F  660FC40003        pinsrw xmm0,[rax],0x3
+# CHECK-NEXT:00000194  660FC5C003        pextrw eax,xmm0,0x3
+# CHECK-NEXT:00000199  F20F38F000        crc32 eax,byte [rax]
+# CHECK-NEXT:0000019E  0FC8              bswap eax
+# CHECK-NEXT:000001A0  0F94C0            setz al
+# CHECK-NEXT:000001A3  0F9500            setnz [rax]
+# CHECK-NEXT:000001A6  0F4200            cmovc eax,[rax]
+# CHECK-NEXT:000001A9  0F05              syscall
+# CHECK-NEXT:000001AB  0FA2              cpuid
+# CHECK-NEXT:000001AD  0F0B              ud2
+# CHECK-NEXT:000001AF  9F                lahf
+# CHECK-NEXT:000001B0  4899              cqo
+# CHECK-NEXT:000001B2  4898              cdqe
+# CHECK-NEXT:000001B4  48CF              iretq
+# CHECK-NEXT:000001B6  0F07              sysret
+# CHECK-NEXT:000001B8  0F01F8            swapgs
+# CHECK-NEXT:000001BB  0F31              rdtsc
+# CHECK-NEXT:000001BD  90                nop
+# CHECK-NEXT:000001BE  6690              xchg ax,ax
+# CHECK-NEXT:000001C0  0F1F440000        nop dword [rax+rax+0x0]
+# CHECK-NEXT:000001C5  660F1F8400000000  nop word [rax+rax+0x0]
+# CHECK-NEXT:         -00
+# CHECK-NEXT:000001CE  48A5              movsq
+# CHECK-NEXT:000001D0  AB                stosd
+# CHECK-NEXT:000001D1  66AD              lodsw
+# CHECK-NEXT:000001D3  AE                scasb
+# CHECK-NOT:{{.}}

@@ -1,0 +1,52 @@
+## Command-line options shared with NDISASM: origin, header skip, skip
+## ranges, sync points, -u, input from stdin and the error messages.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# HEX:EB02909090B801000000E80500000090909090C3CD80
+
+# RUN: llvm-ndisasm -b32 -o 0x100 %t.bin | FileCheck %s --check-prefix=ORG --match-full-lines --strict-whitespace
+# ORG:00000100  EB02              jmp short 0x104
+# ORG-NEXT:00000102  90                nop
+# ORG:0000010A  E805000000        call 0x114
+# ORG:00000114  CD80              int 0x80
+
+## -e skips a header: offsets start at zero after it.
+# RUN: llvm-ndisasm -b32 -e 4 %t.bin | FileCheck %s --check-prefix=HDR --match-full-lines --strict-whitespace
+# HDR:00000000  90                nop
+# HDR-NEXT:00000001  B801000000        mov eax,0x1
+
+# RUN: llvm-ndisasm -b32 -k 2,3 %t.bin | FileCheck %s --check-prefix=SKIP --match-full-lines --strict-whitespace
+# SKIP:00000000  EB02              jmp short 0x4
+# SKIP-NEXT:00000002  skipping 0x3 bytes
+# SKIP-NEXT:00000005  B801000000        mov eax,0x1
+
+# RUN: llvm-ndisasm -b32 -s 6 %t.bin | FileCheck %s --check-prefix=SYNC --match-full-lines --strict-whitespace
+# SYNC:00000004  90                nop
+# SYNC-NEXT:00000005  B8                db 0xb8
+# SYNC-NEXT:00000006  0100              add [eax],eax
+
+## -u doubles the default 16-bit mode; -uu selects 64-bit mode.
+# RUN: llvm-ndisasm -u - < %t.bin | FileCheck %s --check-prefix=U32 --match-full-lines --strict-whitespace
+# U32:00000005  B801000000        mov eax,0x1
+# RUN: llvm-ndisasm %t.bin | FileCheck %s --check-prefix=U16 --match-full-lines --strict-whitespace
+# U16:00000005  B80100            mov ax,0x1
+
+## -a follows branch targets, so the bytes a jump skips do not hide the
+## instruction it lands on.
+# RUN: %python %S/Inputs/hex2bin.py %S/Inputs/autosync.hex %t2.bin
+# RUN: llvm-ndisasm -b32 -a %t2.bin | FileCheck %s --check-prefix=AUTO --match-full-lines --strict-whitespace
+# AUTO:00000000  EB01              jmp short 0x3
+# AUTO-NEXT:00000002  B8                db 0xb8
+# AUTO-NEXT:00000003  90                nop
+
+# RUN: llvm-ndisasm -b 33 %t.bin 2>&1 | FileCheck %s --check-prefix=BITS
+# BITS: llvm-ndisasm: argument to `-b' should be 16, 32 or 64
+# RUN: not llvm-ndisasm -x %t.bin 2>&1 | FileCheck %s --check-prefix=OPT
+# OPT: llvm-ndisasm: unrecognised option `-x'
+# RUN: not llvm-ndisasm %t.bin %t.bin 2>&1 | FileCheck %s --check-prefix=TWO
+# TWO: llvm-ndisasm: more than one filename specified
+# RUN: not llvm-ndisasm %t.missing 2>&1 | FileCheck %s --check-prefix=OPEN
+# OPEN: llvm-ndisasm: unable to open `{{.*}}missing':
+
+# RUN: llvm-ndisasm -h 2>&1 | FileCheck %s --check-prefix=HELP
+# HELP: usage: llvm-ndisasm

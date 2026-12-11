@@ -17,6 +17,11 @@ if(NOT LLVM_USE_INTEL_JITEVENTS )
   set(LLVM_TOOL_LLVM_JITLISTENER_BUILD Off)
 endif()
 
+# llvm-ndisasm reads the X86 target's instruction flags directly.
+if(NOT "X86" IN_LIST LLVM_TARGETS_TO_BUILD)
+  set(LLVM_TOOL_LLVM_NDISASM_BUILD Off)
+endif()
+
 if(CYGWIN OR NOT LLVM_ENABLE_PIC)
   set(LLVM_TOOL_LTO_BUILD Off)
 endif()
