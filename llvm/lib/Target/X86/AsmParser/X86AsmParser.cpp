@@ -129,6 +129,10 @@ class X86AsmParser : public MCTargetAsmParser {
   unsigned NasmAddressSize = 0;
   // NASM "jmp short" / "jcc short": keep the 2-byte form, never relax.
   bool NasmShortBranch = false;
+  // NASM far "jmp/call seg:off" or "jmp/call far [mem]": the operand size
+  // of the far pointer (16, 32 or 64), or 0 for the mode's default; -1 when
+  // the instruction is not far.
+  int NasmFarSize = -1;
   // NASM "mov r64, dword imm": keep the sign-extended imm32 form.
   bool NasmDwordImm = false;
   // NASM "mov r64, strict qword imm": keep the 10-byte MOV64ri form.
@@ -3666,7 +3670,9 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       if (isNasmBranch(Name))
         ForcedDispEncoding = DispEncoding_Disp32;
     } else if (L == "far") {
-      return TokError("far jumps and calls are not supported");
+      if (!Name.equals_insensitive("jmp") && !Name.equals_insensitive("call"))
+        return TokError("FAR is only valid on JMP and CALL");
+      NasmFarSize = 0;
     } else if (L == "to") {
       To = true;
     } else {
@@ -3694,6 +3700,15 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   if (getTok().is(AsmToken::LBrac)) {
     if (parseNasmMemory(Operands, Name, Size, Start))
       return true;
+    if (NasmFarSize >= 0) {
+      // "jmp far dword [bx]": the size is that of the offset part.
+      if (Size && Size != 16 && Size != 32 && Size != 64)
+        return Error(Start, "invalid operand sizes for instruction");
+      if (Size == 64 && !is64BitMode())
+        return Error(Start, "instruction not supported in " +
+                                Twine(is32BitMode() ? 32 : 16) + "-bit mode");
+      NasmFarSize = Size;
+    }
     FixMovsx();
     return false;
   }
@@ -3753,6 +3768,29 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   SMLoc End;
   if (Parser.parseExpression(Val, End))
     return true;
+  bool FarName = Name.equals_insensitive("jmp") || Name.equals_insensitive("call");
+  if (FarName && Operands.size() == 1 && getTok().is(AsmToken::Colon)) {
+    // "jmp seg:off": a direct far jump or call.
+    Lex();
+    const MCExpr *Off;
+    SMLoc OffEnd;
+    if (Parser.parseExpression(Off, OffEnd))
+      return true;
+    if (is64BitMode())
+      return Error(Start, "instruction not supported in 64-bit mode");
+    // NASM has no "jmp far seg:off"; the segment already makes it far.
+    if (NasmFarSize >= 0)
+      return Error(Start, "mismatch in operand sizes");
+    if (Size && Size != 16 && Size != 32)
+      return Error(Start, "invalid operand sizes for instruction");
+    NasmFarSize = Size;
+    Operands.push_back(X86Operand::CreateImm(Val, Start, End));
+    Operands.push_back(X86Operand::CreateImm(Off, Start, OffEnd));
+    return false;
+  }
+  if (NasmFarSize >= 0)
+    return Error(Start, "output format does not support segment base "
+                        "references");
   if (isNasmBranch(Name)) {
     // As in NASM 3, a size on a branch target is the operand size of the
     // branch, like O16/O32: BYTE means SHORT, and the mode's own size (DWORD
@@ -4322,6 +4360,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmPushSize = 0;
   NasmAddressSize = 0;
   NasmShortBranch = false;
+  NasmFarSize = -1;
   NasmDwordImm = false;
   NasmStrictQword = false;
   NasmOpSize = Parser.takeNasmOpSize();
@@ -6306,6 +6345,42 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   FeatureBitset ErrorInfoMissingFeatures;
   FeatureBitset MissingFeatures;
   StringRef Base = (static_cast<X86Operand &>(*Operands[0])).getToken();
+
+  // NASM far jumps and calls only have AT&T-variant patterns (ljmp/lcall
+  // with a size suffix); match them there.
+  if (NasmFarSize >= 0) {
+    unsigned W = NasmFarSize ? NasmFarSize
+                 : NasmOpSize ? NasmOpSize
+                 : is64BitMode() ? 64
+                 : is16BitMode() ? 16
+                                 : 32;
+    if (W == 64 && !is64BitMode())
+      return Error(IDLoc, "instruction not supported in " +
+                              Twine(is32BitMode() ? 32 : 16) + "-bit mode");
+    NasmOpSize = 0;
+    std::string Far = (Mnemonic.equals_insensitive("call") ? "lcall" : "ljmp");
+    Far += W == 16 ? 'w' : W == 32 ? 'l' : 'q';
+    Op.setTokenValue(Far);
+    // The AT&T patterns of the memory forms spell the operand "*mem".
+    bool MemForm = Operands.size() == 2 &&
+                   static_cast<X86Operand &>(*Operands[1]).isMem();
+    if (MemForm)
+      Operands.insert(Operands.begin() + 1,
+                      X86Operand::CreateToken("*", IDLoc));
+    unsigned R = MatchInstruction(Operands, Inst, ErrorInfo, MissingFeatures,
+                                  MatchingInlineAsm, /*isParsingIntelSyntax=*/
+                                  false);
+    if (MemForm)
+      Operands.erase(Operands.begin() + 1);
+    Op.setTokenValue(Base);
+    if (R != Match_Success)
+      return Error(IDLoc, "invalid combination of opcode and operands");
+    Inst.setLoc(IDLoc);
+    if (!MatchingInlineAsm)
+      emitInstruction(Inst, Operands, Out);
+    Opcode = Inst.getOpcode();
+    return false;
+  }
 
   // If unsized push has immediate operand we should default the default pointer
   // size for the size.

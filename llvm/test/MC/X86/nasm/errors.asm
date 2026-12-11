@@ -12,8 +12,8 @@ section .text
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: invalid effective address
   mov eax, [rax*16]
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: invalid effective address: impossible scale
-  jmp far [rax]
-; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: far jumps and calls are not supported
+  jmp far byte [rax]
+; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: invalid operand sizes for instruction
   dd 7%3
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:1: error: `%3': not in a macro call
   do 1
