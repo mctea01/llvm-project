@@ -130,6 +130,8 @@ class X86AsmParser : public MCTargetAsmParser {
   bool NasmShortBranch = false;
   // NASM "mov r64, dword imm": keep the sign-extended imm32 form.
   bool NasmDwordImm = false;
+  // NASM "mov r64, strict qword imm": keep the 10-byte MOV64ri form.
+  bool NasmStrictQword = false;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -1300,6 +1302,9 @@ private:
   };
   bool parseNasmAddressTerm(bool Negate, SmallVectorImpl<NasmEARegister> &Regs,
                             const MCExpr *&Disp, SMLoc &End);
+  bool parseNasmAddressSum(SmallVectorImpl<NasmEARegister> &Regs,
+                           const MCExpr *&Disp, SMLoc &End);
+  bool isNasmRegisterGroup();
   bool parseCFlagsOp(OperandVector &Operands);
   bool ParseIntelNamedOperator(StringRef Name, IntelExprStateMachine &SM,
                                bool &ParseError, SMLoc &End);
@@ -3161,14 +3166,34 @@ bool X86AsmParser::parseNasmAddressTerm(bool Negate,
   AsmToken::TokenKind Op = AsmToken::Star;
   bool Signed = false;
   bool First = true;
+  bool HasGroup = false;
+  SmallVector<NasmEARegister, 4> GroupRegs;
+  const MCExpr *GroupDisp = nullptr;
   StringRef Err;
   while (true) {
     SMLoc Loc = getTok().getLoc();
     MCRegister R;
     SMLoc RS, RE;
-    if (getTok().is(AsmToken::Identifier) &&
-        !ParseRegister(R, RS, RE, /*RestoreOnFailure=*/true)) {
-      if (Reg)
+    if (getTok().is(AsmToken::LParen) && isNasmRegisterGroup()) {
+      // "(rcx*4)": a parenthesized sum with registers, scaled as a whole.
+      if (Reg || HasGroup)
+        return Error(Loc, "invalid effective address: two registers "
+                          "multiplied");
+      if (!First && Op != AsmToken::Star)
+        return Error(Loc, "invalid effective address: register in a "
+                          "division");
+      Lex(); // '('
+      if (parseNasmAddressSum(GroupRegs, GroupDisp, End))
+        return true;
+      if (getTok().isNot(AsmToken::RParen))
+        return TokError("expected `)'");
+      End = getTok().getEndLoc();
+      Lex();
+      HasGroup = true;
+      RegLoc = Loc;
+    } else if (getTok().is(AsmToken::Identifier) &&
+               !ParseRegister(R, RS, RE, /*RestoreOnFailure=*/true)) {
+      if (Reg || HasGroup)
         return Error(Loc, "invalid effective address: two registers "
                           "multiplied");
       if (!First && Op != AsmToken::Star)
@@ -3184,12 +3209,12 @@ bool X86AsmParser::parseNasmAddressTerm(bool Negate,
       if (Parser.parsePrimaryExpr(F, End, nullptr))
         return true;
       if (!Val) {
-        if (Reg && Op != AsmToken::Star)
+        if ((Reg || HasGroup) && Op != AsmToken::Star)
           return Error(Loc, "invalid effective address: register in a "
                             "division");
         Val = F;
       } else {
-        if (Reg && Op != AsmToken::Star)
+        if ((Reg || HasGroup) && Op != AsmToken::Star)
           return Error(Loc, "invalid effective address: register in a "
                             "division");
         Val = foldNasmMul(Val, F, Op, Signed, Ctx, Asm, Err);
@@ -3206,7 +3231,40 @@ bool X86AsmParser::parseNasmAddressTerm(bool Negate,
     Lex();
   }
 
-  if (Reg) {
+  if (HasGroup) {
+    int64_t Mul = 1;
+    if (Val && !Val->evaluateAsAbsolute(Mul, Asm))
+      return Error(RegLoc, "invalid effective address: scale is not a "
+                           "constant");
+    if (Negate)
+      Mul = -Mul;
+    for (const NasmEARegister &G : GroupRegs) {
+      int64_t Scale = G.Scale * Mul;
+      bool Explicit = G.ExplicitScale || Val != nullptr;
+      auto It = find_if(
+          Regs, [&](const NasmEARegister &P) { return P.Reg == G.Reg; });
+      if (It != Regs.end()) {
+        It->Scale += Scale;
+        It->ExplicitScale |= Explicit;
+      } else {
+        Regs.push_back({G.Reg, Scale, Explicit});
+      }
+    }
+    if (!GroupDisp)
+      return false;
+    // The group's displacement times the factor joins the term's sum.
+    int64_t A;
+    if (GroupDisp->evaluateAsAbsolute(A, Asm)) {
+      Val = MCConstantExpr::create(int64_t(uint64_t(A) * uint64_t(Mul)), Ctx);
+      Negate = false;
+    } else {
+      int64_t M = Mul < 0 ? -Mul : Mul;
+      Val = M == 1 ? GroupDisp
+                   : MCBinaryExpr::createMul(
+                         GroupDisp, MCConstantExpr::create(M, Ctx), Ctx);
+      Negate = Mul < 0;
+    }
+  } else if (Reg) {
     int64_t Scale = 1;
     if (Val && !Val->evaluateAsAbsolute(Scale, Asm))
       return Error(RegLoc, "invalid effective address: scale is not a "
@@ -3241,6 +3299,50 @@ bool X86AsmParser::parseNasmAddressTerm(bool Negate,
   }
   Disp = Negate ? MCBinaryExpr::createSub(Disp, Val, Ctx)
                 : MCBinaryExpr::createAdd(Disp, Val, Ctx);
+  return false;
+}
+
+// Parse "term +/- term ..." of an effective address.
+bool X86AsmParser::parseNasmAddressSum(SmallVectorImpl<NasmEARegister> &Regs,
+                                       const MCExpr *&Disp, SMLoc &End) {
+  bool Negate = false;
+  if (getTok().is(AsmToken::Plus)) {
+    Lex();
+  } else if (getTok().is(AsmToken::Minus)) {
+    Negate = true;
+    Lex();
+  }
+  while (true) {
+    if (parseNasmAddressTerm(Negate, Regs, Disp, End))
+      return true;
+    if (getTok().is(AsmToken::Plus))
+      Negate = false;
+    else if (getTok().is(AsmToken::Minus))
+      Negate = true;
+    else
+      return false;
+    Lex();
+  }
+}
+
+// Whether the parenthesized group at the current '(' names a register, in
+// which case it is part of the address rather than a plain expression.
+bool X86AsmParser::isNasmRegisterGroup() {
+  AsmToken Buf[64];
+  size_t N = getLexer().peekTokens(Buf);
+  int Depth = 1;
+  for (size_t I = 0; I < N && Depth > 0; ++I) {
+    const AsmToken &T = Buf[I];
+    if (T.is(AsmToken::LParen))
+      ++Depth;
+    else if (T.is(AsmToken::RParen))
+      --Depth;
+    else if (T.is(AsmToken::EndOfStatement) || T.is(AsmToken::RBrac))
+      return false;
+    else if (T.is(AsmToken::Identifier) &&
+             MatchRegisterName(T.getIdentifier().lower()))
+      return true;
+  }
   return false;
 }
 
@@ -3301,24 +3403,8 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   SmallVector<NasmEARegister, 4> Regs;
   const MCExpr *Disp = nullptr;
   SMLoc End;
-  bool Negate = false;
-  if (getTok().is(AsmToken::Plus)) {
-    Lex();
-  } else if (getTok().is(AsmToken::Minus)) {
-    Negate = true;
-    Lex();
-  }
-  while (true) {
-    if (parseNasmAddressTerm(Negate, Regs, Disp, End))
-      return true;
-    if (getTok().is(AsmToken::Plus))
-      Negate = false;
-    else if (getTok().is(AsmToken::Minus))
-      Negate = true;
-    else
-      break;
-    Lex();
-  }
+  if (parseNasmAddressSum(Regs, Disp, End))
+    return true;
   if (getTok().isNot(AsmToken::RBrac))
     return TokError("expected `]' at end of memory reference");
   End = getTok().getEndLoc();
@@ -3606,6 +3692,7 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   // replaces the sign-extended imm8 form the matcher picks.
   if (Strict && Size > 8)
     ForcedLongImmediate = true;
+  NasmStrictQword = Strict && Size == 64;
   Operands.push_back(X86Operand::CreateImm(Val, Start, End));
   return false;
 }
@@ -4066,6 +4153,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmAddressSize = 0;
   NasmShortBranch = false;
   NasmDwordImm = false;
+  NasmStrictQword = false;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4663,7 +4751,12 @@ static bool convertSSEToAVX(MCInst &Inst) {
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
   // NASM gives "mov r64, symbol" a full 64-bit immediate, and turns
   // "mov r64, imm" with an unsigned 32-bit imm into "mov r32, imm".
-  if (getParser().isParsingNasm() && !NasmDwordImm &&
+  if (getParser().isParsingNasm() && NasmStrictQword &&
+      Inst.getOpcode() == X86::MOV64ri32) {
+    Inst.setOpcode(X86::MOV64ri);
+    return true;
+  }
+  if (getParser().isParsingNasm() && !NasmDwordImm && !NasmStrictQword &&
       (Inst.getOpcode() == X86::MOV64ri32 ||
        Inst.getOpcode() == X86::MOV64ri)) {
     const MCOperand &Op = Inst.getOperand(1);
