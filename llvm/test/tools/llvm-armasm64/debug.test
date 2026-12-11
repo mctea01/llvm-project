@@ -1,0 +1,16 @@
+## -g writes DWARF line information that points at the armasm sources,
+## including lines that come from an included file.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/include.asm -o inc.obj
+# RUN: llvm-dwarfdump --debug-line inc.obj | FileCheck %s
+
+# CHECK:      file_names[  1]:
+# CHECK-NEXT:   name: "{{.*}}include.asm"
+# CHECK:      file_names[  2]:
+# CHECK-NEXT:   name: "defs.inc"
+# CHECK:      Address Line Column File
+# CHECK:      0x0000000000000000 6 0 1
+# CHECK-NEXT: 0x0000000000000004 10 0 1
+# CHECK-NEXT: 0x0000000000000008 4 0 2
+# CHECK-NEXT: 0x000000000000000c 14 0 1

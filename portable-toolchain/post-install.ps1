@@ -6,7 +6,8 @@
 #     LLVM install already provides are never overwritten.
 #  2. copy the MSVC runtime DLLs the toolchain itself needs (/MD build) into bin
 #  3. install the MSVC tool names (cl, link, lib, ml, ml64, rc, cvtres, mt,
-#     undname, nmake, dumpbin, editbin) as hardlinks to llvm-msvc-shim, which
+#     undname, nmake, dumpbin, editbin, armasm64) as hardlinks to
+#     llvm-msvc-shim, which
 #     runs the real Microsoft tool inside a Visual Studio developer
 #     environment and the LLVM tool otherwise (LLVM_MSVC_TOOLS=auto|llvm|msvc)
 #  4. replace identical copies of executables (clang++, clang-cl, as, windres,
@@ -85,6 +86,7 @@ if (-not $SkipMsvcAliases) {
         "nmake.exe"   = "llvm-nmake.exe"
         "dumpbin.exe" = "llvm-dumpbin.exe"
         "editbin.exe" = "llvm-editbin.exe"
+        "armasm64.exe" = "llvm-armasm64.exe"
     }
     if (-not (Test-Path $shim)) {
         Write-Warning "Missing $shim, MSVC tool names not created"

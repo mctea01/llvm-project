@@ -1,0 +1,1957 @@
+//===- ArmasmTranslator.cpp - armasm64 source to MC assembly --------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "ArmasmTranslator.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/StringSet.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include <memory>
+#include <optional>
+#include <set>
+
+using namespace llvm;
+using namespace llvm::armasm;
+
+namespace {
+
+struct Loc {
+  unsigned File = 0;
+  unsigned Line = 0;
+};
+
+struct SrcLine {
+  std::string Text;
+  Loc L;
+};
+
+struct Value {
+  enum KindTy { Int, Bool, Str } Kind = Int;
+  int64_t I = 0;
+  bool B = false;
+  std::string S;
+  static Value mkInt(int64_t V) {
+    Value R;
+    R.Kind = Int;
+    R.I = V;
+    return R;
+  }
+  static Value mkBool(bool V) {
+    Value R;
+    R.Kind = Bool;
+    R.B = V;
+    return R;
+  }
+  static Value mkStr(std::string V) {
+    Value R;
+    R.Kind = Str;
+    R.S = std::move(V);
+    return R;
+  }
+};
+
+struct Macro {
+  std::string Name;
+  std::string LabelParam; // without '$'
+  std::vector<std::string> Params;
+  std::vector<std::optional<std::string>> Defaults;
+  std::vector<SrcLine> Body;
+};
+
+struct MacroCtx {
+  const Macro *M = nullptr;
+  StringMap<std::string> Args;
+  StringMap<Value> Locals;
+};
+
+enum class Flow { Normal, End, MExit, Abort };
+
+// Expression tree for armasm expressions.
+struct Expr {
+  enum KindTy { Num, Str, Sym, LocalRef, Here, Un, Bin } Kind = Num;
+  int64_t N = 0;
+  std::string S; // symbol, string, operator or local label reference
+  std::unique_ptr<Expr> A, B;
+};
+
+bool isIdentStart(char C) { return isAlpha(C) || C == '_'; }
+bool isIdentChar(char C) { return isAlnum(C) || C == '_'; }
+
+std::string upper(StringRef S) { return S.upper(); }
+
+// Quote a symbol name for the MC parser when needed.
+std::string quoteSym(StringRef Name) {
+  bool Plain = !Name.empty() && !isDigit(Name[0]);
+  for (char C : Name)
+    if (!isAlnum(C) && C != '_' && C != '.' && C != '$')
+      Plain = false;
+  if (Plain)
+    return Name.str();
+  std::string R = "\"";
+  for (char C : Name) {
+    if (C == '"' || C == '\\')
+      R += '\\';
+    R += C;
+  }
+  return R + "\"";
+}
+
+// Split on top-level commas, honoring strings, |symbols| and brackets.
+std::vector<std::string> splitCommas(StringRef S) {
+  std::vector<std::string> Out;
+  int Depth = 0;
+  size_t Start = 0;
+  for (size_t I = 0; I < S.size(); ++I) {
+    char C = S[I];
+    if (C == '"') {
+      for (++I; I < S.size(); ++I) {
+        if (S[I] == '"') {
+          if (I + 1 < S.size() && S[I + 1] == '"') {
+            ++I;
+            continue;
+          }
+          break;
+        }
+      }
+    } else if (C == '\'' && I + 2 < S.size() && S[I + 2] == '\'') {
+      I += 2;
+    } else if (C == '|' && I + 1 < S.size()) {
+      size_t E = S.find('|', I + 1);
+      // Only a symbol if nothing but name characters sit between the bars.
+      if (E != StringRef::npos &&
+          S.substr(I + 1, E - I - 1).find_first_of(" \t,") == StringRef::npos)
+        I = E;
+    } else if (C == '(' || C == '[' || C == '{') {
+      ++Depth;
+    } else if (C == ')' || C == ']' || C == '}') {
+      --Depth;
+    } else if (C == ',' && Depth <= 0) {
+      Out.push_back(S.substr(Start, I - Start).trim().str());
+      Start = I + 1;
+    }
+  }
+  StringRef Last = S.substr(Start).trim();
+  if (!Last.empty() || !Out.empty())
+    Out.push_back(Last.str());
+  return Out;
+}
+
+// Operators written :NAME: and their meaning.
+struct NamedOp {
+  const char *Name;
+  bool Unary;
+  int Prec;        // binary precedence
+  const char *Gas; // GNU operator, or null if only evaluable here
+};
+
+const NamedOp NamedOps[] = {
+    {"MOD", false, 7, "%"},          {"LEFT", false, 6, nullptr},
+    {"RIGHT", false, 6, nullptr},    {"CC", false, 6, nullptr},
+    {"SHL", false, 5, "<<"},         {"SHR", false, 5, ">>"},
+    {"ROL", false, 5, nullptr},      {"ROR", false, 5, nullptr},
+    {"AND", false, 4, "&"},          {"OR", false, 4, "|"},
+    {"EOR", false, 4, "^"},          {"LAND", false, 2, "&&"},
+    {"LOR", false, 2, "||"},         {"LEOR", false, 2, nullptr},
+    {"NOT", true, 0, "~"},           {"LNOT", true, 0, "!"},
+    {"DEF", true, 0, nullptr},       {"LEN", true, 0, nullptr},
+    {"CHR", true, 0, nullptr},       {"STR", true, 0, nullptr},
+    {"UPPERCASE", true, 0, nullptr}, {"LOWERCASE", true, 0, nullptr},
+};
+
+const NamedOp *findNamedOp(StringRef Name) {
+  for (const NamedOp &O : NamedOps)
+    if (Name.equals_insensitive(O.Name))
+      return &O;
+  return nullptr;
+}
+
+// Parse ":NAME:" at S[I]; returns the operator name length including colons.
+size_t matchNamedOp(StringRef S, size_t I, const NamedOp *&Op) {
+  if (I >= S.size() || S[I] != ':')
+    return 0;
+  size_t J = I + 1;
+  while (J < S.size() && isAlpha(S[J]))
+    ++J;
+  if (J == I + 1 || J >= S.size() || S[J] != ':')
+    return 0;
+  Op = findNamedOp(S.substr(I + 1, J - I - 1));
+  return Op ? J - I + 1 : 0;
+}
+
+} // namespace
+
+struct Translator::Impl {
+  TranslatorOptions Opts;
+  DiagFn Report;
+
+  std::vector<std::string> Files;
+  std::vector<std::vector<std::string>> FileLines;
+  std::string Out;
+  unsigned OutFile = ~0u, OutNext = 0;
+  unsigned Errors = 0;
+
+  StringMap<Value> Globals;
+  std::vector<MacroCtx *> MacroStack;
+  StringMap<Macro> Macros;
+  StringMap<int64_t> Consts;
+  StringSet<> KnownSyms;
+  StringSet<> UsedNames; // names written to the output as symbols
+  StringSet<> OpenedAreas;
+  std::set<unsigned> LocalLabels;
+  int64_t MapCounter = 0;
+  unsigned IncludeDepth = 0;
+
+  Loc Cur; // location of the statement being processed
+
+  Impl(TranslatorOptions O, DiagFn R) : Opts(std::move(O)), Report(R) {}
+
+  // ---- diagnostics -------------------------------------------------------
+
+  void diag(Diagnostic::Kind K, Loc L, const Twine &Msg) {
+    Diagnostic D;
+    D.K = K;
+    if (L.File < Files.size())
+      D.File = Files[L.File];
+    D.Line = L.Line;
+    D.Message = Msg.str();
+    if (K == Diagnostic::Error)
+      ++Errors;
+    Report(D);
+  }
+  void error(const Twine &Msg) { diag(Diagnostic::Error, Cur, Msg); }
+  void warning(const Twine &Msg) { diag(Diagnostic::Warning, Cur, Msg); }
+
+  // ---- output ------------------------------------------------------------
+
+  void emit(const Twine &Text) {
+    if (Cur.File != OutFile || Cur.Line != OutNext) {
+      Out += "# " + std::to_string(Cur.Line) + " \"" + Files[Cur.File] + "\"\n";
+      OutFile = Cur.File;
+    }
+    Out += Text.str();
+    Out += '\n';
+    OutNext = Cur.Line + 1;
+  }
+
+  void emitLabel(StringRef Label) {
+    if (Label.empty())
+      return;
+    if (isDigit(Label[0])) {
+      size_t E = 0;
+      while (E < Label.size() && isDigit(Label[E]))
+        ++E;
+      unsigned N = 0;
+      Label.substr(0, E).getAsInteger(10, N);
+      LocalLabels.insert(N);
+      emit(Label.substr(0, E) + ":");
+      return;
+    }
+    KnownSyms.insert(Label);
+    emit(quoteSym(Label) + ":");
+  }
+
+  // ---- files -------------------------------------------------------------
+
+  unsigned addFile(StringRef Name, StringRef Contents) {
+    Files.push_back(Name.str());
+    std::vector<std::string> Lines;
+    if (Contents.starts_with("\xEF\xBB\xBF"))
+      Contents = Contents.drop_front(3);
+    SmallVector<StringRef, 0> Parts;
+    Contents.split(Parts, '\n');
+    if (!Parts.empty() && Parts.back().empty())
+      Parts.pop_back();
+    for (StringRef P : Parts)
+      Lines.push_back(P.rtrim("\r").str());
+    FileLines.push_back(std::move(Lines));
+    return Files.size() - 1;
+  }
+
+  std::vector<SrcLine> linesOf(unsigned F) {
+    std::vector<SrcLine> R;
+    for (unsigned I = 0; I < FileLines[F].size(); ++I)
+      R.push_back({FileLines[F][I], Loc{F, I + 1}});
+    return R;
+  }
+
+  std::optional<std::string> resolveFile(StringRef Name) {
+    if (sys::path::is_absolute(Name))
+      return sys::fs::exists(Name) ? std::optional<std::string>(Name.str())
+                                   : std::nullopt;
+    SmallVector<std::string, 8> Dirs;
+    if (Cur.File < Files.size())
+      Dirs.push_back(sys::path::parent_path(Files[Cur.File]).str());
+    for (const std::string &D : Opts.IncludeDirs)
+      Dirs.push_back(D);
+    Dirs.push_back("");
+    for (const std::string &D : Dirs) {
+      SmallString<256> P(D);
+      sys::path::append(P, Name);
+      if (sys::fs::is_regular_file(P))
+        return std::string(P);
+    }
+    return std::nullopt;
+  }
+
+  // ---- variables ---------------------------------------------------------
+
+  Value *findVar(StringRef Name) {
+    if (!MacroStack.empty()) {
+      auto It = MacroStack.back()->Locals.find(Name);
+      if (It != MacroStack.back()->Locals.end())
+        return &It->second;
+    }
+    auto It = Globals.find(Name);
+    return It == Globals.end() ? nullptr : &It->second;
+  }
+
+  static std::string valueText(const Value &V) {
+    switch (V.Kind) {
+    case Value::Int:
+      return std::to_string(V.I);
+    case Value::Bool:
+      return V.B ? "{TRUE}" : "{FALSE}";
+    case Value::Str:
+      return V.S;
+    }
+    return "";
+  }
+
+  // Replace $name and $name. with macro arguments and variable values.
+  std::string substitute(StringRef S) {
+    if (S.find('$') == StringRef::npos)
+      return S.str();
+    std::string R;
+    for (size_t I = 0; I < S.size(); ++I) {
+      if (S[I] != '$') {
+        R += S[I];
+        continue;
+      }
+      if (I + 1 < S.size() && S[I + 1] == '$') {
+        R += '$';
+        ++I;
+        continue;
+      }
+      size_t J = I + 1;
+      while (J < S.size() && isIdentChar(S[J]))
+        ++J;
+      StringRef Name = S.substr(I + 1, J - I - 1);
+      std::optional<std::string> Rep;
+      if (!Name.empty()) {
+        if (!MacroStack.empty()) {
+          auto It = MacroStack.back()->Args.find(Name);
+          if (It != MacroStack.back()->Args.end())
+            Rep = It->second;
+        }
+        if (!Rep)
+          if (Value *V = findVar(Name))
+            Rep = valueText(*V);
+      }
+      if (!Rep) {
+        R += '$';
+        continue;
+      }
+      R += *Rep;
+      if (J < S.size() && S[J] == '.')
+        ++J;
+      I = J - 1;
+    }
+    return R;
+  }
+
+  // ---- lexical helpers ---------------------------------------------------
+
+  static StringRef stripComment(StringRef S) {
+    for (size_t I = 0; I < S.size(); ++I) {
+      char C = S[I];
+      if (C == '"') {
+        for (++I; I < S.size(); ++I)
+          if (S[I] == '"') {
+            if (I + 1 < S.size() && S[I + 1] == '"') {
+              ++I;
+              continue;
+            }
+            break;
+          }
+      } else if (C == '\'' && I + 2 < S.size() && S[I + 2] == '\'') {
+        I += 2;
+      } else if (C == ';') {
+        return S.substr(0, I);
+      }
+    }
+    return S;
+  }
+
+  struct Stmt {
+    std::string Label, Op, Rest;
+  };
+
+  static Stmt split(StringRef S) {
+    Stmt R;
+    S = S.rtrim();
+    size_t I = 0;
+    auto readField = [&]() {
+      size_t B = I;
+      if (I < S.size() && S[I] == '|') {
+        size_t E = S.find('|', I + 1);
+        I = E == StringRef::npos ? S.size() : E + 1;
+      }
+      while (I < S.size() && !isSpace(S[I]))
+        ++I;
+      return S.substr(B, I - B);
+    };
+    if (!S.empty() && !isSpace(S[0])) {
+      StringRef L = readField();
+      if (L.size() >= 2 && L.front() == '|' && L.back() == '|')
+        L = L.drop_front().drop_back();
+      R.Label = L.str();
+    }
+    while (I < S.size() && isSpace(S[I]))
+      ++I;
+    R.Op = readField().str();
+    R.Rest = S.substr(I).trim().str();
+    return R;
+  }
+
+  static int64_t parseNumber(StringRef T, bool &Ok) {
+    Ok = true;
+    uint64_t V = 0;
+    if (T.starts_with_insensitive("0x")) {
+      Ok = !T.drop_front(2).getAsInteger(16, V);
+    } else if (T.starts_with_insensitive("0b")) {
+      Ok = !T.drop_front(2).getAsInteger(2, V);
+    } else if (size_t U = T.find('_'); U != StringRef::npos) {
+      unsigned Base = 0;
+      Ok = !T.substr(0, U).getAsInteger(10, Base) && Base >= 2 && Base <= 9 &&
+           !T.substr(U + 1).getAsInteger(Base, V);
+    } else {
+      Ok = !T.getAsInteger(10, V);
+    }
+    return static_cast<int64_t>(V);
+  }
+
+  // ---- expressions -------------------------------------------------------
+
+  struct ExprParser {
+    Impl &T;
+    StringRef S;
+    size_t I = 0;
+    std::string Err;
+
+    ExprParser(Impl &T, StringRef S) : T(T), S(S) {}
+
+    void skip() {
+      while (I < S.size() && isSpace(S[I]))
+        ++I;
+    }
+    bool fail(const Twine &M) {
+      if (Err.empty())
+        Err = M.str();
+      return false;
+    }
+
+    std::unique_ptr<Expr> parse() {
+      auto E = parseBin(0);
+      skip();
+      if (E && I != S.size()) {
+        fail("unexpected '" + S.substr(I).str() + "' in expression");
+        return nullptr;
+      }
+      return E;
+    }
+
+    // Returns the operator text and precedence of a binary operator at I.
+    bool peekBinary(std::string &Op, int &Prec, size_t &Len) {
+      skip();
+      if (I >= S.size())
+        return false;
+      const NamedOp *N = nullptr;
+      if (size_t L = matchNamedOp(S, I, N)) {
+        if (N->Unary)
+          return false;
+        Op = upper(N->Name);
+        Prec = N->Prec;
+        Len = L;
+        return true;
+      }
+      static const struct {
+        const char *T;
+        int P;
+      } Ops[] = {{"<<", 5}, {">>", 5}, {"<=", 3}, {">=", 3}, {"<>", 3},
+                 {"/=", 3}, {"!=", 3}, {"==", 3}, {"&&", 2}, {"||", 2},
+                 {"*", 7},  {"/", 7},  {"%", 7},  {"+", 4},  {"-", 4},
+                 {"&", 4},  {"|", 4},  {"^", 4},  {"=", 3},  {"<", 3},
+                 {">", 3}};
+      for (auto &O : Ops) {
+        if (S.substr(I).starts_with(O.T)) {
+          Op = O.T;
+          Prec = O.P;
+          Len = strlen(O.T);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    std::unique_ptr<Expr> parseBin(int MinPrec) {
+      auto L = parseUnary();
+      if (!L)
+        return nullptr;
+      while (true) {
+        std::string Op;
+        int Prec;
+        size_t Len;
+        if (!peekBinary(Op, Prec, Len) || Prec < MinPrec)
+          break;
+        I += Len;
+        auto R = parseBin(Prec + 1);
+        if (!R)
+          return nullptr;
+        auto N = std::make_unique<Expr>();
+        N->Kind = Expr::Bin;
+        N->S = Op;
+        N->A = std::move(L);
+        N->B = std::move(R);
+        L = std::move(N);
+      }
+      return L;
+    }
+
+    std::unique_ptr<Expr> mkUn(StringRef Op, std::unique_ptr<Expr> A) {
+      auto N = std::make_unique<Expr>();
+      N->Kind = Expr::Un;
+      N->S = Op.str();
+      N->A = std::move(A);
+      return N;
+    }
+
+    std::unique_ptr<Expr> parseUnary() {
+      skip();
+      if (I >= S.size()) {
+        fail("expression expected");
+        return nullptr;
+      }
+      char C = S[I];
+      const NamedOp *N = nullptr;
+      if (size_t L = matchNamedOp(S, I, N)) {
+        if (!N->Unary) {
+          fail("unexpected operator");
+          return nullptr;
+        }
+        I += L;
+        std::string Name = upper(N->Name);
+        if (Name == "DEF") {
+          skip();
+          std::string Sym = readSymbolName();
+          if (Sym.empty()) {
+            fail(":DEF: needs a symbol name");
+            return nullptr;
+          }
+          auto E = std::make_unique<Expr>();
+          E->Kind = Expr::Num;
+          E->N = T.isDefined(Sym);
+          E->S = "BOOL";
+          return E;
+        }
+        auto A = parseUnary();
+        return A ? mkUn(Name, std::move(A)) : nullptr;
+      }
+      if (C == '+' || C == '-' || C == '~' || C == '!') {
+        ++I;
+        auto A = parseUnary();
+        return A ? mkUn(std::string(1, C), std::move(A)) : nullptr;
+      }
+      return parsePrimary();
+    }
+
+    std::string readSymbolName() {
+      if (I < S.size() && S[I] == '|') {
+        size_t E = S.find('|', I + 1);
+        if (E == StringRef::npos)
+          return "";
+        std::string R = S.substr(I + 1, E - I - 1).str();
+        I = E + 1;
+        return R;
+      }
+      size_t B = I;
+      if (I < S.size() && isIdentStart(S[I]))
+        while (I < S.size() && isIdentChar(S[I]))
+          ++I;
+      return S.substr(B, I - B).str();
+    }
+
+    std::unique_ptr<Expr> parsePrimary() {
+      auto E = std::make_unique<Expr>();
+      char C = S[I];
+      if (C == '(') {
+        ++I;
+        auto In = parseBin(0);
+        skip();
+        if (!In)
+          return nullptr;
+        if (I >= S.size() || S[I] != ')') {
+          fail("missing ')'");
+          return nullptr;
+        }
+        ++I;
+        return In;
+      }
+      if (C == '"') {
+        std::string V;
+        for (++I; I < S.size(); ++I) {
+          if (S[I] == '"') {
+            if (I + 1 < S.size() && S[I + 1] == '"') {
+              V += '"';
+              ++I;
+              continue;
+            }
+            break;
+          }
+          V += S[I];
+        }
+        if (I >= S.size()) {
+          fail("unterminated string");
+          return nullptr;
+        }
+        ++I;
+        E->Kind = Expr::Str;
+        E->S = V;
+        return E;
+      }
+      if (C == '\'' && I + 2 < S.size() && S[I + 2] == '\'') {
+        E->N = (unsigned char)S[I + 1];
+        I += 3;
+        return E;
+      }
+      if (C == '&' && I + 1 < S.size() && isHexDigit(S[I + 1])) {
+        size_t B = ++I;
+        while (I < S.size() && isHexDigit(S[I]))
+          ++I;
+        uint64_t V = 0;
+        S.substr(B, I - B).getAsInteger(16, V);
+        E->N = static_cast<int64_t>(V);
+        return E;
+      }
+      if (isDigit(C)) {
+        size_t B = I;
+        while (I < S.size() && (isAlnum(S[I]) || S[I] == '_'))
+          ++I;
+        bool Ok;
+        E->N = parseNumber(S.substr(B, I - B), Ok);
+        if (!Ok) {
+          fail("invalid number '" + S.substr(B, I - B).str() + "'");
+          return nullptr;
+        }
+        return E;
+      }
+      if (C == '{') {
+        size_t End = S.find('}', I);
+        if (End == StringRef::npos) {
+          fail("missing '}'");
+          return nullptr;
+        }
+        std::string Name = upper(S.substr(I + 1, End - I - 1));
+        I = End + 1;
+        if (Name == "PC") {
+          E->Kind = Expr::Here;
+          return E;
+        }
+        if (Name == "TRUE" || Name == "FALSE") {
+          E->N = Name == "TRUE";
+          E->S = "BOOL";
+          return E;
+        }
+        if (Name == "CONFIG") {
+          E->N = 64;
+          return E;
+        }
+        if (Name == "ENDIAN") {
+          E->Kind = Expr::Str;
+          E->S = "little";
+          return E;
+        }
+        fail("unsupported built-in variable {" + Name + "}");
+        return nullptr;
+      }
+      if (C == '.' && (I + 1 >= S.size() || !isIdentChar(S[I + 1]))) {
+        ++I;
+        E->Kind = Expr::Here;
+        return E;
+      }
+      if (C == '@') {
+        ++I;
+        E->N = T.MapCounter;
+        return E;
+      }
+      if (C == '%') {
+        size_t B = ++I;
+        while (I < S.size() && isAlnum(S[I]))
+          ++I;
+        std::string Ref;
+        if (!T.localRef(S.substr(B, I - B), Ref)) {
+          fail("invalid local label reference");
+          return nullptr;
+        }
+        E->Kind = Expr::LocalRef;
+        E->S = Ref;
+        return E;
+      }
+      if (C == '|' || isIdentStart(C)) {
+        std::string Name = readSymbolName();
+        if (Name.empty()) {
+          fail("invalid symbol");
+          return nullptr;
+        }
+        E->Kind = Expr::Sym;
+        E->S = Name;
+        return E;
+      }
+      fail(std::string("unexpected '") + C + "' in expression");
+      return nullptr;
+    }
+  };
+
+  bool isDefined(StringRef Name) {
+    return findVar(Name) || KnownSyms.count(Name) || Consts.count(Name) ||
+           Macros.count(Name);
+  }
+
+  // "%F1", "%BA2", "%3" -> "1f" / "2b" / "3b" or "3f".
+  bool localRef(StringRef R, std::string &Out) {
+    char Dir = 0;
+    if (!R.empty() && (toUpper(R[0]) == 'F' || toUpper(R[0]) == 'B')) {
+      Dir = toUpper(R[0]);
+      R = R.drop_front();
+    }
+    if (!R.empty() && (toUpper(R[0]) == 'A' || toUpper(R[0]) == 'T'))
+      R = R.drop_front();
+    size_t E = 0;
+    while (E < R.size() && isDigit(R[E]))
+      ++E;
+    if (E == 0)
+      return false;
+    unsigned N = 0;
+    R.substr(0, E).getAsInteger(10, N);
+    if (!Dir)
+      Dir = LocalLabels.count(N) ? 'B' : 'F';
+    Out = std::to_string(N) + (Dir == 'B' ? "b" : "f");
+    return true;
+  }
+
+  // Evaluate at translation time. Returns nullopt for relocatable values.
+  std::optional<Value> eval(const Expr &E, std::string &Err) {
+    switch (E.Kind) {
+    case Expr::Num:
+      return E.S == "BOOL" ? Value::mkBool(E.N) : Value::mkInt(E.N);
+    case Expr::Str:
+      return Value::mkStr(E.S);
+    case Expr::Sym: {
+      if (Value *V = findVar(E.S))
+        return *V;
+      auto It = Consts.find(E.S);
+      if (It != Consts.end())
+        return Value::mkInt(It->second);
+      return std::nullopt;
+    }
+    case Expr::LocalRef:
+    case Expr::Here:
+      return std::nullopt;
+    case Expr::Un: {
+      auto A = eval(*E.A, Err);
+      if (!A)
+        return std::nullopt;
+      const std::string &Op = E.S;
+      if (Op == "LEN" || Op == "UPPERCASE" || Op == "LOWERCASE") {
+        if (A->Kind != Value::Str) {
+          Err = ":" + Op + ": needs a string";
+          return std::nullopt;
+        }
+        if (Op == "LEN")
+          return Value::mkInt(A->S.size());
+        return Value::mkStr(Op == "UPPERCASE" ? StringRef(A->S).upper()
+                                              : StringRef(A->S).lower());
+      }
+      if (Op == "CHR") {
+        if (A->Kind != Value::Int) {
+          Err = ":CHR: needs a number";
+          return std::nullopt;
+        }
+        return Value::mkStr(std::string(1, char(A->I)));
+      }
+      if (Op == "STR") {
+        if (A->Kind == Value::Bool)
+          return Value::mkStr(A->B ? "T" : "F");
+        if (A->Kind != Value::Int) {
+          Err = ":STR: needs a number";
+          return std::nullopt;
+        }
+        return Value::mkStr(utohexstr(uint32_t(A->I), false, 8));
+      }
+      if (Op == "!" || Op == "LNOT") {
+        return Value::mkBool(!truth(*A));
+      }
+      if (A->Kind == Value::Str && A->S.size() == 1)
+        A = Value::mkInt((unsigned char)A->S[0]);
+      if (A->Kind != Value::Int) {
+        Err = "operator '" + Op + "' needs a number";
+        return std::nullopt;
+      }
+      if (Op == "-")
+        return Value::mkInt(-A->I);
+      if (Op == "+")
+        return A;
+      return Value::mkInt(~A->I); // "~" and NOT
+    }
+    case Expr::Bin: {
+      auto A = eval(*E.A, Err);
+      auto B = eval(*E.B, Err);
+      if (!A || !B)
+        return std::nullopt;
+      return binop(E.S, *A, *B, Err);
+    }
+    }
+    return std::nullopt;
+  }
+
+  static bool truth(const Value &V) {
+    if (V.Kind == Value::Bool)
+      return V.B;
+    if (V.Kind == Value::Int)
+      return V.I != 0;
+    return !V.S.empty();
+  }
+
+  std::optional<Value> binop(StringRef Op, Value A, Value B, std::string &Err) {
+    if (Op == "LAND" || Op == "&&")
+      return Value::mkBool(truth(A) && truth(B));
+    if (Op == "LOR" || Op == "||")
+      return Value::mkBool(truth(A) || truth(B));
+    if (Op == "LEOR")
+      return Value::mkBool(truth(A) != truth(B));
+    bool Rel = Op == "=" || Op == "==" || Op == "<>" || Op == "/=" ||
+               Op == "!=" || Op == "<" || Op == ">" || Op == "<=" || Op == ">=";
+    if (Op == "CC") {
+      if (A.Kind != Value::Str || B.Kind != Value::Str) {
+        Err = ":CC: needs strings";
+        return std::nullopt;
+      }
+      return Value::mkStr(A.S + B.S);
+    }
+    if (Op == "LEFT" || Op == "RIGHT") {
+      if (A.Kind != Value::Str || B.Kind != Value::Int) {
+        Err = ":" + Op.str() + ": needs a string and a number";
+        return std::nullopt;
+      }
+      size_t N = std::min<size_t>(std::max<int64_t>(B.I, 0), A.S.size());
+      return Value::mkStr(Op == "LEFT" ? A.S.substr(0, N)
+                                       : A.S.substr(A.S.size() - N));
+    }
+    if (Rel && A.Kind == Value::Str && B.Kind == Value::Str) {
+      int C = StringRef(A.S).compare(B.S);
+      return Value::mkBool(relation(Op, C));
+    }
+    if (Rel && A.Kind == Value::Bool && B.Kind == Value::Bool &&
+        (Op == "=" || Op == "==" || Op == "<>" || Op == "/=" || Op == "!="))
+      return Value::mkBool((A.B == B.B) == (Op == "=" || Op == "=="));
+    for (Value *V : {&A, &B})
+      if (V->Kind == Value::Str && V->S.size() == 1)
+        *V = Value::mkInt((unsigned char)V->S[0]);
+    if (A.Kind != Value::Int || B.Kind != Value::Int) {
+      Err = "operator '" + Op.str() + "' needs numbers";
+      return std::nullopt;
+    }
+    int64_t X = A.I, Y = B.I;
+    uint64_t UX = X;
+    if (Rel)
+      return Value::mkBool(relation(Op, X < Y ? -1 : X > Y ? 1 : 0));
+    if (Op == "+")
+      return Value::mkInt(X + Y);
+    if (Op == "-")
+      return Value::mkInt(X - Y);
+    if (Op == "*")
+      return Value::mkInt(X * Y);
+    if (Op == "/" || Op == "%" || Op == "MOD") {
+      if (Y == 0) {
+        Err = "division by zero";
+        return std::nullopt;
+      }
+      return Value::mkInt(Op == "/" ? X / Y : X % Y);
+    }
+    if (Op == "&" || Op == "AND")
+      return Value::mkInt(X & Y);
+    if (Op == "|" || Op == "OR")
+      return Value::mkInt(X | Y);
+    if (Op == "^" || Op == "EOR")
+      return Value::mkInt(X ^ Y);
+    unsigned Sh = Y & 63;
+    if (Op == "<<" || Op == "SHL")
+      return Value::mkInt(Y >= 64 ? 0 : int64_t(UX << Sh));
+    if (Op == ">>" || Op == "SHR")
+      return Value::mkInt(Y >= 64 ? 0 : int64_t(UX >> Sh));
+    if (Op == "ROL")
+      return Value::mkInt(int64_t((UX << Sh) | (Sh ? UX >> (64 - Sh) : 0)));
+    if (Op == "ROR")
+      return Value::mkInt(int64_t((UX >> Sh) | (Sh ? UX << (64 - Sh) : 0)));
+    Err = "unknown operator '" + Op.str() + "'";
+    return std::nullopt;
+  }
+
+  static bool relation(StringRef Op, int C) {
+    if (Op == "=" || Op == "==")
+      return C == 0;
+    if (Op == "<>" || Op == "/=" || Op == "!=")
+      return C != 0;
+    if (Op == "<")
+      return C < 0;
+    if (Op == ">")
+      return C > 0;
+    if (Op == "<=")
+      return C <= 0;
+    return C >= 0;
+  }
+
+  // Print an expression for the MC parser, folding what is constant.
+  std::optional<std::string> print(const Expr &E, std::string &Err) {
+    std::string EvalErr;
+    if (auto V = eval(E, EvalErr)) {
+      if (V->Kind == Value::Int)
+        return std::to_string(V->I);
+      if (V->Kind == Value::Bool)
+        return std::string(V->B ? "1" : "0");
+      if (V->S.size() == 1)
+        return std::to_string((unsigned char)V->S[0]);
+      Err = "string used where a number is expected";
+      return std::nullopt;
+    }
+    if (!EvalErr.empty()) {
+      Err = EvalErr;
+      return std::nullopt;
+    }
+    switch (E.Kind) {
+    case Expr::Sym:
+      UsedNames.insert(E.S);
+      return quoteSym(E.S);
+    case Expr::LocalRef:
+      return E.S;
+    case Expr::Here:
+      return std::string(".");
+    case Expr::Un: {
+      auto A = print(*E.A, Err);
+      if (!A)
+        return std::nullopt;
+      std::string Op = E.S == "NOT" ? "~" : E.S == "LNOT" ? "!" : E.S;
+      if (Op != "-" && Op != "+" && Op != "~" && Op != "!") {
+        Err = ":" + E.S + ": needs a constant operand";
+        return std::nullopt;
+      }
+      return "(" + Op + *A + ")";
+    }
+    case Expr::Bin: {
+      auto A = print(*E.A, Err);
+      auto B = print(*E.B, Err);
+      if (!A || !B)
+        return std::nullopt;
+      std::string Op = E.S;
+      if (const NamedOp *N = findNamedOp(Op)) {
+        if (!N->Gas) {
+          Err = ":" + Op + ": needs constant operands";
+          return std::nullopt;
+        }
+        Op = N->Gas;
+      } else if (Op == "=") {
+        Op = "==";
+      } else if (Op == "<>" || Op == "/=") {
+        Op = "!=";
+      }
+      return "(" + *A + " " + Op + " " + *B + ")";
+    }
+    default:
+      Err = "invalid expression";
+      return std::nullopt;
+    }
+  }
+
+  std::unique_ptr<Expr> parseExpr(StringRef S, std::string &Err) {
+    ExprParser P(*this, S);
+    auto E = P.parse();
+    if (!E)
+      Err = P.Err.empty() ? "invalid expression" : P.Err;
+    return E;
+  }
+
+  // Evaluate an expression that must be known now.
+  std::optional<Value> evalNow(StringRef S) {
+    std::string Err;
+    auto E = parseExpr(S, Err);
+    if (!E) {
+      error(Err);
+      return std::nullopt;
+    }
+    auto V = eval(*E, Err);
+    if (!V) {
+      error(Err.empty() ? "expression '" + S.str() + "' is not a constant"
+                        : Err);
+      return std::nullopt;
+    }
+    return V;
+  }
+
+  std::optional<int64_t> evalInt(StringRef S) {
+    auto V = evalNow(S);
+    if (!V)
+      return std::nullopt;
+    if (V->Kind == Value::Str && V->S.size() == 1)
+      return (unsigned char)V->S[0];
+    if (V->Kind == Value::Bool)
+      return V->B;
+    if (V->Kind != Value::Int) {
+      error("expression '" + S.str() + "' is not a number");
+      return std::nullopt;
+    }
+    return V->I;
+  }
+
+  // Expression for the MC parser; falls back to operand rewriting.
+  std::string exprText(StringRef S) {
+    std::string Err;
+    auto E = parseExpr(S, Err);
+    if (!E)
+      return rewriteOperands(S);
+    Err.clear();
+    if (auto R = print(*E, Err))
+      return *R;
+    error(Err.empty() ? "invalid expression '" + S.str() + "'" : Err);
+    return "0";
+  }
+
+  // ---- instruction operands ----------------------------------------------
+
+  // Rewrite armasm-only tokens inside instruction operands.
+  std::string rewriteOperands(StringRef S) {
+    std::string R;
+    bool Operand = true; // an operand may start here
+    for (size_t I = 0; I < S.size();) {
+      char C = S[I];
+      if (C == '"') {
+        size_t B = I;
+        for (++I; I < S.size(); ++I)
+          if (S[I] == '"')
+            break;
+        R += S.substr(B, I + 1 - B);
+        ++I;
+        Operand = false;
+        continue;
+      }
+      if (C == '\'' && I + 2 < S.size() && S[I + 2] == '\'') {
+        R += std::to_string((unsigned char)S[I + 1]);
+        I += 3;
+        Operand = false;
+        continue;
+      }
+      if (C == '|' && Operand) {
+        size_t E = S.find('|', I + 1);
+        if (E != StringRef::npos) {
+          R += quoteSym(S.substr(I + 1, E - I - 1));
+          I = E + 1;
+          Operand = false;
+          continue;
+        }
+      }
+      if (C == '{') {
+        size_t E = S.find('}', I);
+        if (E != StringRef::npos) {
+          std::string Name = upper(S.substr(I + 1, E - I - 1));
+          const char *Rep = StringSwitch<const char *>(Name)
+                                .Case("PC", ".")
+                                .Case("TRUE", "1")
+                                .Case("FALSE", "0")
+                                .Case("CONFIG", "64")
+                                .Default(nullptr);
+          if (Rep) {
+            R += Rep;
+            I = E + 1;
+            Operand = false;
+            continue;
+          }
+        }
+      }
+      if (C == ':') {
+        const NamedOp *N = nullptr;
+        if (size_t L = matchNamedOp(S, I, N)) {
+          std::string Name = upper(N->Name);
+          I += L;
+          if (Name == "DEF") {
+            while (I < S.size() && isSpace(S[I]))
+              ++I;
+            ExprParser P(*this, S);
+            P.I = I;
+            std::string Sym = P.readSymbolName();
+            I = P.I;
+            R += isDefined(Sym) ? "1" : "0";
+            Operand = false;
+          } else if (N->Gas) {
+            R += std::string(" ") + N->Gas + " ";
+            Operand = true;
+          } else {
+            error(":" + Name + ": is not supported in instruction operands");
+          }
+          continue;
+        }
+      }
+      if (C == '&' && Operand && I + 1 < S.size() && isHexDigit(S[I + 1])) {
+        size_t B = ++I;
+        while (I < S.size() && isHexDigit(S[I]))
+          ++I;
+        R += "0x" + S.substr(B, I - B).str();
+        Operand = false;
+        continue;
+      }
+      if (C == '%' && Operand) {
+        size_t B = I + 1, E = B;
+        while (E < S.size() && isAlnum(S[E]))
+          ++E;
+        std::string Ref;
+        if (localRef(S.substr(B, E - B), Ref)) {
+          R += Ref;
+          I = E;
+          Operand = false;
+          continue;
+        }
+      }
+      if (isDigit(C) && Operand) {
+        size_t B = I;
+        while (I < S.size() && (isAlnum(S[I]) || S[I] == '_'))
+          ++I;
+        StringRef Tok = S.substr(B, I - B);
+        bool Ok;
+        if (Tok.contains('_') && !Tok.starts_with_insensitive("0x")) {
+          int64_t V = parseNumber(Tok, Ok);
+          R += Ok ? std::to_string(V) : Tok.str();
+        } else {
+          R += Tok;
+        }
+        Operand = false;
+        continue;
+      }
+      if (isIdentStart(C)) {
+        size_t B = I;
+        while (I < S.size() && isIdentChar(S[I]))
+          ++I;
+        StringRef Tok = S.substr(B, I - B);
+        bool AfterColon = B > 0 && S[B - 1] == ':';
+        bool AfterDot = B > 0 && S[B - 1] == '.';
+        Value *V = AfterColon || AfterDot ? nullptr : findVar(Tok);
+        auto C = AfterColon || AfterDot ? Consts.end() : Consts.find(Tok);
+        if (V && V->Kind != Value::Str) {
+          R += V->Kind == Value::Int ? std::to_string(V->I)
+                                     : std::string(V->B ? "1" : "0");
+        } else if (C != Consts.end()) {
+          R += std::to_string(C->second);
+        } else {
+          UsedNames.insert(Tok);
+          R += Tok;
+        }
+        Operand = false;
+        continue;
+      }
+      R += C;
+      ++I;
+      if (StringRef(",#([{+-*/<>=!&|^~").contains(C))
+        Operand = true;
+      else if (!isSpace(C))
+        Operand = false;
+    }
+    return R;
+  }
+
+  // ---- directives --------------------------------------------------------
+
+  std::string stringLiteral(StringRef Body) {
+    std::string R = "\"";
+    for (char C : Body) {
+      if (C == '"' || (C == '\\' && Opts.NoEscapes))
+        R += '\\';
+      R += C;
+    }
+    return R + "\"";
+  }
+
+  // Data definition with an implicit alignment (0 for none).
+  void doData(const Stmt &St, StringRef Dir, unsigned Align, bool Bytes) {
+    if (Align > 1)
+      emit("\t.balign\t" + Twine(Align));
+    emitLabel(St.Label);
+    std::vector<std::string> Items = splitCommas(St.Rest);
+    if (Items.empty())
+      warning("no data values");
+    std::string Pending;
+    auto flush = [&]() {
+      if (!Pending.empty())
+        emit("\t" + Dir + "\t" + Pending);
+      Pending.clear();
+    };
+    for (const std::string &It : Items) {
+      StringRef Item = It;
+      if (Bytes && Item.size() >= 2 && Item.front() == '"' &&
+          Item.back() == '"') {
+        flush();
+        std::string Body;
+        for (size_t I = 1; I + 1 < Item.size(); ++I) {
+          Body += Item[I];
+          if (Item[I] == '"' && Item[I + 1] == '"')
+            ++I;
+        }
+        emit("\t.ascii\t" + stringLiteral(Body));
+        continue;
+      }
+      if (Bytes) {
+        // An expression with a string value, such as :CC: or :LEFT:.
+        std::string Err;
+        if (auto E = parseExpr(Item, Err)) {
+          if (auto V = eval(*E, Err);
+              V && V->Kind == Value::Str && V->S.size() != 1) {
+            flush();
+            emit("\t.ascii\t" + stringLiteral(V->S));
+            continue;
+          }
+        }
+      }
+      if (!Pending.empty())
+        Pending += ", ";
+      Pending += exprText(Item);
+    }
+    flush();
+  }
+
+  void doArea(const Stmt &St) {
+    std::vector<std::string> Parts = splitCommas(St.Rest);
+    if (Parts.empty() || Parts[0].empty()) {
+      error("AREA needs a name");
+      return;
+    }
+    StringRef Name = Parts[0];
+    if (Name.size() >= 2 && Name.front() == '|' && Name.back() == '|')
+      Name = Name.drop_front().drop_back();
+    bool Code = false, Data = false, RO = false, RW = false, NoInit = false;
+    std::optional<int64_t> Align;
+    for (size_t I = 1; I < Parts.size(); ++I) {
+      StringRef A = StringRef(Parts[I]).trim();
+      std::string U = upper(A);
+      if (U == "CODE")
+        Code = true;
+      else if (U == "DATA")
+        Data = true;
+      else if (U == "READONLY")
+        RO = true;
+      else if (U == "READWRITE")
+        RW = true;
+      else if (U == "NOINIT")
+        NoInit = true;
+      else if (U == "CODEALIGN")
+        ; // MC pads code sections with NOPs already.
+      else if (StringRef(U).starts_with("ALIGN")) {
+        size_t Eq = A.find('=');
+        if (Eq == StringRef::npos) {
+          error("ALIGN attribute needs '=value'");
+          continue;
+        }
+        Align = evalInt(A.substr(Eq + 1).trim());
+        if (Align && (*Align < 0 || *Align > 31)) {
+          error("AREA ALIGN must be between 0 and 31");
+          Align.reset();
+        }
+      } else if (U == "THUMB" || U == "ARM") {
+        error("AREA attribute " + U + " is not supported by armasm64");
+      } else {
+        warning("AREA attribute '" + A + "' is ignored");
+      }
+    }
+    if (Code && Data)
+      error("AREA cannot be both CODE and DATA");
+    std::string Flags;
+    if (Code)
+      Flags = RW ? "xrw" : "xr";
+    else if (NoInit)
+      Flags = "bw";
+    else
+      Flags = RO && !RW ? "dr" : "dw";
+    emitLabel(St.Label);
+    emit("\t.section\t" + quoteSym(Name) + ",\"" + Flags + "\"");
+    if (OpenedAreas.insert(Name).second)
+      emit("\t.p2align\t" + Twine(Align.value_or(2)));
+    else if (Align)
+      emit("\t.p2align\t" + Twine(*Align));
+    LocalLabels.clear();
+  }
+
+  // EXPORT / GLOBAL: sym{[attrs]}{, sym{[attrs]}}
+  void doExport(const Stmt &St) {
+    emitLabel(St.Label);
+    for (const std::string &ItS : splitCommas(St.Rest)) {
+      StringRef It = ItS;
+      StringRef Attrs;
+      size_t Br = It.find('[');
+      if (Br != StringRef::npos) {
+        size_t E = It.rfind(']');
+        Attrs = It.slice(Br + 1, E);
+        It = It.substr(0, Br).trim();
+      }
+      if (It.size() >= 2 && It.front() == '|' && It.back() == '|')
+        It = It.drop_front().drop_back();
+      if (It.empty()) {
+        error("EXPORT needs a symbol name");
+        continue;
+      }
+      bool Weak = false, Func = false;
+      SmallVector<StringRef, 4> AL;
+      Attrs.split(AL, ',', -1, false);
+      for (StringRef A : AL) {
+        std::string U = upper(A.trim());
+        if (U == "WEAK")
+          Weak = true;
+        else if (U == "FUNC")
+          Func = true;
+        else if (U == "DATA")
+          ;
+        else
+          warning("EXPORT attribute '" + A.trim() + "' is ignored");
+      }
+      std::string Q = quoteSym(It);
+      emit(Twine("\t") + (Weak ? ".weak" : ".globl") + "\t" + Q);
+      if (Func)
+        emitFunctionType(Q);
+    }
+  }
+
+  void emitFunctionType(const std::string &Q) {
+    emit("\t.def\t" + Q);
+    emit("\t.type\t32");
+    emit("\t.endef");
+  }
+
+  // IMPORT / EXTERN: sym{[WEAK]}{, WEAK alias{, TYPE t}}
+  void doImport(const Stmt &St, bool Import) {
+    emitLabel(St.Label);
+    std::vector<std::string> Parts = splitCommas(St.Rest);
+    if (Parts.empty() || Parts[0].empty()) {
+      error("IMPORT needs a symbol name");
+      return;
+    }
+    StringRef Sym = Parts[0];
+    bool Weak = false;
+    size_t Br = Sym.find('[');
+    if (Br != StringRef::npos) {
+      Weak = upper(Sym.slice(Br + 1, Sym.rfind(']')).trim()) == "WEAK";
+      Sym = Sym.substr(0, Br).trim();
+    }
+    if (Sym.size() >= 2 && Sym.front() == '|' && Sym.back() == '|')
+      Sym = Sym.drop_front().drop_back();
+    std::string Alias;
+    for (size_t I = 1; I < Parts.size(); ++I) {
+      StringRef P = Parts[I];
+      std::string U = upper(P);
+      if (StringRef(U).starts_with("WEAK")) {
+        Weak = true;
+        StringRef A = P.drop_front(4).trim();
+        if (A.size() >= 2 && A.front() == '|' && A.back() == '|')
+          A = A.drop_front().drop_back();
+        Alias = A.str();
+      } else if (StringRef(U).starts_with("TYPE")) {
+        auto T = evalInt(P.drop_front(4).trim());
+        if (T && *T != 3)
+          warning("IMPORT TYPE " + Twine(*T) +
+                  " is not supported; the weak external searches for the "
+                  "alias (TYPE 3)");
+      } else {
+        error("unexpected '" + P + "' in IMPORT");
+      }
+    }
+    KnownSyms.insert(Sym);
+    std::string Q = quoteSym(Sym);
+    if (Weak) {
+      emit("\t.weak\t" + Q);
+      if (!Alias.empty())
+        emit("\t.set\t" + Q + ", " + quoteSym(Alias));
+    } else if (Import) {
+      emit("\t.globl\t" + Q);
+    }
+  }
+
+  bool declareVar(StringRef Name, char Kind, bool Local) {
+    if (Name.empty() || !isIdentStart(Name[0])) {
+      error("invalid variable name '" + Name + "'");
+      return false;
+    }
+    Value V = Kind == 'A'   ? Value::mkInt(0)
+              : Kind == 'L' ? Value::mkBool(false)
+                            : Value::mkStr("");
+    if (Local) {
+      if (MacroStack.empty()) {
+        error("LCL" + Twine(Kind) + " is only allowed inside a macro");
+        return false;
+      }
+      MacroStack.back()->Locals[Name] = V;
+    } else {
+      Globals[Name] = V;
+    }
+    return true;
+  }
+
+  void doSet(const Stmt &St, char Kind, bool Declare) {
+    if (St.Label.empty()) {
+      error("SET" + Twine(Kind) + " needs a variable name in the label field");
+      return;
+    }
+    if (Declare && !findVar(St.Label))
+      declareVar(St.Label, Kind, false);
+    Value *V = findVar(St.Label);
+    if (!V) {
+      error("variable '" + St.Label + "' is not declared");
+      return;
+    }
+    auto R = evalNow(St.Rest);
+    if (!R)
+      return;
+    char Have = V->Kind == Value::Int    ? 'A'
+                : V->Kind == Value::Bool ? 'L'
+                                         : 'S';
+    if (Have != Kind) {
+      error("SET" + Twine(Kind) + " used on a " +
+            (Have == 'A'   ? "numeric"
+             : Have == 'L' ? "logical"
+                           : "string") +
+            " variable");
+      return;
+    }
+    if (Kind == 'A') {
+      if (R->Kind == Value::Bool)
+        R = Value::mkInt(R->B);
+      if (R->Kind == Value::Str && R->S.size() == 1)
+        R = Value::mkInt((unsigned char)R->S[0]);
+      if (R->Kind != Value::Int) {
+        error("SETA needs a numeric value");
+        return;
+      }
+    } else if (Kind == 'L') {
+      if (R->Kind != Value::Bool) {
+        error("SETL needs a logical value");
+        return;
+      }
+    } else if (R->Kind != Value::Str) {
+      if (R->Kind == Value::Int)
+        R = Value::mkStr(std::to_string(R->I));
+      else {
+        error("SETS needs a string value");
+        return;
+      }
+    }
+    *V = *R;
+  }
+
+  Flow doInclude(StringRef Arg) {
+    StringRef Name = Arg.trim();
+    if (Name.size() >= 2 && Name.front() == '"' && Name.back() == '"')
+      Name = Name.drop_front().drop_back();
+    auto Path = resolveFile(Name);
+    if (!Path) {
+      error("cannot find include file '" + Name + "'");
+      return Flow::Normal;
+    }
+    if (IncludeDepth >= 64) {
+      error("includes nested too deeply");
+      return Flow::Abort;
+    }
+    auto Buf = MemoryBuffer::getFile(*Path, /*IsText=*/false,
+                                     /*RequiresNullTerminator=*/false);
+    if (!Buf) {
+      error("cannot read '" + *Path + "': " + Buf.getError().message());
+      return Flow::Normal;
+    }
+    unsigned F = addFile(*Path, (*Buf)->getBuffer());
+    Loc Saved = Cur;
+    ++IncludeDepth;
+    Flow R = process(linesOf(F), /*InMacro=*/false);
+    --IncludeDepth;
+    Cur = Saved;
+    return R == Flow::Abort ? Flow::Abort : Flow::Normal;
+  }
+
+  Flow expandMacro(const Macro &M, const Stmt &St) {
+    if (MacroStack.size() >= 256) {
+      error("macros nested too deeply");
+      return Flow::Abort;
+    }
+    MacroCtx Ctx;
+    Ctx.M = &M;
+    if (!M.LabelParam.empty())
+      Ctx.Args[M.LabelParam] = St.Label;
+    else
+      emitLabel(St.Label);
+    std::vector<std::string> Args = splitCommas(St.Rest);
+    if (Args.size() > M.Params.size())
+      error("too many arguments to macro '" + M.Name + "'");
+    for (size_t I = 0; I < M.Params.size(); ++I) {
+      std::string A = I < Args.size() ? Args[I] : "";
+      if (A.empty() || A == "|")
+        A = M.Defaults[I].value_or("");
+      Ctx.Args[M.Params[I]] = A;
+    }
+    MacroStack.push_back(&Ctx);
+    Loc Saved = Cur;
+    Flow R = process(M.Body, /*InMacro=*/true);
+    Cur = Saved;
+    MacroStack.pop_back();
+    if (R == Flow::MExit)
+      R = Flow::Normal;
+    return R;
+  }
+
+  bool defineMacro(ArrayRef<SrcLine> Lines, size_t &I) {
+    Loc Start = Cur;
+    if (I + 1 >= Lines.size()) {
+      error("MACRO without a prototype line");
+      return false;
+    }
+    ++I;
+    Cur = Lines[I].L;
+    Stmt Proto = split(stripComment(Lines[I].Text));
+    Macro M;
+    M.Name = Proto.Op;
+    if (M.Name.empty()) {
+      error("macro prototype needs a name");
+      return false;
+    }
+    if (!Proto.Label.empty()) {
+      if (Proto.Label[0] != '$') {
+        error("macro label parameter must start with '$'");
+        return false;
+      }
+      M.LabelParam = Proto.Label.substr(1);
+    }
+    for (const std::string &P : splitCommas(Proto.Rest)) {
+      StringRef Param = P;
+      if (Param.empty())
+        continue;
+      if (Param[0] != '$') {
+        error("macro parameter '" + Param + "' must start with '$'");
+        return false;
+      }
+      Param = Param.drop_front();
+      size_t Eq = Param.find('=');
+      if (Eq != StringRef::npos) {
+        M.Params.push_back(Param.substr(0, Eq).trim().str());
+        M.Defaults.push_back(Param.substr(Eq + 1).trim().str());
+      } else {
+        M.Params.push_back(Param.trim().str());
+        M.Defaults.push_back(std::nullopt);
+      }
+    }
+    unsigned Depth = 1;
+    for (++I; I < Lines.size(); ++I) {
+      std::string Op = upper(split(stripComment(Lines[I].Text)).Op);
+      if (Op == "MACRO")
+        ++Depth;
+      else if (Op == "MEND" && --Depth == 0)
+        break;
+      M.Body.push_back(Lines[I]);
+    }
+    if (Depth) {
+      Cur = Start;
+      error("MACRO without MEND");
+      return false;
+    }
+    Macros[M.Name] = std::move(M);
+    return true;
+  }
+
+  // ---- statement dispatch -------------------------------------------------
+
+  struct Cond {
+    bool ParentActive, Active, Taken;
+    Loc Start;
+  };
+
+  Flow process(ArrayRef<SrcLine> Lines, bool InMacro) {
+    std::vector<Cond> Conds;
+    auto active = [&]() { return Conds.empty() || Conds.back().Active; };
+    for (size_t I = 0; I < Lines.size(); ++I) {
+      Cur = Lines[I].L;
+      StringRef Raw = stripComment(Lines[I].Text);
+      bool Act = active();
+      std::string Text = Act ? substitute(Raw) : Raw.str();
+      Stmt St = split(Text);
+      std::string Op = upper(St.Op);
+
+      if (Op == "IF" || Op == "[") {
+        Cond C{Act, false, true, Cur};
+        if (Act) {
+          auto V = evalNow(St.Rest);
+          C.Active = V && truth(*V);
+          C.Taken = C.Active;
+          if (V && V->Kind == Value::Int)
+            ; // numbers are accepted as conditions
+        }
+        Conds.push_back(C);
+        continue;
+      }
+      if (Op == "ELSE" || Op == "|" || Op == "ELIF") {
+        if (Conds.empty()) {
+          error(St.Op + " without IF");
+          continue;
+        }
+        Cond &C = Conds.back();
+        if (Op == "ELIF" && C.ParentActive && !C.Taken) {
+          auto V = evalNow(St.Rest);
+          C.Active = V && truth(*V);
+          C.Taken = C.Active;
+        } else {
+          C.Active = C.ParentActive && !C.Taken;
+          C.Taken = true;
+        }
+        continue;
+      }
+      if (Op == "ENDIF" || Op == "]") {
+        if (Conds.empty())
+          error(St.Op + " without IF");
+        else
+          Conds.pop_back();
+        continue;
+      }
+      if (!Act) {
+        // Skip macro definitions whole so their IFs do not count here.
+        if (Op == "MACRO") {
+          unsigned Depth = 1;
+          for (++I; I < Lines.size() && Depth; ++I) {
+            std::string O = upper(split(stripComment(Lines[I].Text)).Op);
+            if (O == "MACRO")
+              ++Depth;
+            else if (O == "MEND")
+              --Depth;
+          }
+          --I;
+        }
+        continue;
+      }
+      if (Op == "WHILE") {
+        size_t J = I + 1;
+        unsigned Depth = 1;
+        for (; J < Lines.size(); ++J) {
+          std::string O = upper(split(stripComment(Lines[J].Text)).Op);
+          if (O == "WHILE")
+            ++Depth;
+          else if (O == "WEND" && --Depth == 0)
+            break;
+        }
+        if (Depth) {
+          error("WHILE without WEND");
+          return Flow::Abort;
+        }
+        ArrayRef<SrcLine> Body = Lines.slice(I + 1, J - I - 1);
+        Loc WLoc = Cur;
+        StringRef CondRaw = Raw;
+        for (unsigned N = 0;; ++N) {
+          Cur = WLoc;
+          if (N >= 1000000) {
+            error("WHILE loop does not terminate");
+            return Flow::Abort;
+          }
+          auto V = evalNow(split(substitute(CondRaw)).Rest);
+          if (!V || !truth(*V))
+            break;
+          Flow R = process(Body, InMacro);
+          if (R != Flow::Normal)
+            return R;
+        }
+        I = J;
+        continue;
+      }
+      if (Op == "WEND") {
+        error("WEND without WHILE");
+        continue;
+      }
+      if (Op == "MACRO") {
+        if (!defineMacro(Lines, I))
+          return Flow::Abort;
+        continue;
+      }
+      if (Op == "MEND") {
+        error("MEND without MACRO");
+        continue;
+      }
+      if (Op == "MEXIT") {
+        if (!InMacro) {
+          error("MEXIT outside a macro");
+          continue;
+        }
+        return Flow::MExit;
+      }
+      Flow R = statement(St, Op);
+      if (R == Flow::End || R == Flow::Abort || R == Flow::MExit) {
+        if (R == Flow::End && !Conds.empty())
+          Conds.clear();
+        return R;
+      }
+    }
+    if (!Conds.empty()) {
+      Cur = Conds.back().Start;
+      error("IF without ENDIF");
+    }
+    return Flow::Normal;
+  }
+
+  Flow statement(const Stmt &St, const std::string &Op) {
+    if (Op.empty()) {
+      emitLabel(St.Label);
+      return Flow::Normal;
+    }
+    if (Op == "AREA") {
+      doArea(St);
+    } else if (Op == "EXPORT" || Op == "GLOBAL") {
+      doExport(St);
+    } else if (Op == "IMPORT" || Op == "EXTERN") {
+      doImport(St, Op == "IMPORT");
+    } else if (Op == "PROC" || Op == "FUNCTION") {
+      if (St.Label.empty()) {
+        error(Op + " needs a label");
+        return Flow::Normal;
+      }
+      emitLabel(St.Label);
+      if (!isDigit(St.Label[0]))
+        emitFunctionType(quoteSym(St.Label));
+    } else if (Op == "ENDP" || Op == "ENDFUNC") {
+      emitLabel(St.Label);
+    } else if (Op == "DCB") {
+      doData(St, ".byte", 0, true);
+    } else if (Op == "DCW" || Op == "DCWU") {
+      doData(St, ".hword", Op == "DCW" ? 2 : 0, false);
+    } else if (Op == "DCD" || Op == "DCDU") {
+      doData(St, ".word", Op == "DCD" ? 4 : 0, false);
+    } else if (Op == "DCQ" || Op == "DCQU") {
+      doData(St, ".xword", Op == "DCQ" ? 4 : 0, false);
+    } else if (Op == "DCI") {
+      doData(St, ".inst", 4, false);
+    } else if (Op == "DCFS" || Op == "DCFSU" || Op == "DCFD" || Op == "DCFDU") {
+      bool Single = Op.substr(0, 4) == "DCFS";
+      if (Op.size() == 4)
+        emit("\t.balign\t4");
+      emitLabel(St.Label);
+      emit(Twine("\t") + (Single ? ".single" : ".double") + "\t" + St.Rest);
+    } else if (Op == "SPACE" || Op == "%") {
+      emitLabel(St.Label);
+      emit("\t.zero\t" + exprText(St.Rest));
+    } else if (Op == "FILL") {
+      std::vector<std::string> A = splitCommas(St.Rest);
+      auto N = A.empty() ? std::nullopt : evalInt(A[0]);
+      int64_t V = 0, Size = 1;
+      if (A.size() > 1)
+        V = evalInt(A[1]).value_or(0);
+      if (A.size() > 2)
+        Size = evalInt(A[2]).value_or(1);
+      if (!N)
+        return Flow::Normal;
+      if (Size != 1 && Size != 2 && Size != 4) {
+        error("FILL value size must be 1, 2 or 4");
+        return Flow::Normal;
+      }
+      if (*N % Size) {
+        error("FILL size is not a multiple of the value size");
+        return Flow::Normal;
+      }
+      emitLabel(St.Label);
+      emit("\t.fill\t" + Twine(*N / Size) + ", " + Twine(Size) + ", " +
+           Twine(V));
+    } else if (Op == "ALIGN") {
+      std::vector<std::string> A = splitCommas(St.Rest);
+      int64_t N = 4;
+      if (!A.empty() && !A[0].empty())
+        if (auto V = evalInt(A[0]))
+          N = *V;
+      if (N <= 0 || !isPowerOf2_64(N)) {
+        error("ALIGN value must be a power of two");
+        return Flow::Normal;
+      }
+      if (A.size() > 1 && evalInt(A[1]).value_or(0) != 0)
+        error("ALIGN with an offset is not supported");
+      if (A.size() > 2)
+        emit("\t.balign\t" + Twine(N) + ", " + exprText(A[2]));
+      else
+        emit("\t.balign\t" + Twine(N));
+      emitLabel(St.Label);
+    } else if (Op == "EQU" || Op == "*") {
+      if (St.Label.empty()) {
+        error("EQU needs a name in the label field");
+        return Flow::Normal;
+      }
+      std::vector<std::string> A = splitCommas(St.Rest);
+      StringRef ExprS = A.empty() ? StringRef() : StringRef(A[0]);
+      std::string Err;
+      bool Folded = false;
+      if (auto E = parseExpr(ExprS, Err)) {
+        std::string EvErr;
+        if (auto V = eval(*E, EvErr)) {
+          if (V->Kind == Value::Bool)
+            V = Value::mkInt(V->B);
+          if (V->Kind == Value::Int) {
+            Consts[St.Label] = V->I;
+            Folded = true;
+          }
+        }
+      }
+      KnownSyms.insert(St.Label);
+      // A constant known now is substituted where it is used, so it needs no
+      // symbol unless something already referred to it by name.
+      if (!Folded || UsedNames.count(St.Label))
+        emit("\t.set\t" + quoteSym(St.Label) + ", " + exprText(ExprS));
+    } else if (Op == "RN" || Op == "DN" || Op == "QN" || Op == "SN") {
+      if (St.Label.empty()) {
+        error(Op + " needs a name in the label field");
+        return Flow::Normal;
+      }
+      KnownSyms.insert(St.Label);
+      emit(St.Label + " .req " + St.Rest);
+    } else if (Op == "LTORG") {
+      emitLabel(St.Label);
+      emit("\t.ltorg");
+    } else if (Op == "END") {
+      emitLabel(St.Label);
+      return Flow::End;
+    } else if (Op == "INFO" || Op == "ASSERT") {
+      std::vector<std::string> A = splitCommas(St.Rest);
+      if (Op == "ASSERT") {
+        auto V = A.empty() ? std::nullopt : evalNow(A[0]);
+        if (V && !truth(*V))
+          error("assertion failed: " + St.Rest);
+      } else {
+        auto N = A.empty() ? std::nullopt : evalInt(A[0]);
+        std::string Msg;
+        if (A.size() > 1)
+          if (auto V = evalNow(A[1]))
+            Msg = V->Kind == Value::Str ? V->S : valueText(*V);
+        if (N)
+          diag(*N ? Diagnostic::Error : Diagnostic::Note, Cur, Msg);
+      }
+    } else if (Op == "GBLA" || Op == "GBLL" || Op == "GBLS" || Op == "LCLA" ||
+               Op == "LCLL" || Op == "LCLS") {
+      declareVar(St.Rest, Op[3], Op[0] == 'L');
+    } else if (Op == "SETA" || Op == "SETL" || Op == "SETS") {
+      doSet(St, Op[3], /*Declare=*/false);
+    } else if (Op == "INCLUDE" || Op == "GET") {
+      emitLabel(St.Label);
+      return doInclude(St.Rest);
+    } else if (Op == "INCBIN") {
+      StringRef Name = StringRef(St.Rest).trim();
+      if (Name.size() >= 2 && Name.front() == '"' && Name.back() == '"')
+        Name = Name.drop_front().drop_back();
+      auto Path = resolveFile(Name);
+      if (!Path) {
+        error("cannot find file '" + Name + "'");
+        return Flow::Normal;
+      }
+      emitLabel(St.Label);
+      std::string Q;
+      for (char C : *Path) {
+        if (C == '\\' || C == '"')
+          Q += '\\';
+        Q += C;
+      }
+      emit("\t.incbin\t\"" + Q + "\"");
+    } else if (Op == "ROUT") {
+      LocalLabels.clear();
+      emitLabel(St.Label);
+    } else if (Op == "MAP" || Op == "^") {
+      std::vector<std::string> A = splitCommas(St.Rest);
+      if (auto V = A.empty() ? std::nullopt : evalInt(A[0]))
+        MapCounter = *V;
+    } else if (Op == "FIELD" || Op == "#") {
+      if (!St.Label.empty()) {
+        Consts[St.Label] = MapCounter;
+        KnownSyms.insert(St.Label);
+        if (UsedNames.count(St.Label))
+          emit("\t.set\t" + quoteSym(St.Label) + ", " + Twine(MapCounter));
+      }
+      if (!St.Rest.empty())
+        if (auto V = evalInt(St.Rest))
+          MapCounter += *V;
+    } else if (Op == "COMMON") {
+      std::vector<std::string> A = splitCommas(St.Rest);
+      if (A.empty() || A[0].empty()) {
+        error("COMMON needs a symbol name");
+        return Flow::Normal;
+      }
+      StringRef Sym = A[0];
+      if (Sym.size() >= 2 && Sym.front() == '|' && Sym.back() == '|')
+        Sym = Sym.drop_front().drop_back();
+      if (A.size() > 2)
+        warning("COMMON alignment is ignored");
+      emit("\t.comm\t" + quoteSym(Sym) + ", " +
+           (A.size() > 1 ? exprText(A[1]) : std::string("0")));
+    } else if (Op == "KEEP" || Op == "OPT" || Op == "TTL" || Op == "SUBT" ||
+               Op == "A64") {
+      emitLabel(St.Label);
+    } else if (Op == "PRESERVE8" || Op == "REQUIRE8" || Op == "REQUIRE" ||
+               Op == "ENTRY") {
+      warning(Op + " is not supported by armasm64 and is ignored");
+      emitLabel(St.Label);
+    } else if (Op == "THUMB" || Op == "ARM" || Op == "CODE16" ||
+               Op == "CODE32" || Op == "THUMBX" || Op == "ATTR" ||
+               Op == "FRAME" || Op == "EXPORTAS" || Op == "DCDO" ||
+               Op == "RELOC" || Op == "NOFP" || Op == "CN" || Op == "CP" ||
+               Op == "ALIAS") {
+      error(St.Op + " is not supported by armasm64");
+    } else if (auto It = Macros.find(St.Op); It != Macros.end()) {
+      return expandMacro(It->second, St);
+    } else {
+      emitLabel(St.Label);
+      std::string Ops = rewriteOperands(St.Rest);
+      emit("\t" + St.Op + (Ops.empty() ? "" : "\t" + Ops));
+    }
+    return Flow::Normal;
+  }
+
+  bool run(StringRef FileName, StringRef Contents, std::string &Result) {
+    Files.push_back("<command line>");
+    FileLines.push_back({});
+    for (const std::string &D : Opts.Predefines) {
+      Cur = Loc{0, 0};
+      Stmt St = split(D);
+      std::string Op = upper(St.Op);
+      if (St.Label.empty() || (Op != "SETA" && Op != "SETL" && Op != "SETS")) {
+        error("-predefine needs \"NAME SETA|SETL|SETS value\", got '" + D +
+              "'");
+        continue;
+      }
+      doSet(St, Op[3], /*Declare=*/true);
+    }
+    unsigned F = addFile(FileName, Contents);
+    process(linesOf(F), /*InMacro=*/false);
+    Result = std::move(Out);
+    return Errors == 0;
+  }
+};
+
+Translator::Translator(TranslatorOptions Opts, DiagFn Report)
+    : P(new Impl(std::move(Opts), std::move(Report))) {}
+
+Translator::~Translator() { delete P; }
+
+bool Translator::run(StringRef FileName, StringRef Contents, std::string &Out) {
+  return P->run(FileName, Contents, Out);
+}
+
+const std::string *Translator::getSourceLine(StringRef File,
+                                             unsigned Line) const {
+  for (size_t I = 0; I < P->Files.size(); ++I)
+    if (P->Files[I] == File && Line >= 1 && Line <= P->FileLines[I].size())
+      return &P->FileLines[I][Line - 1];
+  return nullptr;
+}

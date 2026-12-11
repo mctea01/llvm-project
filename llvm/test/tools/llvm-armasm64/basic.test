@@ -1,0 +1,54 @@
+## Assemble a small armasm64 source and check the code, data and symbols.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo %S/Inputs/basic.asm -o basic.obj
+# RUN: llvm-objdump -dr basic.obj | FileCheck %s --check-prefix=CODE
+# RUN: llvm-objdump -s -j .rdata basic.obj | FileCheck %s --check-prefix=DATA
+# RUN: llvm-readobj --sections --symbols basic.obj | FileCheck %s --check-prefix=OBJ
+
+# CODE:      file format coff-arm64
+# CODE:      <add2>:
+# CODE-NEXT: add x0, x0, #0x2
+# CODE:      <again>:
+# CODE-NEXT: add x1, x1, #0x1
+# CODE-NEXT: mov x2, #0x3
+# CODE-NEXT: nop
+# CODE-NEXT: nop
+# CODE-NEXT: nop
+# CODE-NEXT: subs x3, x3, #0x1
+# CODE-NEXT: b.ne 0x18
+# CODE-NEXT: cbz x3, 0x28
+# CODE-NEXT: bl
+# CODE-NEXT: IMAGE_REL_ARM64_BRANCH26 helper
+# CODE-NEXT: mov x4, #0xff
+# CODE-NEXT: mov w5, #0x5
+# CODE-NEXT: mov w6, #0x41
+# CODE-NEXT: mov w7, #0x13
+# CODE-NEXT: ret
+
+# DATA:      Contents of section .rdata:
+# DATA-NEXT: 0000 01000000 02000000 00000000 68692278
+# DATA-NEXT: 0010 00000000 00000000 88776655 44332211
+
+# OBJ:      Name: .text
+# OBJ:        IMAGE_SCN_ALIGN_8BYTES
+# OBJ-NEXT:   IMAGE_SCN_CNT_CODE
+# OBJ-NEXT:   IMAGE_SCN_MEM_EXECUTE
+# OBJ-NEXT:   IMAGE_SCN_MEM_READ
+# OBJ:      Name: .rdata
+# OBJ:        IMAGE_SCN_CNT_INITIALIZED_DATA
+# OBJ-NEXT:   IMAGE_SCN_MEM_READ
+# OBJ-NOT:    IMAGE_SCN_MEM_WRITE
+# OBJ:      Name: .bss
+# OBJ:        IMAGE_SCN_CNT_UNINITIALIZED_DATA
+# OBJ-NEXT:   IMAGE_SCN_MEM_READ
+# OBJ-NEXT:   IMAGE_SCN_MEM_WRITE
+# OBJ:      Symbols [
+# OBJ-NOT:    Name: unused
+# OBJ-NOT:    Name: Count
+# OBJ:        Name: add2
+# OBJ:        ComplexType: Function
+# OBJ-NEXT:   StorageClass: External
+# OBJ:        Name: helper
+# OBJ-NEXT:   Value: 0
+# OBJ-NEXT:   Section: IMAGE_SYM_UNDEFINED
