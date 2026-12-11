@@ -150,6 +150,17 @@ public:
   // compilation.
   bool hasPortableSysrootDir() const;
 
+  enum class PortableSysrootState { Missing, Incomplete, Complete };
+
+  /// Checks <driver dir>/../sysroot/msvc and stores its path in Root.
+  static PortableSysrootState getPortableSysroot(const Driver &D,
+                                                 std::string &Root);
+
+  /// True if an MSVC CRT can be found without explicit options: a complete
+  /// portable sysroot, or Visual Studio found through the environment, the
+  /// Setup Configuration API or the registry.
+  static bool hasMSVCInstallation(const Driver &D);
+
   void
   addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
                         llvm::opt::ArgStringList &CC1Args, BoundArch BA,

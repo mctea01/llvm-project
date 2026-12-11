@@ -632,7 +632,9 @@ static llvm::Triple computeTargetTriple(const Driver &D, StringRef TargetTriple,
                                         const ArgList &Args,
                                         StringRef ArchName = "") {
   // FIXME: Already done in Compilation *Driver::BuildCompilation
-  if (const Arg *A = Args.getLastArg(options::OPT_target))
+  // (which may also have replaced an MSVC target by MinGW).
+  if (const Arg *A = Args.getLastArg(options::OPT_target);
+      A && !D.ImplicitMinGW)
     TargetTriple = A->getValue();
 
   llvm::Triple Target(llvm::Triple::normalize(TargetTriple));
@@ -1453,6 +1455,83 @@ bool Driver::loadDefaultConfigFiles(llvm::cl::ExpansionContext &ExpCtx) {
   return false;
 }
 
+void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
+  // -fuse-ld=bfd selects another toolchain; lld-link, link and ld.lld are
+  // the MSVC toolchain's own linker styles (ld.lld means --msvc-coff).
+  StringRef UseLd = Args.getLastArgValue(options::OPT_fuse_ld_EQ);
+  if (IsCLMode() || IsDXCMode() || !SysRoot.empty() ||
+      Args.hasArg(options::OPT__SLASH_winsysroot,
+                  options::OPT__SLASH_vctoolsdir,
+                  options::OPT__SLASH_winsdkdir) ||
+      UseLd.starts_with_insensitive("bfd") ||
+      UseLd.equals_insensitive("lld-link") || UseLd.equals_insensitive("link") ||
+      UseLd.equals_insensitive("ld.lld"))
+    return;
+  // An explicit --target only takes part when it leaves the environment out
+  // (e.g. x86_64-pc-windows); x86_64-pc-windows-msvc keeps MSVC.
+  // Look at every component, since shorthands such as x86_64-windows-msvc
+  // are not in canonical order.
+  if (const Arg *A = Args.getLastArg(options::OPT_target)) {
+    SmallVector<StringRef, 4> Parts;
+    StringRef(A->getValue()).split(Parts, '-');
+    for (StringRef P : Parts)
+      if (llvm::Triple(("unknown-unknown-unknown-" + P).str())
+              .getEnvironment() != llvm::Triple::UnknownEnvironment)
+        return;
+  }
+  llvm::Triple T(llvm::Triple::normalize(TargetTriple));
+  if (T.getOS() != llvm::Triple::Win32 || !T.isWindowsMSVCEnvironment())
+    return;
+
+  // 1. <prefix>/sysroot/msvc, 2. Visual Studio (environment, setup API,
+  // registry): keep MSVC.
+  if (toolchains::MSVCToolChain::hasMSVCInstallation(*this))
+    return;
+
+  llvm::Triple GNU(T);
+  GNU.setVendorName("w64");
+  GNU.setEnvironment(llvm::Triple::GNU);
+  // Probe with the architecture that -m32/-m64 will select.
+  if (const Arg *A = Args.getLastArg(options::OPT_m32, options::OPT_m64)) {
+    llvm::Triple V = A->getOption().matches(options::OPT_m32)
+                         ? T.get32BitArchVariant()
+                         : T.get64BitArchVariant();
+    if (V.getArch() != llvm::Triple::UnknownArch && V.getArch() != T.getArch())
+      GNU.setArch(V.getArch());
+  }
+
+  // 3. <prefix>/sysroot/mingw, 4. a system mingw-w64 installation.
+  std::string MinGWRoot, ArchName;
+  toolchains::MinGW::FallbackSysroot Found =
+      toolchains::MinGW::findFallbackSysroot(*this, GNU, MinGWRoot, ArchName);
+  if (Found == toolchains::MinGW::FallbackSysroot::None)
+    return;
+
+  std::string MSVCRoot;
+  if (toolchains::MSVCToolChain::getPortableSysroot(*this, MSVCRoot) ==
+      toolchains::MSVCToolChain::PortableSysrootState::Incomplete)
+    Diag(diag::warn_drv_portable_msvc_sysroot_incomplete) << MSVCRoot;
+
+  // Use the spelling found on disk (e.g. i686, not i386), already adjusted
+  // for -m32/-m64, so that the MinGW toolchain finds the same directories.
+  // An arm64ec target sharing an aarch64 sysroot stays arm64ec.
+  llvm::Triple OnDisk(GNU);
+  OnDisk.setArchName(ArchName);
+  // ARM and Thumb share a sysroot (Windows on ARM is Thumb-2 only).
+  auto Family = [](const llvm::Triple &X) {
+    return X.getArch() == llvm::Triple::thumb ? llvm::Triple::arm
+                                              : X.getArch();
+  };
+  if (Family(OnDisk) == Family(GNU) &&
+      (OnDisk.getSubArch() == GNU.getSubArch() ||
+       GNU.getSubArch() == llvm::Triple::NoSubArch))
+    GNU = OnDisk;
+  TargetTriple = GNU.str();
+  if (Found == toolchains::MinGW::FallbackSysroot::Portable)
+    SysRoot = MinGWRoot;
+  ImplicitMinGW = true;
+}
+
 Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
   llvm::PrettyStackTraceString CrashInfo("Compilation construction");
 
@@ -1627,6 +1706,7 @@ Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
   }
   if (const Arg *A = Args.getLastArg(options::OPT__sysroot_EQ))
     SysRoot = A->getValue();
+  applyWindowsSysrootFallback(Args);
   if (const Arg *A = Args.getLastArg(options::OPT__dyld_prefix_EQ))
     DyldPrefix = A->getValue();
 

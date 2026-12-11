@@ -764,16 +764,17 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
   // /winsysroot unless the user selected a sysroot or SDK explicitly.
   if (!VCToolsDir && !WinSdkDir && !WinSysRoot &&
       !Args.hasArg(options::OPT__sysroot_EQ)) {
-    SmallString<128> Root(getPortablePrefix());
-    llvm::sys::path::append(Root, "sysroot", "msvc");
-    SmallString<128> VCDir(Root), SDKDir(Root);
-    llvm::sys::path::append(VCDir, "VC", "Tools", "MSVC");
-    llvm::sys::path::append(SDKDir, "Windows Kits");
-    if (getVFS().exists(VCDir) && getVFS().exists(SDKDir)) {
-      PortableSysRoot = std::string(Root);
+    std::string Root;
+    switch (getPortableSysroot(D, Root)) {
+    case PortableSysrootState::Complete:
+      PortableSysRoot = std::move(Root);
       WinSysRoot = StringRef(*PortableSysRoot);
-    } else if (getVFS().exists(Root)) {
+      break;
+    case PortableSysrootState::Incomplete:
       D.Diag(diag::warn_drv_portable_msvc_sysroot_incomplete) << Root;
+      break;
+    case PortableSysrootState::Missing:
+      break;
     }
   }
 
@@ -803,6 +804,41 @@ std::string MSVCToolChain::getPortablePrefix() const {
   llvm::sys::path::append(P, "..");
   llvm::sys::path::remove_dots(P, /*remove_dot_dot=*/true);
   return std::string(P);
+}
+
+static std::string portablePrefix(const Driver &D) {
+  SmallString<128> P(D.Dir);
+  llvm::sys::path::append(P, "..");
+  llvm::sys::path::remove_dots(P, /*remove_dot_dot=*/true);
+  return std::string(P);
+}
+
+MSVCToolChain::PortableSysrootState
+MSVCToolChain::getPortableSysroot(const Driver &D, std::string &Root) {
+  SmallString<128> P(portablePrefix(D));
+  llvm::sys::path::append(P, "sysroot", "msvc");
+  Root = std::string(P);
+  SmallString<128> VCDir(P), SDKDir(P);
+  llvm::sys::path::append(VCDir, "VC", "Tools", "MSVC");
+  llvm::sys::path::append(SDKDir, "Windows Kits");
+  if (D.getVFS().exists(VCDir) && D.getVFS().exists(SDKDir))
+    return PortableSysrootState::Complete;
+  if (D.getVFS().exists(P))
+    return PortableSysrootState::Incomplete;
+  return PortableSysrootState::Missing;
+}
+
+bool MSVCToolChain::hasMSVCInstallation(const Driver &D) {
+  std::string Root;
+  if (getPortableSysroot(D, Root) == PortableSysrootState::Complete)
+    return true;
+  std::string VCToolChainPath;
+  llvm::ToolsetLayout Layout;
+  return llvm::findVCToolChainViaEnvironment(D.getVFS(), VCToolChainPath,
+                                             Layout) ||
+         llvm::findVCToolChainViaSetupConfig(D.getVFS(), std::nullopt,
+                                             VCToolChainPath, Layout) ||
+         llvm::findVCToolChainViaRegistry(VCToolChainPath, Layout);
 }
 
 Tool *MSVCToolChain::getTool(Action::ActionClass AC) const {
