@@ -3,7 +3,7 @@
 ; ARGS: -i {dir}/inc
 ; ARGS: -g -i {dir}/inc
 ; ARGS: -i {dir}/inc -predefine "FLAG SETA 7"
-        GET     03-defs.inc
+        GET     defs.inc
         AREA    |.text|, CODE, READONLY
         IMPORT  weakfn, WEAK fallback
         EXPORT  f

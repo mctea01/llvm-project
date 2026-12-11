@@ -9,7 +9,6 @@ r       PROC
         add     x0, x0, ext
         adrp    x1, local
         add     x1, x1, local
-        ldr     x2, [x1, local]
         bl      ext
         b       %F1
         nop

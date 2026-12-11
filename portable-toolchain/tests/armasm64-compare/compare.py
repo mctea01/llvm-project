@@ -190,6 +190,55 @@ def normalize_core(c):
     return out + sorted(syms)
 
 
+def cstr(data):
+    return data.split(b"\0")[0].decode("utf-8", "replace")
+
+
+def where(c, relocs, pos, off):
+    """The section and offset that a SECREL relocation at pos points to."""
+    symidx = relocs.get(pos)
+    if symidx is None or symidx not in c.symbols:
+        return "?+0x%X" % off
+    sym = c.symbols[symidx]
+    base = 0 if sym["secdef"] else sym["value"]
+    return "%s+0x%X" % (c.section_of(sym), base + off)
+
+
+def describe_record(c, sec, relocs, rkind, rec, pos):
+    """One line for a CodeView symbol record; pos is where rec starts."""
+    try:
+        if rkind in (0x110F, 0x1110, 0x1146, 0x1147):
+            # S_LPROC32, S_GPROC32 and their _ID forms.
+            (_, _, _, size, dbgstart, dbgend, ftype, off, _,
+             flags) = struct.unpack_from("<IIIIIIIIHB", rec, 0)
+            return ("cv proc 0x%04X %s at %s size=0x%X dbg=0x%X-0x%X "
+                    "type=0x%X flags=0x%X" % (
+                        rkind, cstr(rec[35:]), where(c, relocs, pos + 28, off),
+                        size, dbgstart, dbgend, ftype, flags))
+        if rkind == 0x0006:
+            return "cv end"
+        if rkind == 0x1105:
+            off, _, flags = struct.unpack_from("<IHB", rec, 0)
+            return "cv label %s at %s flags=0x%X" % (
+                cstr(rec[7:]), where(c, relocs, pos, off), flags)
+        if rkind in (0x110C, 0x110D):
+            ftype, off = struct.unpack_from("<II", rec, 0)
+            kind = "ldata" if rkind == 0x110C else "gdata"
+            return "cv %s %s at %s type=0x%X" % (
+                kind, cstr(rec[10:]), where(c, relocs, pos + 4, off), ftype)
+        if rkind == 0x110E:
+            flags, off = struct.unpack_from("<II", rec, 0)
+            return "cv pub %s at %s flags=0x%X" % (
+                cstr(rec[10:]), where(c, relocs, pos + 4, off), flags)
+    except struct.error:
+        pass
+    text = rec[:256].hex()
+    words = " ".join(text[k:k + 8] for k in range(0, len(text), 8))
+    printable = "".join(chr(b) if 32 <= b < 127 else "." for b in rec[:256])
+    return "cv record 0x%04X len=%d %s |%s|" % (rkind, len(rec), words,
+                                                printable)
+
+
 def normalize_cv(c):
     """Read the CodeView records and line tables of all .debug$S sections."""
     out = []
@@ -222,7 +271,8 @@ def normalize_cv(c):
                                    "machine=0x%X" % (flags & 0xFF, flags >> 8,
                                                      machine))
                     else:
-                        out.append("cv record 0x%04X" % rkind)
+                        out.append(describe_record(c, sec, relocs, rkind,
+                                                   rec, r + 4))
                     r += 2 + reclen
             elif kind == 0xF3:
                 strings = d[body:end]

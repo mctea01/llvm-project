@@ -9,20 +9,40 @@
 # CHECK-NEXT:# 1 "{{.*}}directives.asm"
 # CHECK-NEXT:.Larmasm_area0:
 # CHECK-NEXT:# 1 "{{.*}}directives.asm"
-# CHECK-NEXT:	.p2align	2
+# CHECK-NEXT:	.p2align	3
 # CHECK-NEXT:	.globl	"sym@odd"
-# CHECK-NEXT:	.weak	wk
+# CHECK-NEXT:	.globl	wk
 # CHECK-NEXT:	.weak	maybe
+# CHECK-NEXT:# 4 "{{.*}}directives.asm"
+# CHECK-NEXT:	.set	maybe, wk
 ## MAP/FIELD and the string variable produce no output of their own.
 # CHECK-NEXT:# 10 "{{.*}}directives.asm"
 # CHECK-NEXT:ctx .req x19
 # CHECK-NEXT:# 27 "{{.*}}directives.asm"
+## An exported label in a code area gets the function type, and a
+## temporary twin for differences that armasm64 folds.
 # CHECK-NEXT:"sym@odd":
+# CHECK-NEXT:# 27 "{{.*}}directives.asm"
+# CHECK-NEXT:.Larmasm_f0:
+# CHECK-NEXT:# 27 "{{.*}}directives.asm"
+# CHECK-NEXT:	.def	"sym@odd"
+# CHECK-NEXT:# 27 "{{.*}}directives.asm"
+# CHECK-NEXT:	.type	32
+# CHECK-NEXT:# 27 "{{.*}}directives.asm"
+# CHECK-NEXT:	.endef
 # CHECK-NEXT:wk:
 # CHECK-NEXT:# 28 "{{.*}}directives.asm"
+# CHECK-NEXT:.Larmasm_f1:
+# CHECK-NEXT:# 28 "{{.*}}directives.asm"
+# CHECK-NEXT:	.def	wk
+# CHECK-NEXT:# 28 "{{.*}}directives.asm"
+# CHECK-NEXT:	.type	32
+# CHECK-NEXT:# 28 "{{.*}}directives.asm"
+# CHECK-NEXT:	.endef
+# CHECK-NEXT:# 28 "{{.*}}directives.asm"
 # CHECK-NEXT:	ldr	x0, [ctx, #8]
-## Macro bodies keep the lines of the definition; MEXIT and ELIF work.
 # CHECK-NEXT:# 17 "{{.*}}directives.asm"
+## Macro bodies keep the lines of the definition; MEXIT and ELIF work.
 # CHECK-NEXT:	mov	x0, #12
 # CHECK-NEXT:# 20 "{{.*}}directives.asm"
 # CHECK-NEXT:	mov	x1, #6
@@ -32,16 +52,18 @@
 # CHECK-NEXT:	mov	x2, #2
 # CHECK-NEXT:# 24 "{{.*}}directives.asm"
 # CHECK-NEXT:	nop
-## $S. is replaced by the value of S.
 # CHECK-NEXT:# 32 "{{.*}}directives.asm"
+## $S. is replaced by the value of S.
 # CHECK-NEXT:prefix_end:
+# CHECK-NEXT:# 32 "{{.*}}directives.asm"
+# CHECK-NEXT:.Larmasm_f2:
 # CHECK-NEXT:# 32 "{{.*}}directives.asm"
 # CHECK-NEXT:	b	maybe
 # CHECK-NEXT:	.section	.rdata,"dr"
 # CHECK-NEXT:# 33 "{{.*}}directives.asm"
 # CHECK-NEXT:.Larmasm_area1:
 # CHECK-NEXT:# 33 "{{.*}}directives.asm"
-# CHECK-NEXT:	.p2align	2
+# CHECK-NEXT:	.p2align	3
 # CHECK-NEXT:	.balign	2
 # CHECK-NEXT:# 34 "{{.*}}directives.asm"
 # CHECK-NEXT:	.hword	1, 2
@@ -59,8 +81,8 @@
 # CHECK-NEXT:	.comm	shared, 16
 # CHECK-EMPTY:
 
-## The translation assembles; EXPORT [WEAK] and EXTERN [WEAK] become weak
-## externals and -guard:ehcont sets the EH continuation bit in @feat.00.
+## The translation assembles; EXTERN with WEAK makes a weak external and
+## -guard:ehcont sets the EH continuation bit in @feat.00.
 # RUN: llvm-armasm64 -nologo -guard:ehcont %S/Inputs/directives.asm -o %t.obj
 # RUN: llvm-readobj --symbols %t.obj | FileCheck %s --check-prefix=SYMS
 # SYMS:      Name: @feat.00
@@ -69,9 +91,19 @@
 # SYMS-NEXT: BaseType: Null
 # SYMS-NEXT: ComplexType: Null
 # SYMS-NEXT: StorageClass: Static
-# SYMS:      Name: wk
-# SYMS:      StorageClass: WeakExternal
 # SYMS:      Name: maybe
 # SYMS:      StorageClass: WeakExternal
 # SYMS:      Name: shared
 # SYMS-NEXT: Value: 16
+
+## armasm64 rejects WEAK on EXPORT, and ignores [WEAK] on IMPORT with a
+## warning.
+# RUN: echo ' AREA |.text|, CODE' > %t.weak.asm
+# RUN: echo ' EXPORT f [WEAK]' >> %t.weak.asm
+# RUN: echo ' IMPORT g [WEAK]' >> %t.weak.asm
+# RUN: echo 'f b g' >> %t.weak.asm
+# RUN: echo ' END' >> %t.weak.asm
+# RUN: not llvm-armasm64 -nologo %t.weak.asm -o %t.weak.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=WEAK
+# WEAK: (2) : error: WEAK attribute does not pertain to a relocatable module; use IMPORT sym, WEAK alias for a weak reference
+# WEAK: (3) : warning: [WEAK] attribute does not pertain to a relocatable module; ignored

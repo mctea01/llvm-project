@@ -34,8 +34,8 @@
 
 ## -g does not change the code.
 # RUN: llvm-armasm64 -nologo -i %S/Inputs/inc %S/Inputs/include.asm -o plain.obj
-# RUN: llvm-objcopy -O binary --only-section=.text inc.obj inc.text
-# RUN: llvm-objcopy -O binary --only-section=.text plain.obj plain.text
+# RUN: llvm-objcopy --dump-section=.text=inc.text inc.obj
+# RUN: llvm-objcopy --dump-section=.text=plain.text plain.obj
 # RUN: cmp inc.text plain.text
 
 ## -gh:SHA1 picks the checksum, and -machine ARM64EC is recorded.

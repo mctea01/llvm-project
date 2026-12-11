@@ -170,6 +170,8 @@ private:
 
   bool parseArgs(ArrayRef<const char *> Argv);
   void checkUndefined(const MCContext &Ctx, const armasm::Translator &T);
+  void clearFunctionTypes(SmallVectorImpl<char> &ObjBuf,
+                          const armasm::Translator &T);
   bool writeListing(MCContext &Ctx, const MCAssembler &Asm, StringRef ObjData,
                     const armasm::Translator &T);
   bool assemble(StringRef Source);
@@ -506,6 +508,44 @@ static std::string hexText(uint64_t V, unsigned Digits) {
 // with the offset and bytes it produced. The bytes come from the finished
 // object, so relocated fields read as the linker will see them before it
 // applies the relocations.
+// Write type 0 for the symbols that have the function type only to keep
+// branches to them as relocations; see Translator::dropsFunctionType.
+void Driver::clearFunctionTypes(SmallVectorImpl<char> &ObjBuf,
+                                const armasm::Translator &T) {
+  StringRef Data(ObjBuf.data(), ObjBuf.size());
+  auto ObjOrErr = object::COFFObjectFile::create(MemoryBufferRef(Data, ""));
+  if (!ObjOrErr) {
+    consumeError(ObjOrErr.takeError());
+    return;
+  }
+  object::COFFObjectFile &Obj = **ObjOrErr;
+  size_t EntSize = Obj.getSymbolTableEntrySize();
+  // The type field follows the name, value and section number.
+  size_t TypeOff = EntSize == sizeof(object::coff_symbol32) ? 16 : 14;
+  uint32_t N = Obj.getNumberOfSymbols();
+  for (uint32_t I = 0; I < N; ++I) {
+    Expected<object::COFFSymbolRef> Sym = Obj.getSymbol(I);
+    if (!Sym) {
+      consumeError(Sym.takeError());
+      return;
+    }
+    I += Sym->getNumberOfAuxSymbols();
+    if (!Sym->isFunctionDefinition() &&
+        Sym->getComplexType() != COFF::IMAGE_SYM_DTYPE_FUNCTION)
+      continue;
+    Expected<StringRef> Name = Obj.getSymbolName(*Sym);
+    if (!Name) {
+      consumeError(Name.takeError());
+      continue;
+    }
+    if (!T.dropsFunctionType(*Name))
+      continue;
+    size_t Off = reinterpret_cast<const char *>(Sym->getRawPtr()) -
+                 Data.data() + TypeOff;
+    support::endian::write16le(ObjBuf.data() + Off, 0);
+  }
+}
+
 bool Driver::writeListing(MCContext &Ctx, const MCAssembler &Asm,
                           StringRef ObjData, const armasm::Translator &T) {
   struct SecData {
@@ -667,6 +707,7 @@ bool Driver::assemble(StringRef Source) {
   TO.Predefines = Opts.Predefines;
   TO.NoEscapes = Opts.NoEscapes;
   TO.CodeView = Opts.Debug && !Opts.Dwarf && !Opts.EmitGnu;
+  TO.CodeViewObjInfo = !Opts.Debug && !Opts.EmitGnu;
   TO.ChecksumSHA1 = Opts.ChecksumSHA1;
   TO.ObjectName = Opts.Output;
   TO.Arm64EC = Opts.Arm64EC;
@@ -811,6 +852,8 @@ bool Driver::assemble(StringRef Source) {
   checkUndefined(Ctx, T);
   if (Errors)
     return false;
+
+  clearFunctionTypes(ObjBuf, T);
 
   std::error_code EC;
   ToolOutputFile Out(Opts.Output, EC, sys::fs::OF_None);

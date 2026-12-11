@@ -19,6 +19,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/SHA1.h"
 #include "llvm/Support/SHA256.h"
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -282,6 +283,37 @@ struct Translator::Impl {
   std::vector<std::string> CVFuncComdat;
   std::string CurArea;
   StringMap<std::string> AreaComdats;
+  // The last line given a .cv_loc in the open code range, so a line that
+  // writes several instructions gets one line table entry.
+  unsigned CVLastFile = 0, CVLastLine = 0;
+  // Where the line table entry of the next line goes, after an ALIGN.
+  size_t PendingCVPos = std::string::npos;
+
+  // Areas with the CODE attribute, and whether the current one is one.
+  StringSet<> CodeAreas;
+  bool CurCode = false;
+  // Symbol types. armasm64 gives an exported label in a code area the
+  // function type, and a PROC label only with -g. MC keeps a branch to a
+  // symbol of function type as a relocation, as armasm64 does for these
+  // labels, so every PROC label gets the type here, and the driver clears
+  // it in the object where armasm64 would not set it.
+  StringSet<> ExportedSyms;
+  StringSet<> FuncAttrSyms;   // EXPORT sym [FUNC]
+  StringMap<bool> CodeLabels; // label in a code area -> defined by PROC
+  StringSet<> TypedSyms;
+  // A label in a code area gets a temporary twin at the same address, and a
+  // symbol in an expression with a subtraction is written as a placeholder
+  // that becomes that twin at the end when the label is in the area of the
+  // expression. MC keeps a relocation for a difference that starts at a
+  // function symbol; armasm64 folds it when both ends are in one section.
+  StringMap<std::string> LabelTwins; // label -> .Larmasm_fN
+  StringMap<std::string> LabelAreas; // label -> area it is defined in
+  struct DiffAlias {
+    std::string Name, Area;
+  };
+  std::vector<DiffAlias> DiffAliases;
+  std::map<std::pair<std::string, std::string>, unsigned> DiffAliasIds;
+  unsigned DiffDepth = 0;
 
   // Listing: every processed line, and the label pair around its bytes.
   struct ListEntry {
@@ -388,7 +420,8 @@ struct Translator::Impl {
     return R + "\"";
   }
 
-  unsigned cvFile(unsigned F) {
+  // The .cv_file number of a file; Text gets the directive on first use.
+  unsigned cvFile(unsigned F, std::string &Text) {
     if (CVFileIds.size() <= F)
       CVFileIds.resize(F + 1, 0);
     if (CVFileIds[F])
@@ -399,22 +432,24 @@ struct Translator::Impl {
     sys::fs::make_absolute(Path);
     sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
     std::string Sum = F < FileChecksums.size() ? FileChecksums[F] : "";
-    if (Sum.empty())
-      emit("\t.cv_file\t" + Twine(Id) + " " + cvQuote(Path));
-    else
-      emit("\t.cv_file\t" + Twine(Id) + " " + cvQuote(Path) + " \"" + Sum +
-           "\" " + Twine(Opts.ChecksumSHA1 ? 2 : 3));
+    Text += "\t.cv_file\t" + std::to_string(Id) + " " + cvQuote(Path);
+    if (!Sum.empty())
+      Text += " \"" + Sum + "\" " + (Opts.ChecksumSHA1 ? "2" : "3");
+    Text += "\n";
     return Id;
   }
 
-  // Called right before an instruction.
+  // Called right before a line writes bytes in a code area. The entry for
+  // an ALIGN line goes to the next line that writes bytes, placed before
+  // the padding: armasm64 gives no entry to an ALIGN that pads nothing.
   void cvLoc() {
-    if (!Opts.CodeView)
+    if (!Opts.CodeView || !CurCode)
       return;
     Loc L = MacroStack.empty() ? Cur : MacroStack.front()->CallLoc;
     if (L.File == 0 || L.File >= Files.size())
       return;
-    unsigned FileId = cvFile(L.File);
+    std::string Text;
+    unsigned FileId = cvFile(L.File, Text);
     if (!CVOpen) {
       CVOpen = true;
       auto [It, New] = AreaCVFunc.try_emplace(CurArea, NextCVFunc);
@@ -423,12 +458,38 @@ struct Translator::Impl {
         ++NextCVFunc;
         CVFuncEnds.push_back(0);
         CVFuncComdat.push_back(AreaComdats.lookup(CurArea));
-        emit("\t.cv_func_id\t" + Twine(CVFunc));
-        emit(".Larmasm_cvb" + Twine(CVFunc) + ":");
+        Text += "\t.cv_func_id\t" + std::to_string(CVFunc) + "\n";
+        Text += ".Larmasm_cvb" + std::to_string(CVFunc) + ":\n";
       }
+      CVLastFile = CVLastLine = 0;
     }
-    emit("\t.cv_loc\t" + Twine(CVFunc) + " " + Twine(FileId) + " " +
-         Twine(L.Line) + " 0 is_stmt 1");
+    if (FileId != CVLastFile || L.Line != CVLastLine) {
+      CVLastFile = FileId;
+      CVLastLine = L.Line;
+      Text += "\t.cv_loc\t" + std::to_string(CVFunc) + " " +
+              std::to_string(FileId) + " " + std::to_string(L.Line) +
+              " 0 is_stmt 1\n";
+    }
+    if (PendingCVPos != std::string::npos) {
+      // A line marker follows PendingCVPos, so the inserted lines do not
+      // shift the lines of the text after them.
+      Out.insert(PendingCVPos, Text);
+      PendingCVPos = std::string::npos;
+      return;
+    }
+    if (!Text.empty()) {
+      Text.pop_back();
+      emit(Text);
+    }
+  }
+
+  // An ALIGN in a code area: its padding goes with the next line that
+  // writes bytes.
+  void cvAlign() {
+    if (!Opts.CodeView || !CurCode)
+      return;
+    OutNext = 0; // the next emit() writes a line marker
+    PendingCVPos = Out.size();
   }
 
   // Ends the current code range, before a section switch.
@@ -438,6 +499,8 @@ struct Translator::Impl {
     unsigned K = ++CVFuncEnds[CVFunc];
     emit(".Larmasm_cve" + Twine(CVFunc) + "_" + Twine(K) + ":");
     CVOpen = false;
+    CVLastFile = CVLastLine = 0;
+    PendingCVPos = std::string::npos;
   }
 
   void emitCodeViewSection() {
@@ -465,7 +528,8 @@ struct Translator::Impl {
     emit("\t.short\t.Larmasm_cvc1-.Larmasm_cvc0");
     emit(".Larmasm_cvc0:");
     emit("\t.short\t4412"); // S_COMPILE3
-    emit("\t.long\t3");
+    // Language 3 (MASM); flag 0x200 is NoDbgInfo.
+    emit("\t.long\t" + Twine(Opts.CodeView ? 3 : 0x203));
     emit("\t.short\t" + Twine(Machine));
     for (int I = 0; I < 2; ++I) {
       emit("\t.short\t" + Twine(LLVM_VERSION_MAJOR));
@@ -479,6 +543,8 @@ struct Translator::Impl {
     emit(".Larmasm_cvc1:");
     emit(".Larmasm_cvs1:");
     emit("\t.p2align\t2");
+    if (!Opts.CodeView)
+      return;
     auto lineTable = [&](unsigned F) {
       emit("\t.cv_linetable\t" + Twine(F) + ", .Larmasm_cvb" + Twine(F) +
            ", .Larmasm_cve" + Twine(F) + "_" + Twine(CVFuncEnds[F]));
@@ -501,7 +567,7 @@ struct Translator::Impl {
     }
   }
 
-  void emitLabel(StringRef Label) {
+  void emitLabel(StringRef Label, bool Proc = false) {
     if (Label.empty())
       return;
     if (isDigit(Label[0])) {
@@ -516,6 +582,73 @@ struct Translator::Impl {
     }
     KnownSyms.insert(Label);
     emit(quoteSym(Label) + ":");
+    if (CurCode) {
+      std::string Twin = ".Larmasm_f" + std::to_string(LabelTwins.size());
+      if (LabelTwins.try_emplace(Label, Twin).second)
+        emit(Twin + ":");
+      LabelAreas[Label] = CurArea;
+      CodeLabels.try_emplace(Label, Proc);
+      maybeType(Label);
+    }
+  }
+
+  // Give a label the function type for MC; see TypedSyms.
+  void maybeType(StringRef Name) {
+    if (TypedSyms.contains(Name))
+      return;
+    auto It = CodeLabels.find(Name);
+    if (It == CodeLabels.end())
+      return;
+    if (!It->second && !ExportedSyms.contains(Name))
+      return;
+    TypedSyms.insert(Name);
+    emitFunctionType(quoteSym(Name));
+  }
+
+  // The placeholder to write for a symbol inside a difference.
+  std::string diffSymbol(StringRef Name) {
+    auto [It, New] = DiffAliasIds.try_emplace(
+        std::make_pair(Name.str(), CurArea), DiffAliases.size());
+    if (New)
+      DiffAliases.push_back({Name.str(), CurArea});
+    return ".Larmasm_d" + std::to_string(It->second);
+  }
+
+  // Replace each placeholder for a symbol in a difference by the label's
+  // twin when the label is in the area of the expression, and by the symbol
+  // itself otherwise.
+  void replaceDiffSymbols() {
+    if (DiffAliases.empty())
+      return;
+    std::vector<std::string> Rep;
+    for (const DiffAlias &D : DiffAliases) {
+      auto Twin = LabelTwins.find(D.Name);
+      if (Twin != LabelTwins.end() && LabelAreas.lookup(D.Name) == D.Area)
+        Rep.push_back(Twin->second);
+      else
+        Rep.push_back(quoteSym(D.Name));
+    }
+    static constexpr StringLiteral Prefix(".Larmasm_d");
+    std::string R;
+    R.reserve(Out.size());
+    StringRef S = Out;
+    while (true) {
+      size_t P = S.find(Prefix);
+      if (P == StringRef::npos)
+        break;
+      size_t E = P + Prefix.size();
+      while (E < S.size() && isDigit(S[E]))
+        ++E;
+      unsigned N = 0;
+      R += S.substr(0, P);
+      if (!S.slice(P + Prefix.size(), E).getAsInteger(10, N) && N < Rep.size())
+        R += Rep[N];
+      else
+        R += S.slice(P, E);
+      S = S.substr(E);
+    }
+    R += S;
+    Out = std::move(R);
   }
 
   // ---- files -------------------------------------------------------------
@@ -1230,6 +1363,8 @@ struct Translator::Impl {
     switch (E.Kind) {
     case Expr::Sym:
       noteUse(E.S);
+      if (DiffDepth)
+        return diffSymbol(E.S);
       return quoteSym(E.S);
     case Expr::LocalRef:
       return E.S;
@@ -1247,8 +1382,11 @@ struct Translator::Impl {
       return "(" + Op + *A + ")";
     }
     case Expr::Bin: {
+      bool Diff = E.S == "-";
+      DiffDepth += Diff;
       auto A = print(*E.A, Err);
       auto B = print(*E.B, Err);
+      DiffDepth -= Diff;
       if (!A || !B)
         return std::nullopt;
       std::string Op = E.S;
@@ -1490,6 +1628,7 @@ struct Translator::Impl {
 
   // Data definition with an implicit alignment (0 for none).
   void doData(const Stmt &St, StringRef Dir, unsigned Align, bool Bytes) {
+    cvLoc();
     if (Align > 1)
       emit("\t.balign\t" + Twine(Align));
     emitLabel(St.Label);
@@ -1738,6 +1877,7 @@ struct Translator::Impl {
       emit("\t.section\t" + Prev->second);
       CurAreaStart = AreaStarts[Id];
       CurArea = Id;
+      CurCode = CodeAreas.contains(Id);
       LocalLabels.clear();
       return;
     }
@@ -1801,6 +1941,11 @@ struct Translator::Impl {
     else if (!Key.empty())
       Operands += ",one_only," + quoteSym(Key);
     emit("\t.section\t" + Operands);
+    if (Code)
+      CodeAreas.insert(Id);
+    else
+      CodeAreas.erase(Id);
+    CurCode = Code;
     bool First = Prev == OpenedAreas.end();
     OpenedAreas[Id] = Operands;
     CurArea = Id;
@@ -1811,7 +1956,8 @@ struct Translator::Impl {
       AreaStarts[Id] = Start;
       CurAreaStart = Start;
       emit(Start + ":");
-      emit("\t.p2align\t" + Twine(Align.value_or(2)));
+      // Without ALIGN, armasm64 aligns an area to 8 bytes.
+      emit("\t.p2align\t" + Twine(Align.value_or(3)));
     } else if (Align)
       emit("\t.p2align\t" + Twine(*Align));
     LocalLabels.clear();
@@ -1835,13 +1981,14 @@ struct Translator::Impl {
         error("EXPORT needs a symbol name");
         continue;
       }
-      bool Weak = false, Func = false;
+      bool Func = false;
       SmallVector<StringRef, 4> AL;
       Attrs.split(AL, ',', -1, false);
       for (StringRef A : AL) {
         std::string U = upper(A.trim());
         if (U == "WEAK")
-          Weak = true;
+          error("WEAK attribute does not pertain to a relocatable module; "
+                "use IMPORT sym, WEAK alias for a weak reference");
         else if (U == "FUNC")
           Func = true;
         else if (U == "DATA")
@@ -1851,9 +1998,14 @@ struct Translator::Impl {
       }
       noteUse(It);
       std::string Q = quoteSym(It);
-      emit(Twine("\t") + (Weak ? ".weak" : ".globl") + "\t" + Q);
+      emit("\t.globl\t" + Q);
+      ExportedSyms.insert(It);
       if (Func)
+        FuncAttrSyms.insert(It);
+      if (Func && TypedSyms.insert(It).second)
         emitFunctionType(Q);
+      else
+        maybeType(It);
     }
   }
 
@@ -1875,7 +2027,10 @@ struct Translator::Impl {
     bool Weak = false;
     size_t Br = Sym.find('[');
     if (Br != StringRef::npos) {
-      Weak = upper(Sym.slice(Br + 1, Sym.rfind(']')).trim()) == "WEAK";
+      std::string A = upper(Sym.slice(Br + 1, Sym.rfind(']')).trim());
+      warning("[" + A +
+              "] attribute does not pertain to a relocatable "
+              "module; ignored");
       Sym = Sym.substr(0, Br).trim();
     }
     if (Sym.size() >= 2 && Sym.front() == '|' && Sym.back() == '|')
@@ -2269,9 +2424,13 @@ struct Translator::Impl {
         error(Op + " needs a label");
         return Flow::Normal;
       }
-      emitLabel(St.Label);
-      if (!isDigit(St.Label[0]))
+      if (!CurCode && Opts.CodeView && !isDigit(St.Label[0])) {
+        // Outside a code area there is no twin; type it as before.
+        emitLabel(St.Label);
         emitFunctionType(quoteSym(St.Label));
+      } else {
+        emitLabel(St.Label, /*Proc=*/true);
+      }
     } else if (Op == "ENDP" || Op == "ENDFUNC") {
       emitLabel(St.Label);
     } else if (Op == "DCB") {
@@ -2286,6 +2445,7 @@ struct Translator::Impl {
       doData(St, ".inst", 4, false);
     } else if (Op == "DCFS" || Op == "DCFSU" || Op == "DCFD" || Op == "DCFDU") {
       bool Single = Op.substr(0, 4) == "DCFS";
+      cvLoc();
       if (Op.size() == 4)
         emit("\t.balign\t4");
       emitLabel(St.Label);
@@ -2293,6 +2453,7 @@ struct Translator::Impl {
       emit(Twine("\t") + (Single ? ".single" : ".double") + "\t" + St.Rest);
     } else if (Op == "SPACE" || Op == "%") {
       emitLabel(St.Label);
+      cvLoc();
       listMark();
       emit("\t.zero\t" + exprText(St.Rest));
     } else if (Op == "FILL") {
@@ -2314,6 +2475,7 @@ struct Translator::Impl {
         return Flow::Normal;
       }
       emitLabel(St.Label);
+      cvLoc();
       listMark();
       emit("\t.fill\t" + Twine(*N / Size) + ", " + Twine(Size) + ", " +
            Twine(V));
@@ -2330,6 +2492,7 @@ struct Translator::Impl {
       int64_t Offset = 0;
       if (A.size() > 1 && !A[1].empty())
         Offset = evalInt(A[1]).value_or(0);
+      cvAlign();
       listMark();
       if (Offset % N) {
         // Pad until the location is Offset bytes past a multiple of N,
@@ -2503,7 +2666,9 @@ struct Translator::Impl {
     process(linesOf(F), /*InMacro=*/false);
     listEnd();
     cvClose();
-    if (Opts.CodeView && Errors == 0)
+    if (Errors == 0)
+      replaceDiffSymbols();
+    if ((Opts.CodeView || Opts.CodeViewObjInfo) && Errors == 0)
       emitCodeViewSection();
     Result = std::move(Out);
     return Errors == 0;
@@ -2547,6 +2712,12 @@ std::vector<ListingLine> Translator::getListing() const {
     R.push_back(std::move(L));
   }
   return R;
+}
+
+bool Translator::dropsFunctionType(StringRef Name) const {
+  auto It = P->CodeLabels.find(Name);
+  return It != P->CodeLabels.end() && It->second && !P->Opts.CodeView &&
+         !P->FuncAttrSyms.contains(Name);
 }
 
 const std::string *Translator::getSourceLine(StringRef File,

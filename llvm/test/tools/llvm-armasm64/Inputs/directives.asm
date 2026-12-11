@@ -1,7 +1,7 @@
         AREA    |.text$mn|, CODE, READONLY
         EXPORT  |sym@odd|
-        EXPORT  wk [WEAK]
-        EXTERN  maybe [WEAK]
+        EXPORT  wk
+        EXTERN  maybe, WEAK wk
         MAP     0
 fa      FIELD   8
 fb      FIELD   4

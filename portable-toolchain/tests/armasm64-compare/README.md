@@ -60,6 +60,16 @@ $b = "build-armasm\bin"
 | `-list [檔名.lst]` | 寫清單檔，每行原始碼旁列出偏移和產生的位元組；`+` 是巨集展開的行，`-` 是 `IF` 為假而略過的行。沒給檔名就用原始檔名加 `.lst` |
 | `-sourcelink:檔案` | 目前只檢查檔案存在並警告，還不會寫進目的檔 |
 
+沒有 `-g` 時，和 armasm64 一樣仍會寫一個 `.debug$S`，只含 `S_OBJNAME` 和旗標為 NoDbgInfo 的 `S_COMPILE3`，沒有行號表。
+
+## 和 armasm64 已知的差別
+
+- `EXPORT 符號 [WEAK]` 是錯誤（armasm64 回 A2039）；`IMPORT 符號 [WEAK]` 只警告並忽略。弱參考請用 `IMPORT 符號, WEAK 別名`。
+- 沒寫 `ALIGN` 的 `AREA` 對齊 8 位元組。
+- 我們接受 `RN`、`DCI` 和巨集參數預設值（`$n=1`），armasm64 不接受，所以比對案例不使用它們。
+- armasm64 的 `GET` 不接受數字開頭的檔名。
+- `-g` 時 armasm64 還會寫 `S_GPROC32`、`S_END`、`S_LABEL32`、`S_LDATA32`、`S_GDATA32`，`-sourcelink` 時寫一筆 0x117E 記錄；這些我們還沒寫。`compare.py` 會把它們解出來放在報告裡。
+
 ## 和 Microsoft armasm64 比對
 
 ```powershell

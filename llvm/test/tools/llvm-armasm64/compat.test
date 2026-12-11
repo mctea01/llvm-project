@@ -1,0 +1,60 @@
+## Object details that follow Microsoft armasm64.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo %S/Inputs/compat.asm -o plain.obj
+# RUN: llvm-readobj --sections --symbols -r plain.obj | FileCheck %s --check-prefixes=OBJ,PLAIN
+# RUN: llvm-objdump -s -j .text plain.obj | FileCheck %s --check-prefix=DATA
+# RUN: llvm-armasm64 -nologo -g %S/Inputs/compat.asm -o debug.obj
+# RUN: llvm-readobj --sections --symbols -r debug.obj | FileCheck %s --check-prefixes=OBJ,DEBUG
+# RUN: llvm-objdump -s -j .text debug.obj | FileCheck %s --check-prefix=DATA
+
+## An area without ALIGN is aligned to 8 bytes.
+# OBJ:       Name: .text
+# OBJ:       IMAGE_SCN_ALIGN_16BYTES
+# OBJ:       Name: .data
+# OBJ:       IMAGE_SCN_ALIGN_8BYTES
+
+## Branches to exported labels and differences across sections keep their
+## relocations; a difference inside .text is folded.
+# OBJ:       Section (1) .text {
+# OBJ-NEXT:    0x0 IMAGE_REL_ARM64_BRANCH26 Alt
+# OBJ-NEXT:  }
+# OBJ-NEXT:  Section (2) .data {
+# OBJ-NEXT:    0x0 IMAGE_REL_ARM64_REL32 Proc1
+# OBJ-NEXT:  }
+# DATA:      0010 edffffff c0035fd6
+
+## A PROC label has the function type only with -g; an exported label in a
+## code area always has it.
+# OBJ:         Name: Proc1
+# PLAIN:       ComplexType: Null (0x0)
+# DEBUG:       ComplexType: Function (0x2)
+# OBJ:         Name: Alt
+# OBJ:         ComplexType: Function (0x2)
+
+## Without -g, .debug$S holds S_OBJNAME and an S_COMPILE3 that says the
+## object has no debug information.
+# RUN: llvm-readobj --codeview plain.obj | FileCheck %s --check-prefix=NODBG
+# NODBG:      ObjNameSym {
+# NODBG:        ObjectName: {{.*}}plain.obj
+# NODBG:      Compile3Sym {
+# NODBG-NEXT:   Kind: S_COMPILE3 (0x113C)
+# NODBG-NEXT:   Language: Masm (0x3)
+# NODBG-NEXT:   Flags [ (0x200)
+# NODBG-NEXT:     NoDbgInfo (0x200)
+# NODBG-NEXT:   ]
+# NODBG-NOT:  FunctionLineTable
+
+## A line that writes several instructions has one line table entry, and an
+## ALIGN gives its padding to the next line that writes bytes.
+# RUN: llvm-readobj --codeview debug.obj | FileCheck %s --check-prefix=LINES
+# LINES:      FunctionLineTable [
+# LINES:        +0x0 [
+# LINES-NEXT:     LineNumberStart: 6
+# LINES:        +0x4 [
+# LINES-NEXT:     LineNumberStart: 7
+# LINES:        +0x8 [
+# LINES-NEXT:     LineNumberStart: 10
+# LINES:        +0x14 [
+# LINES-NEXT:     LineNumberStart: 11
+# LINES-NOT:    LineNumberStart

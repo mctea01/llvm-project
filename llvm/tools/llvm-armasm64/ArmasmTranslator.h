@@ -37,6 +37,9 @@ struct TranslatorOptions {
   // -g: write CodeView line information (.cv_* directives) and a .debug$S
   // section with S_OBJNAME and S_COMPILE3 records.
   bool CodeView = false;
+  // Without -g: still write S_OBJNAME and an S_COMPILE3 record that says
+  // the object has no debug information, as armasm64 does.
+  bool CodeViewObjInfo = false;
   // -gh:SHA1 picks SHA-1 source checksums; SHA-256 is the default.
   bool ChecksumSHA1 = false;
   // The object file path for S_OBJNAME, and the CPU for S_COMPILE3.
@@ -89,6 +92,10 @@ public:
   // Where a name was first used as a symbol, for diagnostics about it.
   // Returns false if the name was never seen in an operand or expression.
   bool getFirstUse(StringRef Name, std::string &File, unsigned &Line) const;
+
+  // True if the symbol has the function type in the object only so that MC
+  // keeps branches to it as relocations; armasm64 writes type 0 for it.
+  bool dropsFunctionType(StringRef Name) const;
 
   // The lines processed by run(), when TranslatorOptions::Listing is set.
   std::vector<ListingLine> getListing() const;

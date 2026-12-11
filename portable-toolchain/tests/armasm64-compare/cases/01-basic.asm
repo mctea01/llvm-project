@@ -11,13 +11,13 @@
 Count   SETA    3
 
         MACRO
-$lab    ADDN    $reg, $n=1
+$lab    ADDN    $reg, $n
 $lab    add     $reg, $reg, #$n
         MEND
 
 add2    PROC
         ADDN    x0, 2
-again   ADDN    x1
+again   ADDN    x1, 1
         IF Count > 2
         mov     x2, #Count
         ELSE
