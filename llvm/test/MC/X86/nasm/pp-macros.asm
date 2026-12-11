@@ -39,3 +39,31 @@ db BAR, bar, Bar
 %define G() 7
 db F(), F( ), G()
 ; CHECK-NEXT: db 42, 42, 7
+
+; %substr starts below 1 count as 1; %ifnum rejects floating-point constants.
+%substr X 'abcdef', 0, 3
+db X
+%substr Y 'abcdef', -1, 3
+db Y
+%substr Z 'abcdef', 0
+db Z
+%substr W 'abcdef', 2, -2
+db W
+%define V 1.0
+%ifnum V
+db 1
+%endif
+%ifnum 1e3
+db 2
+%endif
+%ifnum 0x10
+db 3
+%endif
+%ifnum 1.5e
+db 4
+%endif
+; CHECK-NEXT: db 'abc'
+; CHECK-NEXT: db 'abc'
+; CHECK-NEXT: db 'a'
+; CHECK-NEXT: db 'bcde'
+; CHECK-NEXT: db 3

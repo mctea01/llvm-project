@@ -934,7 +934,11 @@ bool NasmPreprocessor::evaluateCondition(StringRef Kind,
                                (Args[I].Kind == TK_Op &&
                                 (Args[I].Text == "-" || Args[I].Text == "+"))))
       ++I;
-    Res = I < Args.size() && Args[I].Kind == TK_Number;
+    // Floating-point constants are not numbers here.
+    bool IsFloat = false;
+    if (I < Args.size() && Args[I].Kind == TK_Number)
+      nasm::scanNumber(Args[I].Text.c_str(), IsFloat);
+    Res = I < Args.size() && Args[I].Kind == TK_Number && !IsFloat;
   } else if (Kind == "str") {
     Res = !Args.empty() && Args[0].Kind == TK_String;
   } else if (Kind == "token") {
@@ -1191,9 +1195,9 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
         return true;
       }
       int64_t Size = S.size();
-      int64_t B = Start - 1;
+      // Starts below 1 count as 1 before a positive length is applied.
+      int64_t B = std::clamp<int64_t>(Start - 1, 0, Size);
       int64_t E = Len < 0 ? Size + Len + 1 : B + Len;
-      B = std::clamp<int64_t>(B, 0, Size);
       E = std::clamp<int64_t>(E, B, Size);
       M.Body.push_back({TK_String, quoteString(S.substr(B, E - B))});
     }
