@@ -14,7 +14,7 @@
 # CHECK-NEXT:	.globl	wk
 # CHECK-NEXT:	.weak	maybe
 # CHECK-NEXT:# 4 "{{.*}}directives.asm"
-# CHECK-NEXT:	.set	maybe, wk
+# CHECK-NEXT:	.set	maybe, alt
 ## MAP/FIELD and the string variable produce no output of their own.
 # CHECK-NEXT:# 10 "{{.*}}directives.asm"
 # CHECK-NEXT:ctx .req x19

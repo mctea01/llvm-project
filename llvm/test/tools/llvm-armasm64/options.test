@@ -17,16 +17,16 @@
 # NOPD-NEXT: bl
 
 ## IMPORT with a WEAK alias makes a weak external that searches the alias,
-## which has to be external, as armasm64 requires.
+## which has to be imported, as armasm64 requires.
 # RUN: llvm-readobj --symbols include.obj | FileCheck %s --check-prefix=WEAK
 # WEAK:      Name: weakfn
 # WEAK:      StorageClass: WeakExternal
 # WEAK:      AuxWeakExternal {
 # WEAK-NEXT:   Linked: fallback
 # WEAK-NEXT:   Search: Alias
-# RUN: sed -e 's/EXPORT  f, fallback/EXPORT  f/' include.asm > weaklocal.asm
+# RUN: sed -e 's/^        IMPORT  fallback$/fallback/' include.asm > weaklocal.asm
 # RUN: not llvm-armasm64 -nologo -i %S/Inputs/inc weaklocal.asm 2>&1 | FileCheck %s --check-prefix=WEAKLOCAL
-# WEAKLOCAL: weaklocal.asm(3) : error: multiple symbol definition or incompatibility; weak alias must be external ('fallback' is a label of this file that is not exported)
+# WEAKLOCAL: weaklocal.asm(3) : error: multiple symbol definition or incompatibility; weak alias must be external ('fallback' is defined in this file; IMPORT it instead)
 
 ## Options read from a -via file, with ARM64EC selected there.
 # RUN: echo '-nologo -machine ARM64EC -o "ec out.obj"' > args.via

@@ -256,7 +256,7 @@ struct Translator::Impl {
   StringSet<> Imported;  // names declared with IMPORT or EXTERN
   StringSet<> DefinedLabels;
   // IMPORT sym, WEAK alias: the alias and where it was named. armasm64
-  // takes no alias that is a label of this file unless it is exported.
+  // takes no alias that is a label of this file, even an exported one.
   std::vector<std::pair<std::string, Loc>> WeakAliases;
   StringMap<Loc> FirstUse;
 
@@ -2915,11 +2915,11 @@ struct Translator::Impl {
     listEnd();
     cvClose();
     for (const auto &[Alias, L] : WeakAliases)
-      if (DefinedLabels.contains(Alias) && !ExportedSyms.contains(Alias)) {
+      if (DefinedLabels.contains(Alias)) {
         Cur = L;
         error("multiple symbol definition or incompatibility; weak alias "
               "must be external ('" +
-              Alias + "' is a label of this file that is not exported)");
+              Alias + "' is defined in this file; IMPORT it instead)");
       }
     if (Errors == 0)
       replaceDiffSymbols();

@@ -16,7 +16,7 @@
 # CHECK-NEXT: {{^}}    6  00000000 D2800540            mov     x0, #VAL
 # CHECK-NEXT: {{^}}    7                               IF :DEF:FLAG
 # CHECK-NEXT: {{^}}    8-                              mov     x1, #FLAG
-# CHECK:      {{^}}   10  00000004 94000002            bl      weakfn
+# CHECK:      {{^}}   10  00000004 94000000            bl      weakfn
 # CHECK-NEXT: {{^}}   11                               RET2
 # CHECK:      {{^}}    4+ 00000008 D65F03C0            ret
 # CHECK:      {{^}}   14  0000000C D65F03C0            ret

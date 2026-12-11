@@ -1,6 +1,6 @@
 ; CodeView records of data labels (-g): the type comes from the directive
-; on the label's line. Also tells whether armasm64 leaves out the record of
-; a label that is its own area's COMDAT key, or of any label in |.pdata|.
+; on the label's line, a COMDAT key label gets one, a label in |.pdata|
+; gets none.
 ; ARGS: -g
         AREA    |.text|, CODE, READONLY
         EXPORT  f
@@ -11,7 +11,7 @@ f       PROC
 Key1    DCD     1
 other   DCD     2
         AREA    |.pdata|, DATA, READONLY
-pd      DCD     f
+pd      DCD     0
         AREA    |.data|, DATA, READWRITE
 w       DCW     1
 dd      DCDU    4

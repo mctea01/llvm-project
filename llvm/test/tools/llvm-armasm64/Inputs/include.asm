@@ -1,7 +1,7 @@
         GET     defs.inc
         AREA    |.text|, CODE, READONLY
         IMPORT  weakfn, WEAK fallback
-        EXPORT  f, fallback
+        EXPORT  f
 f       PROC
         mov     x0, #VAL
         IF :DEF:FLAG
@@ -10,6 +10,6 @@ f       PROC
         bl      weakfn
         RET2
         ENDP
-fallback
+        IMPORT  fallback
         ret
         END

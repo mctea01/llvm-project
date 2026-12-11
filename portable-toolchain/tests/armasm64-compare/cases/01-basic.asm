@@ -1,5 +1,5 @@
 ; Functions, data, macros, variables and local labels. Conditionals and
-; loops are in 11-if.asm and 12-while.asm.
+; loops are in 11-if.asm and 12-while-macro.asm.
 ; ARGS:
 ; ARGS: -g
 ; ARGS: -g -gh:SHA1
