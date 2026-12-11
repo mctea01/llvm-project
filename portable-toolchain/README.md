@@ -18,6 +18,7 @@
 | Fat LTO | `lld/CMakeLists.txt`、`lld/COFF/Driver.cpp`、`lld/MinGW/Driver.cpp`、`clang/lib/Driver/ToolChains/MSVC.cpp` | 建置選項 `LLD_DEFAULT_FAT_LTO_OBJECTS=ON`（本設定已開啟）讓 lld-link 與 `ld.lld --msvc-coff` 預設使用 fat LTO 物件中的 bitcode；單次關閉用 `/fat-lto-objects:no`、`--no-fat-lto-objects` 或 clang 連結時的 `-fno-fat-lto-objects`。clang 連結時的 `-ffat-lto-objects`/`-fno-fat-lto-objects` 會轉送給連結器。MinGW 模式維持上游預設（關閉） |
 | MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
+| PGO 建置 | `llvm/cmake/modules/HandleLLVMOptions.cmake` | 以 clang-cl + lld-link 且開啟 LTO 建置時，`LLVM_BUILD_INSTRUMENTED=CSIR` 會把 `/lto-cs-profile-generate /lto-cs-profile-file:` 傳給 lld-link，`LLVM_PROFDATA_FILE` 會加上 `/lto-cs-profile-file:`（clang 驅動程式在 ELF 上本來就會傳，直接呼叫 lld-link 時缺少，導致 CS-PGO 的插樁與使用都不會發生）。不含情境敏感資料的設定檔在 LTO 後端會被略過 |
 
 ## DLL 匯出（`ld.lld --msvc-coff`）
 
@@ -174,6 +175,39 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
 ```powershell
 & D:\Toolchain\bin\llvm-pdbutil.exe pretty -compilands .\test.pdb
 ```
+
+### 4. 可選：PGO 建置
+
+預設關閉。PGO 以實際執行 clang 與 lld 收集的設定檔最佳化工具鏈本身（clang、lld 與它們共用的 LLVM 程式碼），不影響產出程式的行為。BOLT 只支援 ELF，無法用於 Windows 的 PE 執行檔，所以這裡只用 PGO。
+
+```cmd
+set PATH=D:\Tools\LLVM\bin;D:\Toolchain\bin;%PATH%
+pwsh -NoProfile -File .\llvm-project\portable-toolchain\build-pgo.ps1 -Prefix D:\Toolchain
+cmake -S llvm-project/llvm -B build -G Ninja -DPORTABLE_PGO_PROFILE=D:/source/build-pgo/ir.profdata -C llvm-project/portable-toolchain/build_llvm_full.cmake
+cmake --build build --target install
+```
+
+`build-pgo.ps1` 依序執行：
+
+1. 在 `build-pgo\ir-build` 以 `-DPORTABLE_PGO=IR` 建置插樁版 clang 與 lld（不用 LTO、不建 runtimes、其餘設定與正式建置相同），安裝到 `build-pgo\ir-install`，並建立指向 `<Prefix>\sysroot` 的 junction，讓插樁版和安裝後的工具鏈一樣使用可攜 sysroot。
+2. 訓練：以 clang、clang++、clang-cl 編譯連結小程式（含 `-flto -ffat-lto-objects`、除錯資訊、i686 與 arm64 編譯），再用插樁版 clang-cl + lld-link 以 Full LTO 與 fat LTO 物件建置部分 LLVM（`-TrainingTargets`，預設 `llvm-tblgen;llvm-as;llvm-dis;LLVMAnalysis;LLVMX86CodeGen`）。
+3. 以 `llvm-profdata merge` 合併成 `build-pgo\ir.profdata`。
+
+| 參數 | 預設 | 效果 |
+|---|---|---|
+| `-ContextSensitive` | 關 | 再做一輪 CS-PGO：以 `ir.profdata` 加 `-DPORTABLE_PGO=CSIR` 建置第二個插樁版（保留 Full LTO，插樁在 lld-link 的 LTO 後端），重新訓練後合併成 `cs.profdata`。效果較好，但插樁版也要 Full LTO 連結，時間約多一次完整建置 |
+| `-TrainingLTO` | `Full` | 訓練用 LLVM 建置的 LTO 模式（`Full`、`Thin`、`OFF`），非 `OFF` 時同時產生 fat LTO 物件 |
+| `-TrainingSource` | 無 | 額外的 CMake 專案目錄（可多個），以插樁版 clang-cl 與 lld-link 建置，用來加入你自己常編譯的程式 |
+| `-TrainingTargets` | 見上 | 訓練用 LLVM 建置的 ninja 目標 |
+| `-InstrumentTargets` | 與正式建置相同（all） | 插樁建置的 `LLVM_TARGETS_TO_BUILD`，例如 `X86;AArch64` 可縮短時間，未訓練的後端本來就沒有資料 |
+| `-Stage` | `All` | `Build` 只建插樁版；`Train` 沿用插樁版重新訓練（會清除舊的 .profraw）；`Merge` 只合併 |
+| `-WorkDir` | `.\build-pgo` | 工作目錄 |
+| `-Jobs` | ninja 預設 | 平行工作數 |
+
+- 插樁版連結需要 `clang_rt.profile.lib`，CMake 從 PATH 上的宿主 clang-cl 的 compiler-rt 目錄找；官方 LLVM Windows 版與本工具鏈都有。
+- 用 `-ContextSensitive` 時把正式建置的 `PORTABLE_PGO_PROFILE` 改成 `cs.profdata`。
+- 手動方式：`-DPORTABLE_PGO=IR`（或 `CSIR` 加 `-DPORTABLE_PGO_PROFILE=<IR 設定檔>`）寫在 `-C` 之前即為插樁建置，會強制只建 clang、lld 並略過 runtimes，請用獨立的 build 目錄。
+- 正式建置的 `-DPORTABLE_PGO_PROFILE=` 設為空字串即可關閉，會一併清掉先前設定的 `LLVM_PROFDATA_FILE`。原始碼變更後舊設定檔仍可使用，變動的函式只是沒有設定檔資料（可能出現 profile hash mismatch 警告），變動多時建議重新產生。
 
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
 
