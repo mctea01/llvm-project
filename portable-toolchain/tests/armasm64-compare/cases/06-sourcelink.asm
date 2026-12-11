@@ -1,5 +1,5 @@
-; -sourcelink with -g. Microsoft armasm64 writes the file into .debug$S;
-; llvm-armasm64 only checks it so far, so a CodeView difference is expected.
+; -sourcelink with -g: an S_SOURCELINK record in .debug$S that points to
+; an LF_STRING_ID type in .debug$T with the file's text.
 ; ARGS: -g -sourcelink:{dir}/06-sourcelink.json
         AREA    |.text|, CODE, READONLY
         EXPORT  sl

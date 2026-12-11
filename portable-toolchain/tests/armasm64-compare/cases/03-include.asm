@@ -7,6 +7,7 @@
         AREA    |.text|, CODE, READONLY
         IMPORT  weakfn, WEAK fallback
         EXPORT  f
+        EXPORT  fallback
 f       PROC
         mov     x0, #VAL
         IF :DEF:FLAG

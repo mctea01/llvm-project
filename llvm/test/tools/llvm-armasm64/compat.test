@@ -109,3 +109,38 @@
 # RUN: echo '        END' >> noend.asm
 # RUN: not llvm-armasm64 -nologo noend.asm -o noend.obj 2>&1 | FileCheck %s --check-prefix=NOEND
 # NOEND: noend.inc(1) : error: unexpected end of file in an include file; it must end with END
+
+## Other -g records: S_LPROC32 for a PROC that is not exported; S_LABEL32
+## _lcNNN_LLLLLL_ for local label NNN, where LLLLLL counts the lines read,
+## macro expansion lines included (line 10 here comes after 2 of them);
+## S_LDATA32 typed by the directive on the label's line; no record for a
+## label in |.pdata|.
+# RUN: llvm-armasm64 -nologo -g %S/Inputs/cvsyms.asm -o cvsyms.obj
+# RUN: llvm-readobj --codeview cvsyms.obj | FileCheck %s --check-prefix=CVSYMS
+# CVSYMS:      Kind: S_LPROC32 (0x110F)
+# CVSYMS:      DisplayName: loc
+# CVSYMS:      LabelSym {
+# CVSYMS:        CodeOffset: .text+0x8
+# CVSYMS:        DisplayName: _lc001_000012_
+# CVSYMS:      ScopeEndSym {
+# CVSYMS:        Type: unsigned __int16 (0x73)
+# CVSYMS-NEXT:   DisplayName: w
+# CVSYMS:        Type: unsigned (0x75)
+# CVSYMS-NEXT:   DisplayName: d
+# CVSYMS:        Type: unsigned __int64 (0x77)
+# CVSYMS-NEXT:   DisplayName: q
+# CVSYMS:        Type: float (0x40)
+# CVSYMS-NEXT:   DisplayName: s
+# CVSYMS:        Type: unsigned char (0x20)
+# CVSYMS-NEXT:   DisplayName: b
+# CVSYMS:        Type: 0x0
+# CVSYMS-NEXT:   DisplayName: z
+# CVSYMS-NOT:    DisplayName: pd
+
+## The procedure types are written with -g even with no PROC.
+# RUN: echo '        AREA |.data|, DATA' > noproc.asm
+# RUN: echo 'x       DCD 1' >> noproc.asm
+# RUN: echo '        END' >> noproc.asm
+# RUN: llvm-armasm64 -nologo -g noproc.asm -o noproc.obj
+# RUN: llvm-readobj --codeview noproc.obj | FileCheck %s --check-prefix=NOPROC
+# NOPROC: Procedure (0x1001) {

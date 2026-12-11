@@ -254,6 +254,10 @@ struct Translator::Impl {
   StringSet<> KnownSyms;
   StringSet<> UsedNames; // names written to the output as symbols
   StringSet<> Imported;  // names declared with IMPORT or EXTERN
+  StringSet<> DefinedLabels;
+  // IMPORT sym, WEAK alias: the alias and where it was named. armasm64
+  // takes no alias that is a label of this file unless it is exported.
+  std::vector<std::pair<std::string, Loc>> WeakAliases;
   StringMap<Loc> FirstUse;
 
   void noteUse(StringRef Name) {
@@ -318,7 +322,12 @@ struct Translator::Impl {
     enum KindT { Proc, End, Label, Data } Kind;
     std::string Name;
     unsigned ProcId = 0;
-    bool InDataArea = false;
+    // The CodeView type of a data label, from the directive on its line.
+    unsigned Type = 0;
+    // The symbol the record points to, when not the one named Name.
+    std::string At;
+    CVSym(KindT K, std::string N, unsigned P = 0)
+        : Kind(K), Name(std::move(N)), ProcId(P) {}
   };
   struct CVGroup {
     std::vector<CVSym> Syms, Deferred;
@@ -328,6 +337,13 @@ struct Translator::Impl {
   int CVProc = -1; // the open procedure, or -1
   std::string CVProcGroup;
   std::vector<bool> CVProcHasEnd;
+  // The CodeView type of a label on the statement being processed: the
+  // type of the data its directive writes, 0 for none.
+  unsigned CVDataType = 0;
+  // Lines read so far, counting the lines of macro expansions; armasm64
+  // names the record of a local label 1 on that line _lc001_<line>_.
+  unsigned CVLineCount = 0;
+  unsigned NextCVLocal = 0;
   // A label in a code area gets a temporary twin at the same address, and a
   // symbol in an expression with a subtraction is written as a placeholder
   // that becomes that twin at the end when the label is in the area of the
@@ -571,6 +587,10 @@ struct Translator::Impl {
     emit(".Larmasm_cvc1:");
     if (Opts.CodeView)
       emitCVSyms("", /*Wrap=*/false);
+    if (Opts.CodeView && !Opts.SourceLink.empty()) {
+      // S_SOURCELINK points to the LF_STRING_ID 0x1002 in .debug$T.
+      emit(cvRecord(0x117E, "\t.long\t4098\n"));
+    }
     emit(".Larmasm_cvs1:");
     emit("\t.p2align\t2");
     if (!Opts.CodeView)
@@ -602,10 +622,9 @@ struct Translator::Impl {
         if (CVFuncComdat[F] == K)
           lineTable(F);
     }
-    if (NextCVProc == 0)
-      return;
     // The type of every procedure: LF_ARGLIST with no arguments (0x1000)
     // and LF_PROCEDURE returning void with the near C convention (0x1001).
+    // armasm64 writes them with -g even when there is no PROC.
     emit("\t.section\t.debug$T,\"dr\"");
     emit("\t.p2align\t2");
     emit("\t.long\t4");
@@ -619,6 +638,13 @@ struct Translator::Impl {
     emit("\t.byte\t0");
     emit("\t.short\t0");
     emit("\t.long\t4096");
+    if (Opts.SourceLink.empty())
+      return;
+    // LF_STRING_ID 0x1002 with the Source Link text, not padded.
+    emit("\t.short\t" + Twine(Opts.SourceLink.size() + 7));
+    emit("\t.short\t5637"); // LF_STRING_ID
+    emit("\t.long\t0");
+    emit("\t.asciz\t" + cvQuote(Opts.SourceLink));
   }
 
   void emitLabel(StringRef Label, bool Proc = false) {
@@ -632,9 +658,18 @@ struct Translator::Impl {
       Label.substr(0, E).getAsInteger(10, N);
       LocalLabels.insert(N);
       emit(Label.substr(0, E) + ":");
+      if (Opts.CodeView) {
+        std::string At = ".Larmasm_lc" + std::to_string(NextCVLocal++);
+        emit(At + ":");
+        char Buf[32];
+        snprintf(Buf, sizeof(Buf), "_lc%03u_%06u_", N % 1000,
+                 CVLineCount % 1000000);
+        cvSymbol(Buf, false, At);
+      }
       return;
     }
     KnownSyms.insert(Label);
+    DefinedLabels.insert(Label);
     emit(quoteSym(Label) + ":");
     if (CurCode) {
       std::string Twin = ".Larmasm_f" + std::to_string(LabelTwins.size());
@@ -650,8 +685,9 @@ struct Translator::Impl {
     cvSymbol(Label, Proc);
   }
 
-  // Notes the CodeView record for a label just defined.
-  void cvSymbol(StringRef Label, bool Proc) {
+  // Notes the CodeView record for a label just defined. At names the
+  // symbol at its address when that is not Label.
+  void cvSymbol(StringRef Label, bool Proc, StringRef At = "") {
     if (!Opts.CodeView)
       return;
     std::string Group = AreaComdats.lookup(CurArea);
@@ -664,11 +700,12 @@ struct Translator::Impl {
       G.Syms.push_back({CVSym::Proc, Label.str(), unsigned(CVProc)});
       return;
     }
-    // In an area with the DATA attribute armasm64 writes a record only for
-    // an exported label (seen for |.pdata| and |.data|; areas without CODE
-    // or DATA, like the SDK's |.xdata|, get one for every label).
+    // armasm64 writes no record for a label in a |.pdata| area.
+    if (!CurCode && StringRef(CurArea).starts_with(".pdata{"))
+      return;
     CVSym S{CurCode ? CVSym::Label : CVSym::Data, Label.str()};
-    S.InDataArea = CurData && !CurCode;
+    S.Type = CVDataType;
+    S.At = At.str();
     if (CVProc >= 0 && (!InProc || ProcArea != CurArea))
       G.Deferred.push_back(S);
     else
@@ -697,7 +734,7 @@ struct Translator::Impl {
   }
 
   std::string cvSymText(const CVSym &S) {
-    std::string Sym = quoteSym(S.Name);
+    std::string Sym = S.At.empty() ? quoteSym(S.Name) : S.At;
     std::string Loc = "\t.secrel32\t" + Sym + "\n\t.secidx\t" + Sym + "\n";
     switch (S.Kind) {
     case CVSym::Proc: {
@@ -705,15 +742,15 @@ struct Translator::Impl {
       if (CVProcHasEnd[S.ProcId])
         Size = ".Larmasm_pe" + std::to_string(S.ProcId) + "-" +
                LabelTwins.lookup(S.Name);
-      // S_GPROC32: parent, end and next are 0 in an object file; the
-      // debug range is the whole procedure; type 0x1001 is the
-      // LF_PROCEDURE in .debug$T.
-      return cvRecord(0x1110, "\t.long\t0\n\t.long\t0\n\t.long\t0\n"
-                              "\t.long\t" +
-                                  Size + "\n\t.long\t0\n\t.long\t" + Size +
-                                  "\n\t.long\t4097\n" + Loc +
-                                  "\t.byte\t0\n\t.asciz\t" + cvQuote(S.Name) +
-                                  "\n");
+      // S_GPROC32, or S_LPROC32 when not exported: parent, end and next
+      // are 0 in an object file; the debug range is the whole procedure;
+      // type 0x1001 is the LF_PROCEDURE in .debug$T.
+      return cvRecord(ExportedSyms.contains(S.Name) ? 0x1110 : 0x110F,
+                      "\t.long\t0\n\t.long\t0\n\t.long\t0\n"
+                      "\t.long\t" +
+                          Size + "\n\t.long\t0\n\t.long\t" + Size +
+                          "\n\t.long\t4097\n" + Loc + "\t.byte\t0\n\t.asciz\t" +
+                          cvQuote(S.Name) + "\n");
     }
     case CVSym::End:
       return cvRecord(0x0006, "");
@@ -721,11 +758,9 @@ struct Translator::Impl {
       return cvRecord(0x1105,
                       Loc + "\t.byte\t0\n\t.asciz\t" + cvQuote(S.Name) + "\n");
     case CVSym::Data:
-      if (S.InDataArea && !ExportedSyms.contains(S.Name))
-        return "";
       return cvRecord(ExportedSyms.contains(S.Name) ? 0x110D : 0x110C,
-                      "\t.long\t0\n" + Loc + "\t.asciz\t" + cvQuote(S.Name) +
-                          "\n");
+                      "\t.long\t" + std::to_string(S.Type) + "\n" + Loc +
+                          "\t.asciz\t" + cvQuote(S.Name) + "\n");
     }
     return "";
   }
@@ -2238,8 +2273,10 @@ struct Translator::Impl {
     std::string Q = quoteSym(Sym);
     if (Weak) {
       emit("\t.weak\t" + Q);
-      if (!Alias.empty())
+      if (!Alias.empty()) {
         emit("\t.set\t" + Q + ", " + quoteSym(Alias));
+        WeakAliases.push_back({Alias, Cur});
+      }
     } else if (Import) {
       emit("\t.globl\t" + Q);
     }
@@ -2456,6 +2493,7 @@ struct Translator::Impl {
     };
     for (size_t I = 0; I < Lines.size(); ++I) {
       listEnd();
+      ++CVLineCount;
       Cur = Lines[I].L;
       StringRef Raw = stripComment(Lines[I].Text);
       bool Act = active();
@@ -2516,6 +2554,7 @@ struct Translator::Impl {
               --Depth;
           }
           --I;
+          CVLineCount += I - (First - 1);
           listSkipped(First, I, /*Skipped=*/true);
         }
         continue;
@@ -2550,6 +2589,8 @@ struct Translator::Impl {
           if (R != Flow::Normal)
             return R;
         }
+        // The body lines are counted as each pass reads them.
+        ++CVLineCount;
         I = J;
         continue;
       }
@@ -2561,6 +2602,7 @@ struct Translator::Impl {
         size_t First = I + 1;
         if (!defineMacro(Lines, I))
           return Flow::Abort;
+        CVLineCount += I - (First - 1);
         listSkipped(First, I, /*Skipped=*/false);
         continue;
       }
@@ -2591,7 +2633,25 @@ struct Translator::Impl {
     return Flow::Normal;
   }
 
+  // The CodeView type armasm64 gives a label on a data directive.
+  static unsigned cvTypeOf(StringRef Op) {
+    if (Op == "DCB")
+      return 0x20; // T_UCHAR
+    if (Op == "DCW" || Op == "DCWU")
+      return 0x73; // T_UINT2
+    if (Op == "DCD" || Op == "DCDU")
+      return 0x75; // T_UINT4
+    if (Op == "DCQ" || Op == "DCQU")
+      return 0x77; // T_UINT8
+    if (Op == "DCFS" || Op == "DCFSU")
+      return 0x40; // T_REAL32
+    if (Op == "DCFD" || Op == "DCFDU")
+      return 0x41; // T_REAL64
+    return 0;
+  }
+
   Flow statement(const Stmt &St, const std::string &Op) {
+    CVDataType = cvTypeOf(Op);
     if (Op.empty()) {
       emitLabel(St.Label);
       return Flow::Normal;
@@ -2854,6 +2914,13 @@ struct Translator::Impl {
     process(linesOf(F), /*InMacro=*/false);
     listEnd();
     cvClose();
+    for (const auto &[Alias, L] : WeakAliases)
+      if (DefinedLabels.contains(Alias) && !ExportedSyms.contains(Alias)) {
+        Cur = L;
+        error("multiple symbol definition or incompatibility; weak alias "
+              "must be external ('" +
+              Alias + "' is a label of this file that is not exported)");
+      }
     if (Errors == 0)
       replaceDiffSymbols();
     if ((Opts.CodeView || Opts.CodeViewObjInfo) && Errors == 0)

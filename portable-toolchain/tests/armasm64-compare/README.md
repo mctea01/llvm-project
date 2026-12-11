@@ -58,7 +58,7 @@ $b = "build-armasm\bin"
 | `-gh:SHA1`、`-gh:SHA256` | 檔案雜湊的演算法，預設 SHA256 |
 | `-gdwarf` | LLVM 擴充：改寫 DWARF |
 | `-list [檔名.lst]` | 寫清單檔，每行原始碼旁列出偏移和產生的位元組；`+` 是巨集展開的行，`-` 是 `IF` 為假而略過的行。沒給檔名就用原始檔名加 `.lst` |
-| `-sourcelink:檔案` | 目前只檢查檔案存在並警告，還不會寫進目的檔 |
+| `-sourcelink:檔案` | 和 `-g` 一起用時寫進目的檔：`.debug$S` 一筆 `S_SOURCELINK`（0x117E），指向 `.debug$T` 裡放檔案內容的 `LF_STRING_ID`（檔尾換行去掉） |
 
 沒有 `-g` 時，和 armasm64 一樣仍會寫一個 `.debug$S`，只含 `S_OBJNAME` 和旗標為 NoDbgInfo 的 `S_COMPILE3`，沒有行號表。
 
@@ -71,8 +71,13 @@ $b = "build-armasm\bin"
 - armasm64 的 `GET` 檔必須以 `END` 結尾，否則是錯誤。
 - `$變數` 代換算術變數時寫成 8 位十六進位數字（例如 `0000000A`），SDK 的 `Temp.` 標籤就是這樣來的。
 - 匯出的標籤在 `PROC` 裡面才有函式型別；`PROC` 標籤只有 `-g` 時才有。
-- `-g` 時每個 `PROC` 寫 `S_GPROC32` 和 `S_END`，程式碼區段的其他標籤寫 `S_LABEL32`，其他區段的標籤寫 `S_LDATA32`，匯出的寫 `S_GDATA32`；`.debug$T` 有一個無參數、回傳 void 的程序型別（0x1001）。有 `DATA` 屬性的區段裡沒有匯出的標籤不寫記錄，這條規則還待比對確認。
-- `-sourcelink` 時 armasm64 寫一筆 0x117E 記錄，內容是指向 `.debug$T` 的型別索引；我們還沒寫。`compare.py` 會把 `.debug$T` 解出來放在報告裡。
+- `-g` 時每個 `PROC` 寫 `S_GPROC32`（沒匯出的寫 `S_LPROC32`）和 `S_END`，程式碼區段的其他標籤寫 `S_LABEL32`，其他區段的標籤寫 `S_LDATA32`，匯出的寫 `S_GDATA32`。`.debug$T` 一定有一個無參數、回傳 void 的程序型別（0x1001），沒有 `PROC` 也一樣。
+- 資料標籤記錄的型別看同一行的指令：`DCB` 0x20、`DCD` 0x75、`DCQ` 0x77，`SPACE` 或標籤單獨一行是 0。`DCW` 0x73、`DCFS` 0x40、`DCFD` 0x41 是推測，由 `15-datalabels` 確認。
+- `|.pdata|` 區段裡的標籤不寫記錄。也可能規則是「有 `DATA` 屬性、又是自己區段 COMDAT 鍵的標籤」，由 `15-datalabels` 分辨。
+- 區域數字標籤寫成 `S_LABEL32`，名稱是 `_lc` 標籤號三位數、`_`、行號六位數、`_`。行號算的是讀過的行數，巨集展開的每一行也算一行，所以會比實際行號大。
+- 資料區段裡的 `DCD 位址`，armasm64 寫的重定位是 `IMAGE_REL_ARM64_ADDR64`（8 位元組），但欄位只有 4 位元組，連結時會蓋到後面 4 個位元組。我們照欄位大小寫 `ADDR32`，所以比對案例的位址改用 `DCQ`。
+- `IMPORT 符號, WEAK 別名` 的別名如果是本檔的標籤，必須也 `EXPORT`，否則兩邊都是錯誤（armasm64 回 A2136）。
+- armasm64 在 `12-while` 的 `WHILE` 迴圈回報語法錯誤，原因還在找；`12` 到 `14` 是不同寫法的變體。
 
 ## 和 Microsoft armasm64 比對
 
@@ -91,7 +96,7 @@ pwsh -File llvm-project\portable-toolchain\tests\armasm64-compare\compare.ps1
 | --- | --- |
 | `PASS` | 一致 |
 | `FAIL` | 目的檔不同，或有一邊組譯失敗；看 `案例\N\diff.txt` 和兩邊的 `.log` |
-| `CVDIFF` | 目的檔一致，只有 CodeView 不同。`06-sourcelink` 預期是這個，因為我們還不寫 Source Link |
+| `CVDIFF` | 目的檔一致，只有 CodeView 不同。|
 | `SMOKE` | 找不到 `armasm64.exe`，只跑了 `llvm-armasm64` |
 | `SKIP` | SDK 案例找不到 SDK 標頭或前置處理器 |
 

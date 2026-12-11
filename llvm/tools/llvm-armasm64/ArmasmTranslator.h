@@ -48,6 +48,9 @@ struct TranslatorOptions {
   // -list: mark the bytes of every source line with a pair of temporary
   // labels, .Larmasm_lstN before and .Larmasm_lsteN after them.
   bool Listing = false;
+  // -sourcelink with -g: the Source Link JSON text, written as an
+  // LF_STRING_ID type that an S_SOURCELINK record points to.
+  std::string SourceLink;
 };
 
 // One source line in processing order, for the listing file.

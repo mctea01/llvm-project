@@ -73,6 +73,7 @@ struct Options {
   bool List = false;
   std::string ListFile;
   std::string SourceLink;
+  std::string SourceLinkText; // the file's text, without the final newline
   bool NoLogo = false;
   bool NoWarn = false;
   bool NoEscapes = false;
@@ -106,9 +107,7 @@ const char *const HelpText =
     "  -o <file>               Name of the object file\n"
     "  -predefine \"<directive>\" Run a SETA, SETL or SETS directive first "
     "(also -pd)\n"
-    "  -sourcelink:<file>      Check a Source Link JSON file (not written to "
-    "the\n"
-    "                          object yet)\n"
+    "  -sourcelink:<file>      Source Link JSON file, written with -g\n"
     "  -via <file>             Read more options from <file>\n"
     "  -emit-gnu-asm           Print the translated GNU syntax and stop "
     "(LLVM extension)\n"
@@ -712,6 +711,7 @@ bool Driver::assemble(StringRef Source) {
   TO.ObjectName = Opts.Output;
   TO.Arm64EC = Opts.Arm64EC;
   TO.Listing = Opts.List && !Opts.EmitGnu;
+  TO.SourceLink = Opts.SourceLinkText;
   armasm::Translator T(TO, [&](const armasm::Diagnostic &D) {
     StringRef Kind = D.K == armasm::Diagnostic::Error     ? "error"
                      : D.K == armasm::Diagnostic::Warning ? "warning"
@@ -912,16 +912,15 @@ int Driver::run(ArrayRef<const char *> Argv) {
     Opts.ListFile = std::string(Lst);
   }
   if (!Opts.SourceLink.empty()) {
-    // Where armasm64 stores the Source Link data is not known yet, so the
-    // file is only checked.
+    // With -g the text goes in .debug$T as armasm64 writes it, without the
+    // line break at the end of the file.
     auto SL = MemoryBuffer::getFile(Opts.SourceLink, /*IsText=*/true);
     if (!SL) {
       error("cannot read Source Link file '" + Opts.SourceLink +
             "': " + SL.getError().message());
       return 1;
     }
-    warning("the Source Link file '" + Opts.SourceLink +
-            "' is not written to the object yet");
+    Opts.SourceLinkText = (*SL)->getBuffer().rtrim("\r\n").str();
   }
   auto Buf = MemoryBuffer::getFileOrSTDIN(Opts.Input, /*IsText=*/false,
                                           /*RequiresNullTerminator=*/false);

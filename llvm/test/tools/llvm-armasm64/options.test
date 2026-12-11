@@ -16,13 +16,17 @@
 # NOPD:      mov x0, #0x2a
 # NOPD-NEXT: bl
 
-## IMPORT with a WEAK alias makes a weak external that searches the alias.
+## IMPORT with a WEAK alias makes a weak external that searches the alias,
+## which has to be external, as armasm64 requires.
 # RUN: llvm-readobj --symbols include.obj | FileCheck %s --check-prefix=WEAK
 # WEAK:      Name: weakfn
 # WEAK:      StorageClass: WeakExternal
 # WEAK:      AuxWeakExternal {
-# WEAK-NEXT:   Linked: .weak.weakfn.default
+# WEAK-NEXT:   Linked: fallback
 # WEAK-NEXT:   Search: Alias
+# RUN: sed -e 's/EXPORT  f, fallback/EXPORT  f/' include.asm > weaklocal.asm
+# RUN: not llvm-armasm64 -nologo -i %S/Inputs/inc weaklocal.asm 2>&1 | FileCheck %s --check-prefix=WEAKLOCAL
+# WEAKLOCAL: weaklocal.asm(3) : error: multiple symbol definition or incompatibility; weak alias must be external ('fallback' is a label of this file that is not exported)
 
 ## Options read from a -via file, with ARM64EC selected there.
 # RUN: echo '-nologo -machine ARM64EC -o "ec out.obj"' > args.via
@@ -54,9 +58,17 @@
 # RUN: not llvm-armasm64 -nologo -g -gh:MD5 basic.asm 2>&1 | FileCheck %s --check-prefix=GH
 # GH: error: unsupported checksum algorithm in '-gh:MD5'; use -gh:SHA1 or -gh:SHA256
 
-## -sourcelink is read and checked, but not written to the object yet.
+## -sourcelink with -g: an S_SOURCELINK record that points to an
+## LF_STRING_ID with the file's text, without its final line break.
 # RUN: echo '{}' > sl.json
-# RUN: llvm-armasm64 -nologo -g -sourcelink:sl.json basic.asm 2>&1 | FileCheck %s --check-prefix=SL
-# SL: warning: the Source Link file 'sl.json' is not written to the object yet
+# RUN: llvm-armasm64 -nologo -g -sourcelink:sl.json basic.asm -o sl.obj 2>&1 | count 0
+# RUN: llvm-readobj --codeview sl.obj | FileCheck %s --check-prefix=SL
+# SL:      StringId (0x1002) {
+# SL-NEXT:   TypeLeafKind: LF_STRING_ID (0x1605)
+# SL-NEXT:   Id: 0x0
+# SL-NEXT:   StringData: {}
+# SL:      UnknownSym {
+# SL-NEXT:   Kind: S_SOURCELINK (0x117E)
+# SL-NEXT:   Length: 8
 # RUN: not llvm-armasm64 -nologo -g -sourcelink:missing.json basic.asm 2>&1 | FileCheck %s --check-prefix=SLMISSING
 # SLMISSING: error: cannot read Source Link file 'missing.json'

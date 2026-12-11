@@ -33,7 +33,8 @@ again   ADDN    x1, 1
         ENDP
 
         AREA    |.rdata|, DATA, READONLY
-tbl     DCD     1, 2, add2
+tbl     DCD     1, 2
+        DCQ     add2
 str     DCB     "hi""x", 0
         ALIGN   8
 q       DCQ     0x1122334455667788
