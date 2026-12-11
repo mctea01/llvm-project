@@ -362,6 +362,85 @@ tryExecuteParallelOffloadJobGroup(const Driver &D, const ArgList &Args,
   return ParallelOffloadJobGroupResult{ParallelJobs.size()};
 }
 
+// clang-cl /MP[N]: the number of translation units to compile concurrently, or
+// 0 when /MP is absent or cannot be honored. Like cl.exe, /MP is ignored when
+// the output would interleave on stdout (/E, /EP, /showIncludes) or when a
+// precompiled header is being created (/Yc).
+static unsigned getCLParallelJobs(const Driver &D, const ArgList &Args) {
+  if (!D.IsCLMode())
+    return 0;
+  const Arg *A = Args.getLastArgNoClaim(options::OPT__SLASH_MP);
+  if (!A || Args.hasArgNoClaim(options::OPT_E, options::OPT__SLASH_EP,
+                               options::OPT__SLASH_showIncludes,
+                               options::OPT__SLASH_showIncludes_user,
+                               options::OPT__SLASH_Yc))
+    return 0;
+  unsigned N = 0;
+  if (StringRef(A->getValue()).getAsInteger(10, N) || N == 0)
+    N = llvm::hardware_concurrency().compute_thread_count();
+  return N;
+}
+
+static bool CanRunInCLParallelGroup(const Command &Job) {
+  return !Job.InProcess && !Job.getCreator().isLinkJob();
+}
+
+// Runs the longest run of mutually independent compile jobs starting at
+// StartIndex on up to MaxJobs threads. Returns the number of jobs consumed, or
+// 0 when fewer than two jobs qualify.
+static size_t tryExecuteCLParallelJobs(const Driver &D, unsigned MaxJobs,
+                                       const JobList::list_type &JobStorage,
+                                       size_t StartIndex,
+                                       FailingCommandList &FailingCommands) {
+  SmallVector<Command *, 8> ParallelJobs;
+  for (size_t I = StartIndex; I < JobStorage.size(); ++I) {
+    Command &Candidate = *JobStorage[I];
+    if (!CanRunInCLParallelGroup(Candidate) ||
+        ActionFailed(&Candidate.getSource(), FailingCommands) ||
+        !llvm::all_of(ParallelJobs, [&](const Command *Other) {
+          return ActionsAreIndependent(&Candidate.getSource(),
+                                       &Other->getSource());
+        }))
+      break;
+    ParallelJobs.push_back(&Candidate);
+  }
+  if (ParallelJobs.size() < 2)
+    return 0;
+
+  // cl.exe echoes each source file name as it starts compiling it. Print the
+  // names here so that worker threads never write to stdout.
+  SmallVector<bool, 8> PrintedNames;
+  for (Command *Job : ParallelJobs) {
+    PrintedNames.push_back(Job->PrintInputFilenames);
+    Job->PrintFileNames();
+    Job->PrintInputFilenames = false;
+  }
+
+  SmallVector<ParallelJobResult, 8> Results(ParallelJobs.size());
+  {
+    llvm::DefaultThreadPool Pool(llvm::hardware_concurrency(
+        std::min<unsigned>(MaxJobs, ParallelJobs.size())));
+    for (auto [Index, Job] : llvm::enumerate(ParallelJobs)) {
+      Pool.async([&Results, Index, Job] {
+        Results[Index].Res = Job->Execute(
+            {}, &Results[Index].Error, &Results[Index].ExecutionFailed);
+      });
+    }
+    Pool.wait();
+  }
+
+  for (auto [Index, Job] : llvm::enumerate(ParallelJobs)) {
+    Job->PrintInputFilenames = PrintedNames[Index];
+    ParallelJobResult &Result = Results[Index];
+    if (!Result.Error.empty())
+      D.Diag(diag::err_drv_command_failure) << Result.Error;
+    if (Result.Res)
+      FailingCommands.push_back(
+          std::make_pair(Result.ExecutionFailed ? 1 : Result.Res, Job));
+  }
+  return ParallelJobs.size();
+}
+
 void Compilation::ExecuteJobs(const JobList &Jobs,
                               FailingCommandList &FailingCommands,
                               bool LogOnly) const {
@@ -375,12 +454,29 @@ void Compilation::ExecuteJobs(const JobList &Jobs,
       !getDriver().IsCLMode() && !getArgs().hasArg(options::OPT_v) &&
       Redirects.empty() && !PostCallback;
 
+  unsigned CLParallelJobs = 0;
+  if (!LogOnly && !getDriver().CCPrintOptions &&
+      !getDriver().CCPrintProcessStats && !getDriver().CCGenDiagnostics &&
+      !getArgs().hasArg(options::OPT_v) && Redirects.empty() && !PostCallback)
+    CLParallelJobs = getCLParallelJobs(getDriver(), getArgs());
+
   const auto &JobStorage = Jobs.getJobs();
   for (size_t I = 0; I < JobStorage.size();) {
     const auto &Job = *JobStorage[I];
     if (ActionFailed(&Job.getSource(), FailingCommands)) {
       ++I;
       continue;
+    }
+
+    if (CLParallelJobs > 1) {
+      if (size_t N = tryExecuteCLParallelJobs(getDriver(), CLParallelJobs,
+                                              JobStorage, I, FailingCommands)) {
+        I += N;
+        // Bail as soon as one command fails in cl driver mode.
+        if (!FailingCommands.empty())
+          return;
+        continue;
+      }
     }
 
     if (CanRunJobsInParallel) {

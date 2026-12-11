@@ -530,6 +530,18 @@ DerivedArgList *Driver::TranslateInputArgs(const InputArgList &Args) const {
   if (IsDXCMode() && !Args.hasArg(options::OPT_dxc_Fo))
     DAL->AddFlagArg(nullptr, Opts.getOption(options::OPT_S));
 
+  // clang-cl /GL (whole program optimization) produces ThinLTO objects. They
+  // are fat by default, so link.exe and lld-link without LTO still link their
+  // native code. An explicit -flto=, -fno-lto or -fno-fat-lto-objects wins.
+  if (IsCLMode() &&
+      Args.hasFlag(options::OPT__SLASH_GL, options::OPT__SLASH_GL_, false) &&
+      !Args.hasArgNoClaim(options::OPT_flto_EQ, options::OPT_fno_lto)) {
+    DAL->AddJoinedArg(nullptr, Opts.getOption(options::OPT_flto_EQ), "thin");
+    if (!Args.hasArgNoClaim(options::OPT_ffat_lto_objects,
+                            options::OPT_fno_fat_lto_objects))
+      DAL->AddFlagArg(nullptr, Opts.getOption(options::OPT_ffat_lto_objects));
+  }
+
   // Enforce -static if -miamcu is present.
   if (Args.hasFlag(options::OPT_miamcu, options::OPT_mno_iamcu, false))
     DAL->AddFlagArg(nullptr, Opts.getOption(options::OPT_static));
@@ -4367,8 +4379,11 @@ void Driver::handleArguments(Compilation &C, DerivedArgList &Args,
       bool Portable = UseLinker.empty() && TC.getTriple().isOSBinFormatCOFF() &&
                       static_cast<const toolchains::MSVCToolChain &>(TC)
                           .usingPortableSysroot();
+      // Fat LTO objects carry native code that any COFF linker can use.
+      bool FatLTO = Args.hasFlag(options::OPT_ffat_lto_objects,
+                                 options::OPT_fno_fat_lto_objects, false);
       if (!UseLinker.starts_with_insensitive("lld") &&
-          !UseLinker.equals_insensitive("ld.lld") && !Portable)
+          !UseLinker.equals_insensitive("ld.lld") && !Portable && !FatLTO)
         Diag(clang::diag::err_drv_lto_without_lld);
     }
 
@@ -5574,6 +5589,18 @@ void Driver::BuildJobs(Compilation &C) const {
       J.InProcess = false;
 
   markOffloadDeviceCC1JobsForParallelExecution(C);
+
+  // clang-cl /MP[N] is honored by Compilation::ExecuteJobs.
+  if (IsCLMode()) {
+    if (const Arg *A = C.getArgs().getLastArg(options::OPT__SLASH_MP)) {
+      unsigned N;
+      StringRef V = A->getValue();
+      if (!V.empty() && V.getAsInteger(10, N))
+        Diag(diag::err_drv_invalid_int_value) << A->getAsString(C.getArgs())
+                                              << V;
+      C.getArgs().ClaimAllArgs(options::OPT__SLASH_MP);
+    }
+  }
 
   if (CCPrintProcessStats) {
     C.setPostCallback([=](const Command &Cmd, int Res) {
