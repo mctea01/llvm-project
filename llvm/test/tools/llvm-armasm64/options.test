@@ -51,6 +51,12 @@
 # MACHINE: error: unsupported machine 'x64'; use ARM64 or ARM64EC
 # RUN: not llvm-armasm64 -nologo 2>&1 | FileCheck %s --check-prefix=NOINPUT
 # NOINPUT: error: no source file given
-# RUN: llvm-armasm64 -nologo -list -gh:SHA256 basic.asm 2>&1 | FileCheck %s --check-prefix=IGNORED
-# IGNORED: warning: listing files are not supported; -list is ignored
-# IGNORED: warning: option '-gh:SHA256' is not supported and is ignored
+# RUN: not llvm-armasm64 -nologo -g -gh:MD5 basic.asm 2>&1 | FileCheck %s --check-prefix=GH
+# GH: error: unsupported checksum algorithm in '-gh:MD5'; use -gh:SHA1 or -gh:SHA256
+
+## -sourcelink is read and checked, but not written to the object yet.
+# RUN: echo '{}' > sl.json
+# RUN: llvm-armasm64 -nologo -g -sourcelink:sl.json basic.asm 2>&1 | FileCheck %s --check-prefix=SL
+# SL: warning: the Source Link file 'sl.json' is not written to the object yet
+# RUN: not llvm-armasm64 -nologo -g -sourcelink:missing.json basic.asm 2>&1 | FileCheck %s --check-prefix=SLMISSING
+# SLMISSING: error: cannot read Source Link file 'missing.json'

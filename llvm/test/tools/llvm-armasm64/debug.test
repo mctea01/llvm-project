@@ -1,16 +1,76 @@
-## -g writes DWARF line information that points at the armasm sources,
-## including lines that come from an included file.
+## -g writes CodeView line information that points at the armasm sources.
+## A line that comes from a macro is reported at the line that called it.
 
 # RUN: rm -rf %t && mkdir %t && cd %t
 # RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/include.asm -o inc.obj
-# RUN: llvm-dwarfdump --debug-line inc.obj | FileCheck %s
+# RUN: llvm-readobj --codeview inc.obj | FileCheck %s
 
-# CHECK:      file_names[  1]:
-# CHECK-NEXT:   name: "{{.*}}include.asm"
-# CHECK:      file_names[  2]:
-# CHECK-NEXT:   name: "defs.inc"
-# CHECK:      Address Line Column File
-# CHECK:      0x0000000000000000 6 0 1
-# CHECK-NEXT: 0x0000000000000004 10 0 1
-# CHECK-NEXT: 0x0000000000000008 4 0 2
-# CHECK-NEXT: 0x000000000000000c 14 0 1
+# CHECK:      ObjNameSym {
+# CHECK:        ObjectName: {{.*}}inc.obj
+# CHECK:      Compile3Sym {
+# CHECK:        Language: Masm (0x3)
+# CHECK:        Machine: ARM64 (0xF6)
+# CHECK:        VersionName: LLVM armasm64-compatible assembler
+# CHECK:      FileChecksum {
+# CHECK-NEXT:   Filename: {{.*}}include.asm
+# CHECK-NEXT:   ChecksumSize: 0x20
+# CHECK-NEXT:   ChecksumKind: SHA256 (0x3)
+# CHECK:      FunctionLineTable [
+# CHECK-NEXT:   LinkageName: .text
+# CHECK-NEXT:   Flags: 0x0
+# CHECK-NEXT:   CodeSize: 0x10
+# CHECK-NEXT:   FilenameSegment [
+# CHECK-NEXT:     Filename: {{.*}}include.asm
+# CHECK-NEXT:     +0x0 [
+# CHECK-NEXT:       LineNumberStart: 6
+# CHECK:          +0x4 [
+# CHECK-NEXT:       LineNumberStart: 10
+# CHECK:          +0x8 [
+# CHECK-NEXT:       LineNumberStart: 11
+# CHECK:          +0xC [
+# CHECK-NEXT:       LineNumberStart: 14
+# CHECK-NEXT:       LineNumberEndDelta: 0
+# CHECK-NEXT:       IsStatement: Yes
+
+## -g does not change the code.
+# RUN: llvm-armasm64 -nologo -i %S/Inputs/inc %S/Inputs/include.asm -o plain.obj
+# RUN: llvm-objcopy -O binary --only-section=.text inc.obj inc.text
+# RUN: llvm-objcopy -O binary --only-section=.text plain.obj plain.text
+# RUN: cmp inc.text plain.text
+
+## -gh:SHA1 picks the checksum, and -machine ARM64EC is recorded.
+# RUN: llvm-armasm64 -nologo -g -gh:SHA1 -machine ARM64EC -i %S/Inputs/inc %S/Inputs/include.asm -o ec.obj
+# RUN: llvm-readobj --codeview ec.obj | FileCheck %s --check-prefix=EC
+# EC: Machine: ARM64EC (0xF8)
+# EC: ChecksumSize: 0x14
+# EC: ChecksumKind: SHA1 (0x2)
+
+## A COMDAT code area gets its line table in an associative .debug$S.
+# RUN: llvm-armasm64 -nologo -g %S/Inputs/comdat.asm -o comdat.obj
+# RUN: llvm-readobj --sections --codeview comdat.obj | FileCheck %s --check-prefix=COMDAT
+# COMDAT:      Name: .debug$S
+# COMDAT:      Name: .debug$S
+# COMDAT:      Characteristics [
+# COMDAT:        IMAGE_SCN_LNK_COMDAT
+# COMDAT:      FunctionLineTable [
+# COMDAT-NEXT:   LinkageName: .text
+# COMDAT:          LineNumberStart: 3
+# COMDAT:      FunctionLineTable [
+# COMDAT-NEXT:   LinkageName: .text
+# COMDAT:          LineNumberStart: 7
+
+## -gdwarf writes DWARF line information instead, with the macro line in
+## the included file.
+# RUN: llvm-armasm64 -nologo -gdwarf -i %S/Inputs/inc %S/Inputs/include.asm -o dwarf.obj
+# RUN: llvm-dwarfdump --debug-line dwarf.obj | FileCheck %s --check-prefix=DWARF
+# RUN: llvm-readobj --sections dwarf.obj | FileCheck %s --check-prefix=NOCV
+# DWARF:      file_names[  1]:
+# DWARF-NEXT:   name: "{{.*}}include.asm"
+# DWARF:      file_names[  2]:
+# DWARF-NEXT:   name: "defs.inc"
+# DWARF:      Address Line Column File
+# DWARF:      0x0000000000000000 6 0 1
+# DWARF-NEXT: 0x0000000000000004 10 0 1
+# DWARF-NEXT: 0x0000000000000008 4 0 2
+# DWARF-NEXT: 0x000000000000000c 14 0 1
+# NOCV-NOT: .debug$S

@@ -21,21 +21,27 @@
 #include "llvm/BinaryFormat/COFF.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCCodeEmitter.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/MC/MCObjectFileInfo.h"
+#include "llvm/MC/MCObjectStreamer.h"
 #include "llvm/MC/MCObjectWriter.h"
 #include "llvm/MC/MCParser/MCAsmParser.h"
 #include "llvm/MC/MCParser/MCTargetAsmParser.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCSectionCOFF.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/COFF.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -46,6 +52,7 @@
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
+#include <map>
 #include <memory>
 #include <optional>
 
@@ -61,6 +68,11 @@ struct Options {
   std::vector<std::string> Predefines;
   bool Arm64EC = false;
   bool Debug = false;
+  bool Dwarf = false;        // -gdwarf: DWARF instead of CodeView
+  bool ChecksumSHA1 = false; // -gh:SHA1
+  bool List = false;
+  std::string ListFile;
+  std::string SourceLink;
   bool NoLogo = false;
   bool NoWarn = false;
   bool NoEscapes = false;
@@ -76,9 +88,16 @@ const char *const HelpText =
     "\n"
     "Options:\n"
     "  -errors <file>          Write diagnostics to <file> (also -e)\n"
-    "  -g                      Generate debug information (DWARF)\n"
+    "  -g                      Generate CodeView debug information\n"
+    "  -gdwarf                 Generate DWARF debug information instead "
+    "(LLVM\n"
+    "                          extension)\n"
+    "  -gh:<SHA1|SHA256>       Checksum algorithm for source files in the "
+    "debug\n"
+    "                          information (default SHA256)\n"
     "  -help                   Show this help (also -h, -?)\n"
     "  -i <dir>[;<dir>...]     Add directories to the include search path\n"
+    "  -list [file]            Write a listing file (default: <source>.lst)\n"
     "  -machine <ARM64|ARM64EC> Select the target machine\n"
     "  -noesc                  Do not treat backslash as an escape in "
     "strings\n"
@@ -87,6 +106,9 @@ const char *const HelpText =
     "  -o <file>               Name of the object file\n"
     "  -predefine \"<directive>\" Run a SETA, SETL or SETS directive first "
     "(also -pd)\n"
+    "  -sourcelink:<file>      Check a Source Link JSON file (not written to "
+    "the\n"
+    "                          object yet)\n"
     "  -via <file>             Read more options from <file>\n"
     "  -emit-gnu-asm           Print the translated GNU syntax and stop "
     "(LLVM extension)\n"
@@ -99,9 +121,8 @@ const char *const HelpText =
     "warnings\n"
     "                          (default) or errors (LLVM extension)\n"
     "\n"
-    "Accepted for compatibility (ignored with a warning): -gh:<alg>,\n"
-    "-ignore <n>, -list [file], -sourcelink:<file>, -funcOverride:<name>,\n"
-    "-errorReport:<mode>.\n";
+    "Accepted for compatibility: -ignore <n>; ignored with a warning:\n"
+    "-funcOverride:<name>, -errorReport:<mode>.\n";
 
 class Driver {
 public:
@@ -149,6 +170,8 @@ private:
 
   bool parseArgs(ArrayRef<const char *> Argv);
   void checkUndefined(const MCContext &Ctx, const armasm::Translator &T);
+  bool writeListing(MCContext &Ctx, const MCAssembler &Asm, StringRef ObjData,
+                    const armasm::Translator &T);
   bool assemble(StringRef Source);
 };
 
@@ -162,6 +185,7 @@ enum class OptKind {
   Errors,
   Machine,
   Debug,
+  DebugDwarf,
   Help,
   NoLogo,
   NoWarn,
@@ -189,6 +213,7 @@ const OptDesc OptTable[] = {
     {"e", OptKind::Errors, true},
     {"machine", OptKind::Machine, true},
     {"g", OptKind::Debug, false},
+    {"gdwarf", OptKind::DebugDwarf, false},
     {"help", OptKind::Help, false},
     {"h", OptKind::Help, false},
     {"?", OptKind::Help, false},
@@ -207,8 +232,7 @@ const OptDesc OptTable[] = {
 };
 
 const char *const GluedPrefixes[] = {
-    "gh:",           "guard:",       "sourcelink:",
-    "funcoverride:", "errorreport:", "machine:"};
+    "guard:", "funcoverride:", "errorreport:", "machine:"};
 
 const OptDesc *findOpt(StringRef Name) {
   for (const OptDesc &D : OptTable)
@@ -261,6 +285,27 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
         error("unsupported value in '" + A +
               "'; use -undefined:warn or "
               "-undefined:error");
+        return false;
+      }
+      continue;
+    }
+    if (!D && Body.starts_with_insensitive("gh:")) {
+      StringRef Alg = Body.substr(3);
+      if (Alg.equals_insensitive("sha1")) {
+        Opts.ChecksumSHA1 = true;
+      } else if (Alg.equals_insensitive("sha256")) {
+        Opts.ChecksumSHA1 = false;
+      } else {
+        error("unsupported checksum algorithm in '" + A +
+              "'; use -gh:SHA1 or -gh:SHA256");
+        return false;
+      }
+      continue;
+    }
+    if (!D && Body.starts_with_insensitive("sourcelink:")) {
+      Opts.SourceLink = Body.substr(strlen("sourcelink:")).str();
+      if (Opts.SourceLink.empty()) {
+        error("option '" + A + "' needs a file name");
         return false;
       }
       continue;
@@ -361,6 +406,11 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
       break;
     case OptKind::Debug:
       Opts.Debug = true;
+      Opts.Dwarf = false;
+      break;
+    case OptKind::DebugDwarf:
+      Opts.Debug = true;
+      Opts.Dwarf = true;
       break;
     case OptKind::Help:
       Opts.Help = true;
@@ -378,10 +428,10 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
       break;
     case OptKind::List:
       // An optional listing file name may follow.
+      Opts.List = true;
       if (I + 1 < Argv.size() && Argv[I + 1][0] != '-' &&
           StringRef(Argv[I + 1]).ends_with_insensitive(".lst"))
-        ++I;
-      warning("listing files are not supported; -list is ignored");
+        Opts.ListFile = Argv[++I];
       break;
     case OptKind::IgnoredGlued:
       break;
@@ -445,12 +495,182 @@ void Driver::checkUndefined(const MCContext &Ctx, const armasm::Translator &T) {
                 "' is not defined and not declared with IMPORT or EXTERN");
 }
 
+static std::string hexText(uint64_t V, unsigned Digits) {
+  std::string R = utohexstr(V, /*LowerCase=*/false);
+  if (R.size() < Digits)
+    R.insert(0, Digits - R.size(), '0');
+  return R;
+}
+
+// Writes the listing file: every source line in the order it was assembled,
+// with the offset and bytes it produced. The bytes come from the finished
+// object, so relocated fields read as the linker will see them before it
+// applies the relocations.
+bool Driver::writeListing(MCContext &Ctx, const MCAssembler &Asm,
+                          StringRef ObjData, const armasm::Translator &T) {
+  struct SecData {
+    ArrayRef<uint8_t> Bytes;
+    bool Code = false;
+    bool Virtual = false;
+  };
+  std::map<std::pair<std::string, std::string>, SecData> Sections;
+  auto ObjOrErr = object::ObjectFile::createCOFFObjectFile(
+      MemoryBufferRef(ObjData, Opts.Output));
+  if (!ObjOrErr) {
+    error("cannot read the object back for the listing: " +
+          toString(ObjOrErr.takeError()));
+    return false;
+  }
+  const object::COFFObjectFile &Obj = **ObjOrErr;
+  unsigned NumSec = Obj.getNumberOfSections();
+  // The COMDAT key of a section is the first symbol after its section
+  // symbol that is defined in it.
+  // An associative section goes by the key of the section it is associated
+  // with, as MC names it.
+  std::vector<std::string> Keys(NumSec + 1);
+  std::vector<bool> HaveKey(NumSec + 1, false);
+  std::vector<unsigned> AssocOf(NumSec + 1, 0);
+  for (uint32_t I = 0, N = Obj.getNumberOfSymbols(); I < N; ++I) {
+    Expected<object::COFFSymbolRef> Sym = Obj.getSymbol(I);
+    if (!Sym) {
+      consumeError(Sym.takeError());
+      break;
+    }
+    int32_t SecNum = Sym->getSectionNumber();
+    if (Sym->isSectionDefinition() && SecNum > 0 &&
+        (unsigned)SecNum <= NumSec && Sym->getNumberOfAuxSymbols()) {
+      const object::coff_aux_section_definition *Def = nullptr;
+      if (Error E = Obj.getAuxSymbol(I + 1, Def))
+        consumeError(std::move(E));
+      else if (Def && Def->Selection == COFF::IMAGE_COMDAT_SELECT_ASSOCIATIVE)
+        AssocOf[SecNum] = Def->getNumber(Obj.getSymbolTableEntrySize() ==
+                                         sizeof(object::coff_symbol32));
+    }
+    if (SecNum > 0 && (unsigned)SecNum <= NumSec && !HaveKey[SecNum] &&
+        !Sym->isSectionDefinition()) {
+      if (Expected<StringRef> Name = Obj.getSymbolName(*Sym)) {
+        Keys[SecNum] = Name->str();
+        HaveKey[SecNum] = true;
+      } else {
+        consumeError(Name.takeError());
+      }
+    }
+    I += Sym->getNumberOfAuxSymbols();
+  }
+  for (unsigned I = 1; I <= NumSec; ++I)
+    if (AssocOf[I] && AssocOf[I] <= NumSec)
+      Keys[I] = Keys[AssocOf[I]];
+  for (unsigned I = 1; I <= NumSec; ++I) {
+    Expected<const object::coff_section *> Sec = Obj.getSection(I);
+    if (!Sec) {
+      consumeError(Sec.takeError());
+      continue;
+    }
+    Expected<StringRef> Name = Obj.getSectionName(*Sec);
+    if (!Name) {
+      consumeError(Name.takeError());
+      continue;
+    }
+    SecData D;
+    uint32_t Ch = (*Sec)->Characteristics;
+    D.Code = Ch & COFF::IMAGE_SCN_CNT_CODE;
+    D.Virtual = Ch & COFF::IMAGE_SCN_CNT_UNINITIALIZED_DATA;
+    if (!D.Virtual)
+      if (Error E = Obj.getSectionContents(*Sec, D.Bytes))
+        consumeError(std::move(E));
+    std::string Key = (Ch & COFF::IMAGE_SCN_LNK_COMDAT) ? Keys[I] : "";
+    Sections[{Name->str(), Key}] = D;
+  }
+
+  std::error_code EC;
+  raw_fd_ostream OS(Opts.ListFile, EC, sys::fs::OF_Text);
+  if (EC) {
+    error("cannot open listing file '" + Opts.ListFile + "': " + EC.message());
+    return false;
+  }
+  OS << "LLVM armasm64-compatible assembler listing\n"
+     << "Source: " << Opts.Input << "\n"
+     << "Object: " << Opts.Output << "\n";
+  std::string PrevFile = "\x01", PrevSec = "\x01";
+  const unsigned MaxRows = 16;
+  for (const armasm::ListingLine &L : T.getListing()) {
+    if (L.File != PrevFile) {
+      OS << "\n; " << L.File << "\n";
+      PrevFile = L.File;
+    }
+    const std::string *Src = T.getSourceLine(L.File, L.Line);
+    StringRef Text = !StringRef(L.Text).trim().empty() ? StringRef(L.Text)
+                     : Src                             ? StringRef(*Src)
+                                                       : StringRef();
+    char Flag = L.MacroDepth ? '+' : L.Skipped ? '-' : ' ';
+    std::vector<std::string> Rows; // offset and code column of each row
+    if (L.Label >= 0) {
+      MCSymbol *Begin = Ctx.lookupSymbol(".Larmasm_lst" + Twine(L.Label));
+      MCSymbol *End = Ctx.lookupSymbol(".Larmasm_lste" + Twine(L.Label));
+      uint64_t B = 0, E = 0;
+      if (Begin && End && Begin->isInSection() && End->isInSection() &&
+          &Begin->getSection() == &End->getSection() &&
+          Asm.getSymbolOffset(*Begin, B) && Asm.getSymbolOffset(*End, E) &&
+          E >= B) {
+        const auto &MS =
+            static_cast<const MCSectionCOFF &>(Begin->getSection());
+        std::string Key =
+            MS.getCOMDATSymbol() ? MS.getCOMDATSymbol()->getName().str() : "";
+        std::string SecName =
+            MS.getName().str() + (Key.empty() ? "" : " (COMDAT " + Key + ")");
+        if (SecName != PrevSec) {
+          OS << "                          ; section " << SecName << "\n";
+          PrevSec = SecName;
+        }
+        auto It = Sections.find({MS.getName().str(), Key});
+        const SecData *D = It == Sections.end() ? nullptr : &It->second;
+        uint64_t Size = E - B;
+        if (!D || D->Virtual || B + Size > D->Bytes.size()) {
+          Rows.push_back(hexText(B, 8) +
+                         (Size ? " (" + utostr(Size) + " bytes)" : ""));
+        } else {
+          for (uint64_t Off = B; Off < B + Size && Rows.size() < MaxRows;) {
+            std::string Code;
+            uint64_t N = std::min<uint64_t>(4, B + Size - Off);
+            if (D->Code && N == 4) {
+              uint32_t W = support::endian::read32le(&D->Bytes[Off]);
+              Code = hexText(W, 8);
+            } else {
+              for (uint64_t K = 0; K < N; ++K) {
+                if (K)
+                  Code += ' ';
+                Code += hexText(D->Bytes[Off + K], 2);
+              }
+            }
+            Rows.push_back(hexText(Off, 8) + " " + Code);
+            Off += N;
+            if (Rows.size() == MaxRows && Off < B + Size)
+              Rows.push_back("         ... " + utostr(B + Size - Off) +
+                             " more bytes");
+          }
+        }
+      }
+    }
+    std::string First = Rows.empty() ? "" : Rows[0];
+    OS << format("%5u", L.Line) << Flag << ' ' << left_justify(First, 21)
+       << Text << "\n";
+    for (size_t R = 1; R < Rows.size(); ++R)
+      OS << "       " << Rows[R] << "\n";
+  }
+  return true;
+}
+
 bool Driver::assemble(StringRef Source) {
   // Translate armasm syntax into GNU syntax.
   armasm::TranslatorOptions TO;
   TO.IncludeDirs = Opts.IncludeDirs;
   TO.Predefines = Opts.Predefines;
   TO.NoEscapes = Opts.NoEscapes;
+  TO.CodeView = Opts.Debug && !Opts.Dwarf && !Opts.EmitGnu;
+  TO.ChecksumSHA1 = Opts.ChecksumSHA1;
+  TO.ObjectName = Opts.Output;
+  TO.Arm64EC = Opts.Arm64EC;
+  TO.Listing = Opts.List && !Opts.EmitGnu;
   armasm::Translator T(TO, [&](const armasm::Diagnostic &D) {
     StringRef Kind = D.K == armasm::Diagnostic::Error     ? "error"
                      : D.K == armasm::Diagnostic::Warning ? "warning"
@@ -547,25 +767,22 @@ bool Driver::assemble(StringRef Source) {
   Ctx.setDiagnosticHandler(
       [&Handle](const SMDiagnostic &D, bool, const SourceMgr &,
                 std::vector<const MDNode *> &) { Handle(D); });
-  if (Opts.Debug) {
+  bool Dwarf = Opts.Debug && Opts.Dwarf;
+  if (Dwarf) {
     Ctx.setGenDwarfForAssembly(true);
     Ctx.setDwarfVersion(4);
     Ctx.setGenDwarfRootFile(Opts.Input, Source);
   }
 
-  std::error_code EC;
-  auto Out =
-      std::make_unique<ToolOutputFile>(Opts.Output, EC, sys::fs::OF_None);
-  if (EC) {
-    error("cannot open '" + Opts.Output + "': " + EC.message());
-    return false;
-  }
+  // The object is written to memory first so the listing can read it back.
+  SmallString<0> ObjBuf;
+  raw_svector_ostream ObjOS(ObjBuf);
 
   MCCodeEmitter *CE = TheTarget->createMCCodeEmitter(*MCII, Ctx);
   MCAsmBackend *MAB = TheTarget->createMCAsmBackend(*STI, *MRI, MCOptions);
   std::unique_ptr<MCStreamer> Str(TheTarget->createMCObjectStreamer(
       TheTriple, Ctx, std::unique_ptr<MCAsmBackend>(MAB),
-      MAB->createObjectWriter(Out->os()), std::unique_ptr<MCCodeEmitter>(CE),
+      MAB->createObjectWriter(ObjOS), std::unique_ptr<MCCodeEmitter>(CE),
       *STI));
 
   // @feat.00 is a static absolute symbol read by the linker, as compilers
@@ -588,13 +805,32 @@ bool Driver::assemble(StringRef Source) {
     return false;
   }
   Parser->setTargetParser(*TAP);
-  bool Failed = Parser->Run(/*NoInitialTextSection=*/!Opts.Debug);
+  bool Failed = Parser->Run(/*NoInitialTextSection=*/!Dwarf);
   if (Failed || Errors)
     return false;
   checkUndefined(Ctx, T);
   if (Errors)
     return false;
-  Out->keep();
+
+  std::error_code EC;
+  ToolOutputFile Out(Opts.Output, EC, sys::fs::OF_None);
+  if (EC) {
+    error("cannot open '" + Opts.Output + "': " + EC.message());
+    return false;
+  }
+  Out.os() << ObjBuf;
+  Out.os().flush();
+  if (Out.os().has_error()) {
+    error("cannot write '" + Opts.Output + "'");
+    Out.os().clear_error();
+    return false;
+  }
+  if (Opts.List) {
+    auto &OStr = static_cast<MCObjectStreamer &>(*Str);
+    if (!writeListing(Ctx, OStr.getAssembler(), ObjBuf, T))
+      return false;
+  }
+  Out.keep();
   return true;
 }
 
@@ -626,6 +862,23 @@ int Driver::run(ArrayRef<const char *> Argv) {
     SmallString<128> Obj(sys::path::filename(Opts.Input));
     sys::path::replace_extension(Obj, ".obj");
     Opts.Output = std::string(Obj);
+  }
+  if (Opts.List && Opts.ListFile.empty()) {
+    SmallString<128> Lst(sys::path::filename(Opts.Input));
+    sys::path::replace_extension(Lst, ".lst");
+    Opts.ListFile = std::string(Lst);
+  }
+  if (!Opts.SourceLink.empty()) {
+    // Where armasm64 stores the Source Link data is not known yet, so the
+    // file is only checked.
+    auto SL = MemoryBuffer::getFile(Opts.SourceLink, /*IsText=*/true);
+    if (!SL) {
+      error("cannot read Source Link file '" + Opts.SourceLink +
+            "': " + SL.getError().message());
+      return 1;
+    }
+    warning("the Source Link file '" + Opts.SourceLink +
+            "' is not written to the object yet");
   }
   auto Buf = MemoryBuffer::getFileOrSTDIN(Opts.Input, /*IsText=*/false,
                                           /*RequiresNullTerminator=*/false);

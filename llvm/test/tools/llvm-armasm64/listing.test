@@ -1,0 +1,45 @@
+## -list writes a listing: each source line with the offset and the bytes it
+## wrote. Macro lines are marked with +, lines in a false IF with -.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: cp %S/Inputs/include.asm %S/Inputs/comdat.asm .
+# RUN: llvm-armasm64 -nologo -list -i %S/Inputs/inc include.asm -o inc.obj
+# RUN: FileCheck %s --input-file=include.lst --strict-whitespace
+
+# CHECK:      LLVM armasm64-compatible assembler listing
+# CHECK-NEXT: Source: include.asm
+# CHECK-NEXT: Object: inc.obj
+# CHECK:      {{^}}    1                               GET     defs.inc
+# CHECK:      {{^}}; {{.*}}defs.inc
+# CHECK-NEXT: {{^}}    1                       VAL     EQU     42
+# CHECK:      {{^}}                          ; section .text
+# CHECK-NEXT: {{^}}    6  00000000 D2800540            mov     x0, #VAL
+# CHECK-NEXT: {{^}}    7                               IF :DEF:FLAG
+# CHECK-NEXT: {{^}}    8-                              mov     x1, #FLAG
+# CHECK:      {{^}}   10  00000004 94000002            bl      weakfn
+# CHECK-NEXT: {{^}}   11                               RET2
+# CHECK:      {{^}}    4+ 00000008 D65F03C0            ret
+# CHECK:      {{^}}   14  0000000C D65F03C0            ret
+
+## A listing file name that ends in .lst can follow -list, and COMDAT areas get their own heading.
+# RUN: llvm-armasm64 -nologo -list out.lst comdat.asm -o comdat.obj
+# RUN: FileCheck %s --input-file=out.lst --check-prefix=COMDAT
+# COMDAT:      ; section .text
+# COMDAT-NEXT: 3  00000000 D65F03C0
+# COMDAT:      ; section .text (COMDAT B)
+# COMDAT-NEXT: 7  00000000 D65F03C0
+
+## Data is listed byte by byte, and long runs are cut short.
+# RUN: echo ' AREA |.rdata|, DATA, READONLY' > data.asm
+# RUN: echo 'x DCB 1, 2, 3' >> data.asm
+# RUN: echo 'y SPACE 100' >> data.asm
+# RUN: echo ' AREA |.bss|, NOINIT, READWRITE' >> data.asm
+# RUN: echo 'z SPACE 8' >> data.asm
+# RUN: echo ' END' >> data.asm
+# RUN: llvm-armasm64 -nologo -list data.asm -o data.obj
+# RUN: FileCheck %s --input-file=data.lst --check-prefix=DATA
+# DATA:      2  00000000 01 02 03
+# DATA-NEXT: 3  00000003 00 00 00 00
+# DATA:             0000003F 00 00 00 00
+# DATA-NEXT:          ... 36 more bytes
+# DATA:      5  00000000 (8 bytes)

@@ -5,6 +5,7 @@ set(LLVM_LINK_COMPONENTS
   BinaryFormat
   MC
   MCParser
+  Object
   Support
   TargetParser
   )

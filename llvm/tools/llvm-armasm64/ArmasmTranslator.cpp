@@ -13,9 +13,12 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Config/llvm-config.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/SHA1.h"
+#include "llvm/Support/SHA256.h"
 #include <memory>
 #include <optional>
 #include <set>
@@ -70,6 +73,7 @@ struct Macro {
 
 struct MacroCtx {
   const Macro *M = nullptr;
+  Loc CallLoc; // the line that invoked the macro
   StringMap<std::string> Args;
   StringMap<Value> Locals;
 };
@@ -262,6 +266,39 @@ struct Translator::Impl {
   int64_t MapCounter = 0;
   unsigned IncludeDepth = 0;
 
+  // CodeView: the checksum of each file and its .cv_file number once used.
+  // Each area with code gets one .cv_func_id and one line table, from its
+  // first instruction to the end of its last code range; a range ends at the
+  // next AREA or END. Ranges of one area are contiguous in its section.
+  std::vector<std::string> FileChecksums;
+  std::vector<unsigned> CVFileIds;
+  unsigned NextCVFile = 1, NextCVFunc = 0, CVFunc = 0;
+  bool CVOpen = false;
+  StringMap<unsigned> AreaCVFunc;
+  std::vector<unsigned> CVFuncEnds; // per function, the last end label
+  // The COMDAT symbol a function's section goes with, empty if none. Its
+  // line table then goes in an associative .debug$S section, so the linker
+  // drops both together.
+  std::vector<std::string> CVFuncComdat;
+  std::string CurArea;
+  StringMap<std::string> AreaComdats;
+
+  // Listing: every processed line, and the label pair around its bytes.
+  struct ListEntry {
+    Loc L;
+    unsigned Depth;
+    bool Skipped;
+    int Label;
+    std::string Text;
+  };
+  std::vector<ListEntry> Listing;
+  int CurListEntry = -1;
+  unsigned NextListLabel = 0;
+  int PendingListEnd = -1;
+  // Where the end label written right after the last data line ends, so a
+  // RELOC can still find that line.
+  size_t LastDataTrailerEnd = std::string::npos;
+
   Loc Cur; // location of the statement being processed
 
   Impl(TranslatorOptions O, DiagFn R) : Opts(std::move(O)), Report(R) {}
@@ -294,6 +331,176 @@ struct Translator::Impl {
     OutNext = Cur.Line + 1;
   }
 
+  // A line written without a marker. The next line gets a fresh marker.
+  void emitRaw(const Twine &Text) {
+    Out += Text.str();
+    Out += '\n';
+    OutNext = 0;
+  }
+
+  // ---- listing -----------------------------------------------------------
+
+  void listLine(Loc L, bool Skipped) {
+    if (!Opts.Listing)
+      return;
+    Listing.push_back({L, (unsigned)MacroStack.size(), Skipped, -1, ""});
+    CurListEntry = Listing.size() - 1;
+  }
+
+  // Called right before the first byte of the current line.
+  void listMark() {
+    if (!Opts.Listing || CurListEntry < 0 || Listing[CurListEntry].Label >= 0)
+      return;
+    int N = NextListLabel++;
+    Listing[CurListEntry].Label = N;
+    emitRaw(".Larmasm_lst" + Twine(N) + ":");
+    PendingListEnd = N;
+  }
+
+  // Called after the last byte of a line, before the next line is handled.
+  void listEnd() {
+    if (PendingListEnd < 0)
+      return;
+    bool AfterData = LastDataEnd == Out.size();
+    emitRaw(".Larmasm_lste" + Twine(PendingListEnd) + ":");
+    PendingListEnd = -1;
+    if (AfterData)
+      LastDataTrailerEnd = Out.size();
+  }
+
+  // ---- CodeView ----------------------------------------------------------
+
+  static std::string cvQuote(StringRef S) {
+    std::string R = "\"";
+    for (unsigned char C : S) {
+      if (C == '"' || C == '\\') {
+        R += '\\';
+        R += C;
+      } else if (C < 0x20 || C == 0x7f) {
+        R += '\\';
+        R += char('0' + (C >> 6));
+        R += char('0' + ((C >> 3) & 7));
+        R += char('0' + (C & 7));
+      } else {
+        R += C;
+      }
+    }
+    return R + "\"";
+  }
+
+  unsigned cvFile(unsigned F) {
+    if (CVFileIds.size() <= F)
+      CVFileIds.resize(F + 1, 0);
+    if (CVFileIds[F])
+      return CVFileIds[F];
+    unsigned Id = NextCVFile++;
+    CVFileIds[F] = Id;
+    SmallString<256> Path(Files[F]);
+    sys::fs::make_absolute(Path);
+    sys::path::remove_dots(Path, /*remove_dot_dot=*/true);
+    std::string Sum = F < FileChecksums.size() ? FileChecksums[F] : "";
+    if (Sum.empty())
+      emit("\t.cv_file\t" + Twine(Id) + " " + cvQuote(Path));
+    else
+      emit("\t.cv_file\t" + Twine(Id) + " " + cvQuote(Path) + " \"" + Sum +
+           "\" " + Twine(Opts.ChecksumSHA1 ? 2 : 3));
+    return Id;
+  }
+
+  // Called right before an instruction.
+  void cvLoc() {
+    if (!Opts.CodeView)
+      return;
+    Loc L = MacroStack.empty() ? Cur : MacroStack.front()->CallLoc;
+    if (L.File == 0 || L.File >= Files.size())
+      return;
+    unsigned FileId = cvFile(L.File);
+    if (!CVOpen) {
+      CVOpen = true;
+      auto [It, New] = AreaCVFunc.try_emplace(CurArea, NextCVFunc);
+      CVFunc = It->second;
+      if (New) {
+        ++NextCVFunc;
+        CVFuncEnds.push_back(0);
+        CVFuncComdat.push_back(AreaComdats.lookup(CurArea));
+        emit("\t.cv_func_id\t" + Twine(CVFunc));
+        emit(".Larmasm_cvb" + Twine(CVFunc) + ":");
+      }
+    }
+    emit("\t.cv_loc\t" + Twine(CVFunc) + " " + Twine(FileId) + " " +
+         Twine(L.Line) + " 0 is_stmt 1");
+  }
+
+  // Ends the current code range, before a section switch.
+  void cvClose() {
+    if (!CVOpen)
+      return;
+    unsigned K = ++CVFuncEnds[CVFunc];
+    emit(".Larmasm_cve" + Twine(CVFunc) + "_" + Twine(K) + ":");
+    CVOpen = false;
+  }
+
+  void emitCodeViewSection() {
+    cvClose();
+    SmallString<256> Obj(Opts.ObjectName);
+    if (!Obj.empty()) {
+      sys::fs::make_absolute(Obj);
+      sys::path::remove_dots(Obj, /*remove_dot_dot=*/true);
+    }
+    // CV_CFL_ARM64 and CV_CFL_ARM64EC; CV_CFL_MASM is language 3.
+    unsigned Machine = Opts.Arm64EC ? 0xF8 : 0xF6;
+    emit("\t.section\t.debug$S,\"dr\"");
+    emit("\t.p2align\t2");
+    emit("\t.long\t4");
+    emit("\t.long\t241");
+    emit("\t.long\t.Larmasm_cvs1-.Larmasm_cvs0");
+    emit(".Larmasm_cvs0:");
+    emit("\t.short\t.Larmasm_cvo1-.Larmasm_cvo0");
+    emit(".Larmasm_cvo0:");
+    emit("\t.short\t4353"); // S_OBJNAME
+    emit("\t.long\t0");
+    emit("\t.asciz\t" + cvQuote(Obj));
+    emit("\t.p2align\t2");
+    emit(".Larmasm_cvo1:");
+    emit("\t.short\t.Larmasm_cvc1-.Larmasm_cvc0");
+    emit(".Larmasm_cvc0:");
+    emit("\t.short\t4412"); // S_COMPILE3
+    emit("\t.long\t3");
+    emit("\t.short\t" + Twine(Machine));
+    for (int I = 0; I < 2; ++I) {
+      emit("\t.short\t" + Twine(LLVM_VERSION_MAJOR));
+      emit("\t.short\t" + Twine(LLVM_VERSION_MINOR));
+      emit("\t.short\t" + Twine(LLVM_VERSION_PATCH));
+      emit("\t.short\t0");
+    }
+    emit("\t.asciz\t\"LLVM armasm64-compatible assembler " LLVM_VERSION_STRING
+         "\"");
+    emit("\t.p2align\t2");
+    emit(".Larmasm_cvc1:");
+    emit(".Larmasm_cvs1:");
+    emit("\t.p2align\t2");
+    auto lineTable = [&](unsigned F) {
+      emit("\t.cv_linetable\t" + Twine(F) + ", .Larmasm_cvb" + Twine(F) +
+           ", .Larmasm_cve" + Twine(F) + "_" + Twine(CVFuncEnds[F]));
+    };
+    for (unsigned F = 0; F < NextCVFunc; ++F)
+      if (CVFuncComdat[F].empty())
+        lineTable(F);
+    if (NextCVFile > 1) {
+      emit("\t.cv_filechecksums");
+      emit("\t.cv_stringtable");
+    }
+    for (unsigned F = 0; F < NextCVFunc; ++F) {
+      if (CVFuncComdat[F].empty())
+        continue;
+      emit("\t.section\t.debug$S,\"dr\",associative," +
+           quoteSym(CVFuncComdat[F]));
+      emit("\t.p2align\t2");
+      emit("\t.long\t4");
+      lineTable(F);
+    }
+  }
+
   void emitLabel(StringRef Label) {
     if (Label.empty())
       return;
@@ -315,6 +522,18 @@ struct Translator::Impl {
 
   unsigned addFile(StringRef Name, StringRef Contents) {
     Files.push_back(Name.str());
+    if (Opts.CodeView) {
+      ArrayRef<uint8_t> Bytes(
+          reinterpret_cast<const uint8_t *>(Contents.data()), Contents.size());
+      FileChecksums.resize(Files.size());
+      if (Opts.ChecksumSHA1) {
+        auto H = SHA1::hash(Bytes);
+        FileChecksums.back() = toHex(ArrayRef<uint8_t>(H), /*LowerCase=*/false);
+      } else {
+        auto H = SHA256::hash(Bytes);
+        FileChecksums.back() = toHex(ArrayRef<uint8_t>(H), /*LowerCase=*/false);
+      }
+    }
     std::vector<std::string> Lines;
     if (Contents.starts_with("\xEF\xBB\xBF"))
       Contents = Contents.drop_front(3);
@@ -1274,6 +1493,7 @@ struct Translator::Impl {
     if (Align > 1)
       emit("\t.balign\t" + Twine(Align));
     emitLabel(St.Label);
+    listMark();
     std::vector<std::string> Items = splitCommas(St.Rest);
     if (Items.empty())
       warning("no data values");
@@ -1282,6 +1502,7 @@ struct Translator::Impl {
       if (!Pending.empty()) {
         emit("\t" + Dir + "\t" + Pending);
         LastDataEnd = Out.size();
+        LastDataTrailerEnd = std::string::npos;
         LastDataStart = Out.rfind('\n', Out.size() - 2) + 1;
         LastDataDir = Dir.str();
       }
@@ -1391,9 +1612,16 @@ struct Translator::Impl {
       error("RELOC type must be a constant" + (Err.empty() ? "" : ": " + Err));
       return;
     }
+    // The listing may have closed the data line with a label; keep it after
+    // the rewritten lines.
+    std::string Trailer;
     if (LastDataEnd != Out.size()) {
-      error("RELOC must follow a DCD, DCDU, DCW or DCWU directive");
-      return;
+      if (LastDataEnd == std::string::npos ||
+          LastDataTrailerEnd != Out.size()) {
+        error("RELOC must follow a DCD, DCDU, DCW or DCWU directive");
+        return;
+      }
+      Trailer = Out.substr(LastDataEnd);
     }
     // IMAGE_REL_ARM64_* types that a data directive can carry.
     const char *NewDir = nullptr;
@@ -1455,9 +1683,11 @@ struct Translator::Impl {
       Tail = Values.str();
     }
     Out += std::string("\t") + NewDir + "\t" + Tail + "\n";
+    Out += Trailer;
     // The line count changed, so the next line needs a new marker.
     OutNext = 0;
     LastDataEnd = std::string::npos;
+    LastDataTrailerEnd = std::string::npos;
   }
 
   // Split an AREA name such as |.text|{|Func|} into the section name and
@@ -1507,6 +1737,7 @@ struct Translator::Impl {
     if (Parts.size() == 1 && Prev != OpenedAreas.end()) {
       emit("\t.section\t" + Prev->second);
       CurAreaStart = AreaStarts[Id];
+      CurArea = Id;
       LocalLabels.clear();
       return;
     }
@@ -1564,6 +1795,7 @@ struct Translator::Impl {
     else
       Flags = RO && !RW ? "dr" : "dw";
     std::string Operands = quoteSym(Name) + ",\"" + Flags + "\"";
+    AreaComdats[Id] = !Assoc.empty() ? Assoc : Key;
     if (!Assoc.empty())
       Operands += ",associative," + quoteSym(Assoc);
     else if (!Key.empty())
@@ -1571,6 +1803,7 @@ struct Translator::Impl {
     emit("\t.section\t" + Operands);
     bool First = Prev == OpenedAreas.end();
     OpenedAreas[Id] = Operands;
+    CurArea = Id;
     if (!First)
       CurAreaStart = AreaStarts[Id];
     if (First) {
@@ -1785,6 +2018,7 @@ struct Translator::Impl {
     }
     MacroCtx Ctx;
     Ctx.M = &M;
+    Ctx.CallLoc = Cur;
     if (!M.LabelParam.empty())
       Ctx.Args[M.LabelParam] = St.Label;
     else
@@ -1876,11 +2110,20 @@ struct Translator::Impl {
   Flow process(ArrayRef<SrcLine> Lines, bool InMacro) {
     std::vector<Cond> Conds;
     auto active = [&]() { return Conds.empty() || Conds.back().Active; };
+    // Lines read past by a MACRO definition still appear in the listing.
+    auto listSkipped = [&](size_t From, size_t To, bool Skipped) {
+      for (size_t K = From; K <= To && K < Lines.size(); ++K)
+        listLine(Lines[K].L, Skipped);
+    };
     for (size_t I = 0; I < Lines.size(); ++I) {
+      listEnd();
       Cur = Lines[I].L;
       StringRef Raw = stripComment(Lines[I].Text);
       bool Act = active();
+      listLine(Cur, !Act);
       std::string Text = Act ? substitute(Raw) : Raw.str();
+      if (Opts.Listing && Act && !MacroStack.empty())
+        Listing.back().Text = Text;
       Stmt St = split(Text);
       std::string Op = upper(St.Op);
 
@@ -1924,6 +2167,7 @@ struct Translator::Impl {
       if (!Act) {
         // Skip macro definitions whole so their IFs do not count here.
         if (Op == "MACRO") {
+          size_t First = I + 1;
           unsigned Depth = 1;
           for (++I; I < Lines.size() && Depth; ++I) {
             std::string O = upper(split(stripComment(Lines[I].Text)).Op);
@@ -1933,6 +2177,7 @@ struct Translator::Impl {
               --Depth;
           }
           --I;
+          listSkipped(First, I, /*Skipped=*/true);
         }
         continue;
       }
@@ -1974,8 +2219,10 @@ struct Translator::Impl {
         continue;
       }
       if (Op == "MACRO") {
+        size_t First = I + 1;
         if (!defineMacro(Lines, I))
           return Flow::Abort;
+        listSkipped(First, I, /*Skipped=*/false);
         continue;
       }
       if (Op == "MEND") {
@@ -1991,11 +2238,13 @@ struct Translator::Impl {
       }
       Flow R = statement(St, Op);
       if (R == Flow::End || R == Flow::Abort || R == Flow::MExit) {
+        listEnd();
         if (R == Flow::End && !Conds.empty())
           Conds.clear();
         return R;
       }
     }
+    listEnd();
     if (!Conds.empty()) {
       Cur = Conds.back().Start;
       error("IF without ENDIF");
@@ -2009,6 +2258,7 @@ struct Translator::Impl {
       return Flow::Normal;
     }
     if (Op == "AREA") {
+      cvClose();
       doArea(St);
     } else if (Op == "EXPORT" || Op == "GLOBAL") {
       doExport(St);
@@ -2039,9 +2289,11 @@ struct Translator::Impl {
       if (Op.size() == 4)
         emit("\t.balign\t4");
       emitLabel(St.Label);
+      listMark();
       emit(Twine("\t") + (Single ? ".single" : ".double") + "\t" + St.Rest);
     } else if (Op == "SPACE" || Op == "%") {
       emitLabel(St.Label);
+      listMark();
       emit("\t.zero\t" + exprText(St.Rest));
     } else if (Op == "FILL") {
       std::vector<std::string> A = splitCommas(St.Rest);
@@ -2062,6 +2314,7 @@ struct Translator::Impl {
         return Flow::Normal;
       }
       emitLabel(St.Label);
+      listMark();
       emit("\t.fill\t" + Twine(*N / Size) + ", " + Twine(Size) + ", " +
            Twine(V));
     } else if (Op == "ALIGN") {
@@ -2077,6 +2330,7 @@ struct Translator::Impl {
       int64_t Offset = 0;
       if (A.size() > 1 && !A[1].empty())
         Offset = evalInt(A[1]).value_or(0);
+      listMark();
       if (Offset % N) {
         // Pad until the location is Offset bytes past a multiple of N,
         // measured from the start of the area. The .p2align with a limit of
@@ -2131,6 +2385,7 @@ struct Translator::Impl {
       emit("\t.ltorg");
     } else if (Op == "END") {
       emitLabel(St.Label);
+      cvClose();
       return Flow::End;
     } else if (Op == "INFO" || Op == "ASSERT") {
       std::vector<std::string> A = splitCommas(St.Rest);
@@ -2165,6 +2420,7 @@ struct Translator::Impl {
         return Flow::Normal;
       }
       emitLabel(St.Label);
+      listMark();
       std::string Q;
       for (char C : *Path) {
         if (C == '\\' || C == '"')
@@ -2222,6 +2478,8 @@ struct Translator::Impl {
     } else {
       emitLabel(St.Label);
       std::string Ops = addPageOffsets(St.Op, rewriteOperands(St.Rest));
+      cvLoc();
+      listMark();
       emit("\t" + St.Op + (Ops.empty() ? "" : "\t" + Ops));
     }
     return Flow::Normal;
@@ -2243,6 +2501,10 @@ struct Translator::Impl {
     }
     unsigned F = addFile(FileName, Contents);
     process(linesOf(F), /*InMacro=*/false);
+    listEnd();
+    cvClose();
+    if (Opts.CodeView && Errors == 0)
+      emitCodeViewSection();
     Result = std::move(Out);
     return Errors == 0;
   }
@@ -2269,6 +2531,22 @@ bool Translator::getFirstUse(StringRef Name, std::string &File,
   File = P->Files[It->second.File];
   Line = It->second.Line;
   return true;
+}
+
+std::vector<ListingLine> Translator::getListing() const {
+  std::vector<ListingLine> R;
+  for (const Impl::ListEntry &E : P->Listing) {
+    ListingLine L;
+    if (E.L.File < P->Files.size())
+      L.File = P->Files[E.L.File];
+    L.Line = E.L.Line;
+    L.MacroDepth = E.Depth;
+    L.Skipped = E.Skipped;
+    L.Label = E.Label;
+    L.Text = E.Text;
+    R.push_back(std::move(L));
+  }
+  return R;
 }
 
 const std::string *Translator::getSourceLine(StringRef File,

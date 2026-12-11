@@ -10,7 +10,9 @@
 // AArch64 MC parser reads. Conditional assembly, variables, macros and
 // includes are evaluated here; every output line is preceded by a
 // '# line "file"' marker whenever it does not follow the previous one, so MC
-// diagnostics and DWARF line tables point at the original source.
+// diagnostics and DWARF line tables point at the original source. With
+// CodeView, .cv_loc directives give each instruction the line of the source
+// statement, or of the outermost macro call that wrote it.
 //
 //===----------------------------------------------------------------------===//
 
@@ -32,6 +34,33 @@ struct TranslatorOptions {
   std::vector<std::string> Predefines;
   // -noesc: backslashes in strings are literal characters.
   bool NoEscapes = false;
+  // -g: write CodeView line information (.cv_* directives) and a .debug$S
+  // section with S_OBJNAME and S_COMPILE3 records.
+  bool CodeView = false;
+  // -gh:SHA1 picks SHA-1 source checksums; SHA-256 is the default.
+  bool ChecksumSHA1 = false;
+  // The object file path for S_OBJNAME, and the CPU for S_COMPILE3.
+  std::string ObjectName;
+  bool Arm64EC = false;
+  // -list: mark the bytes of every source line with a pair of temporary
+  // labels, .Larmasm_lstN before and .Larmasm_lsteN after them.
+  bool Listing = false;
+};
+
+// One source line in processing order, for the listing file.
+struct ListingLine {
+  std::string File;
+  unsigned Line = 0;
+  // 0 for a line of a source file, N for a line of a macro expanded N deep.
+  unsigned MacroDepth = 0;
+  // The line is in a conditional branch that was not assembled.
+  bool Skipped = false;
+  // The number in the line's .Larmasm_lstN/.Larmasm_lsteN labels, or -1
+  // when the line wrote no bytes.
+  int Label = -1;
+  // For a line of a macro expansion, its text after substitution, without
+  // the comment; empty otherwise.
+  std::string Text;
 };
 
 struct Diagnostic {
@@ -60,6 +89,9 @@ public:
   // Where a name was first used as a symbol, for diagnostics about it.
   // Returns false if the name was never seen in an operand or expression.
   bool getFirstUse(StringRef Name, std::string &File, unsigned &Line) const;
+
+  // The lines processed by run(), when TranslatorOptions::Listing is set.
+  std::vector<ListingLine> getListing() const;
 
 private:
   struct Impl;
