@@ -54,6 +54,13 @@ public:
   // The original text of a source line, for diagnostics; null if unknown.
   const std::string *getSourceLine(StringRef File, unsigned Line) const;
 
+  // True if the name was declared with IMPORT or EXTERN.
+  bool isImported(StringRef Name) const;
+
+  // Where a name was first used as a symbol, for diagnostics about it.
+  // Returns false if the name was never seen in an operand or expression.
+  bool getFirstUse(StringRef Name, std::string &File, unsigned &Line) const;
+
 private:
   struct Impl;
   Impl *P;

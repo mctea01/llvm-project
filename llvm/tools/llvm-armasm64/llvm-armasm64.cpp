@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "ArmasmTranslator.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -66,6 +67,7 @@ struct Options {
   bool Help = false;
   bool EmitGnu = false;
   bool EhCont = false;
+  bool UndefinedIsError = false;
 };
 
 const char *const HelpText =
@@ -91,6 +93,11 @@ const char *const HelpText =
     "\n"
     "  -guard:ehcont[-]        Mark the object as EH continuation guard "
     "compatible\n"
+    "  -undefined:<warn|error> Report symbols that are used but neither "
+    "defined\n"
+    "                          nor declared with IMPORT or EXTERN as "
+    "warnings\n"
+    "                          (default) or errors (LLVM extension)\n"
     "\n"
     "Accepted for compatibility (ignored with a warning): -gh:<alg>,\n"
     "-ignore <n>, -list [file], -sourcelink:<file>, -funcOverride:<name>,\n"
@@ -141,6 +148,7 @@ private:
   void warning(const Twine &Msg) { message("warning", "", 0, Msg); }
 
   bool parseArgs(ArrayRef<const char *> Argv);
+  void checkUndefined(const MCContext &Ctx, const armasm::Translator &T);
   bool assemble(StringRef Source);
 };
 
@@ -242,6 +250,20 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
         D = findOpt(Body.substr(0, 1));
         Glued = Body.drop_front();
       }
+    }
+    if (!D && Body.starts_with_insensitive("undefined:")) {
+      StringRef Mode = Body.substr(strlen("undefined:"));
+      if (Mode.equals_insensitive("error")) {
+        Opts.UndefinedIsError = true;
+      } else if (Mode.equals_insensitive("warn")) {
+        Opts.UndefinedIsError = false;
+      } else {
+        error("unsupported value in '" + A +
+              "'; use -undefined:warn or "
+              "-undefined:error");
+        return false;
+      }
+      continue;
     }
     if (!D && Body.equals_insensitive("guard:ehcont")) {
       Opts.EhCont = true;
@@ -393,6 +415,36 @@ bool Driver::parseArgs(ArrayRef<const char *> Argv) {
   return true;
 }
 
+// armasm64 wants every external symbol declared with IMPORT or EXTERN; MC
+// quietly treats any undefined name as external, which hides typos until
+// link time. Report them here, in source order.
+void Driver::checkUndefined(const MCContext &Ctx, const armasm::Translator &T) {
+  struct Use {
+    std::string Name, File;
+    unsigned Line;
+  };
+  std::vector<Use> Uses;
+  for (const auto &E : Ctx.getSymbols()) {
+    const MCSymbol *S = E.second.Symbol;
+    if (!S || S->isTemporary() || S->isVariable() || S->isCommon() ||
+        !S->isUndefined())
+      continue;
+    StringRef Name = S->getName();
+    if (Name.starts_with("@") || T.isImported(Name))
+      continue;
+    Use U{Name.str(), "", 0};
+    T.getFirstUse(Name, U.File, U.Line);
+    Uses.push_back(std::move(U));
+  }
+  llvm::sort(Uses, [](const Use &A, const Use &B) {
+    return std::tie(A.File, A.Line, A.Name) < std::tie(B.File, B.Line, B.Name);
+  });
+  for (const Use &U : Uses)
+    message(Opts.UndefinedIsError ? "error" : "warning", U.File, U.Line,
+            "symbol '" + U.Name +
+                "' is not defined and not declared with IMPORT or EXTERN");
+}
+
 bool Driver::assemble(StringRef Source) {
   // Translate armasm syntax into GNU syntax.
   armasm::TranslatorOptions TO;
@@ -538,6 +590,9 @@ bool Driver::assemble(StringRef Source) {
   Parser->setTargetParser(*TAP);
   bool Failed = Parser->Run(/*NoInitialTextSection=*/!Opts.Debug);
   if (Failed || Errors)
+    return false;
+  checkUndefined(Ctx, T);
+  if (Errors)
     return false;
   Out->keep();
   return true;

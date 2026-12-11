@@ -1,0 +1,37 @@
+## Symbols that are used or exported but neither defined nor declared with
+## IMPORT or EXTERN are reported at their first use: as warnings by default,
+## as errors with -undefined:error. Declared imports are not reported.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo %S/Inputs/undefined.asm -o warn.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=WARN -DFILE=%S/Inputs/undefined.asm
+# RUN: llvm-objdump -r warn.obj | FileCheck %s --check-prefix=RELOC
+# WARN-NOT:  'known'
+# WARN-NOT:  'maybe'
+# WARN:      [[FILE]](4) : warning: symbol 'missing' is not defined and not declared with IMPORT or EXTERN
+# WARN-NEXT:  EXPORT missing
+# WARN-NEXT: [[FILE]](9) : warning: symbol 'typo' is not defined and not declared with IMPORT or EXTERN
+# WARN-NEXT:  bl typo
+# WARN-NEXT: [[FILE]](10) : warning: symbol 'table' is not defined and not declared with IMPORT or EXTERN
+# WARN-NEXT:  adrp x0, table
+# WARN-NOT:  warning
+# RELOC: IMAGE_REL_ARM64_BRANCH26 typo
+
+## -nowarn hides the warnings; the object is still written.
+# RUN: llvm-armasm64 -nologo -nowarn %S/Inputs/undefined.asm -o quiet.obj 2>&1 | count 0
+# RUN: ls quiet.obj
+
+## -undefined:error makes them errors and no object is written; the last of
+## -undefined:warn and -undefined:error wins.
+# RUN: not llvm-armasm64 -nologo -undefined:warn -undefined:error %S/Inputs/undefined.asm \
+# RUN:   -o err.obj 2>&1 | FileCheck %s --check-prefix=ERR
+# RUN: not ls err.obj
+# ERR:     error: symbol 'missing' is not defined
+# ERR:     error: symbol 'typo' is not defined
+# ERR:     error: symbol 'table' is not defined
+# RUN: llvm-armasm64 -nologo -undefined:error -undefined:warn %S/Inputs/undefined.asm \
+# RUN:   -o again.obj 2>&1 | FileCheck %s --check-prefix=WARN2
+# WARN2: warning: symbol 'missing'
+# RUN: not llvm-armasm64 -nologo -undefined:maybe %S/Inputs/undefined.asm 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=BADMODE
+# BADMODE: error: unsupported value in '-undefined:maybe'; use -undefined:warn or -undefined:error

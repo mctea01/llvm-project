@@ -206,6 +206,13 @@ struct Translator::Impl {
   StringMap<int64_t> Consts;
   StringSet<> KnownSyms;
   StringSet<> UsedNames; // names written to the output as symbols
+  StringSet<> Imported;  // names declared with IMPORT or EXTERN
+  StringMap<Loc> FirstUse;
+
+  void noteUse(StringRef Name) {
+    UsedNames.insert(Name);
+    FirstUse.try_emplace(Name, Cur);
+  }
   StringSet<> OpenedAreas;
   std::set<unsigned> LocalLabels;
   int64_t MapCounter = 0;
@@ -939,7 +946,7 @@ struct Translator::Impl {
     }
     switch (E.Kind) {
     case Expr::Sym:
-      UsedNames.insert(E.S);
+      noteUse(E.S);
       return quoteSym(E.S);
     case Expr::LocalRef:
       return E.S;
@@ -1158,7 +1165,7 @@ struct Translator::Impl {
         } else if (C != Consts.end()) {
           R += std::to_string(C->second);
         } else {
-          UsedNames.insert(Tok);
+          noteUse(Tok);
           R += Tok;
         }
         Operand = false;
@@ -1326,6 +1333,7 @@ struct Translator::Impl {
         else
           warning("EXPORT attribute '" + A.trim() + "' is ignored");
       }
+      noteUse(It);
       std::string Q = quoteSym(It);
       emit(Twine("\t") + (Weak ? ".weak" : ".globl") + "\t" + Q);
       if (Func)
@@ -1377,6 +1385,7 @@ struct Translator::Impl {
       }
     }
     KnownSyms.insert(Sym);
+    Imported.insert(Sym);
     std::string Q = quoteSym(Sym);
     if (Weak) {
       emit("\t.weak\t" + Q);
@@ -1946,6 +1955,20 @@ Translator::~Translator() { delete P; }
 
 bool Translator::run(StringRef FileName, StringRef Contents, std::string &Out) {
   return P->run(FileName, Contents, Out);
+}
+
+bool Translator::isImported(StringRef Name) const {
+  return P->Imported.count(Name);
+}
+
+bool Translator::getFirstUse(StringRef Name, std::string &File,
+                             unsigned &Line) const {
+  auto It = P->FirstUse.find(Name);
+  if (It == P->FirstUse.end() || It->second.File >= P->Files.size())
+    return false;
+  File = P->Files[It->second.File];
+  Line = It->second.Line;
+  return true;
 }
 
 const std::string *Translator::getSourceLine(StringRef File,
