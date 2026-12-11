@@ -3259,7 +3259,18 @@ void Driver::BuildInputs(const ToolChain &TC, DerivedArgList &Args,
           Args.hasArgNoClaim(options::OPT_hipstdpar))
         Ty = types::TY_HIP;
 
-      if (DiagnoseInputExistence(Value, Ty, /*TypoCorrect=*/true))
+      // MSVC targets: a bare "name.obj" or "name.lib" that is not in the
+      // current directory is left to the linker, which searches its library
+      // paths like link.exe (e.g. setargv.obj or ole32.lib from the CRT and
+      // SDK). clang-cl already does this in DiagnoseInputExistence.
+      if (Ty == types::TY_Object && !IsCLMode() &&
+          TC.getTriple().isWindowsMSVCEnvironment() &&
+          llvm::sys::path::filename(Value) == Value &&
+          (StringRef(Value).ends_with_insensitive(".obj") ||
+           StringRef(Value).ends_with_insensitive(".lib")) &&
+          !getVFS().exists(Value))
+        Inputs.push_back(std::make_pair(Ty, A));
+      else if (DiagnoseInputExistence(Value, Ty, /*TypoCorrect=*/true))
         Inputs.push_back(std::make_pair(Ty, A));
 
     } else if (A->getOption().matches(options::OPT__SLASH_Tc)) {

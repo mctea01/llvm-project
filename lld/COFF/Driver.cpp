@@ -799,9 +799,32 @@ void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
     VCToolsVersion = A->getValue();
   if (auto *A = Args.getLastArg(OPT_winsysroot))
     WinSysRoot = A->getValue();
+
+  // Portable toolchain: <install root>/sysroot/msvc (an xwin splat with the
+  // /winsysroot layout) takes the place of the Visual Studio installation
+  // search, unless a sysroot, VC tools or SDK directory is given explicitly.
+  // %LIB% (unless /lldignoreenv) is still searched, before the sysroot.
+  if (!WinSysRoot && !VCToolsDir && !Args.hasArg(OPT_winsdkdir) &&
+      !installRoot.empty() &&
+      Args.hasFlag(OPT_portablesysroot, OPT_portablesysroot_no, true)) {
+    SmallString<128> root(installRoot), vc, sdk;
+    path::append(root, "sysroot", "msvc");
+    vc = root;
+    path::append(vc, "VC", "Tools", "MSVC");
+    sdk = root;
+    path::append(sdk, "Windows Kits");
+    if (VFS->exists(vc) && VFS->exists(sdk)) {
+      portableSysRoot = std::string(root);
+      WinSysRoot = StringRef(portableSysRoot);
+    }
+  }
+  bool explicitRoot = !portableSysRoot.empty() ||
+                      Args.hasArg(OPT_lldignoreenv, OPT_vctoolsdir,
+                                  OPT_vctoolsversion, OPT_winsysroot);
+
   if (!findVCToolChainViaCommandLine(*VFS, VCToolsDir, VCToolsVersion,
                                      WinSysRoot, vcToolChainPath, vsLayout) &&
-      (Args.hasArg(OPT_lldignoreenv) ||
+      (Args.hasArg(OPT_lldignoreenv) || !portableSysRoot.empty() ||
        !findVCToolChainViaEnvironment(*VFS, vcToolChainPath, vsLayout)) &&
       !findVCToolChainViaSetupConfig(*VFS, {}, vcToolChainPath, vsLayout) &&
       !findVCToolChainViaRegistry(vcToolChainPath, vsLayout))
@@ -817,10 +840,8 @@ void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
     if (A->getOption().getID() == OPT_winsysroot)
       path::append(diaPath, "DIA SDK");
   }
-  useWinSysRootLibPath = !Process::GetEnv("LIB") ||
-                         Args.hasArg(OPT_lldignoreenv, OPT_vctoolsdir,
-                                     OPT_vctoolsversion, OPT_winsysroot);
-  if (!Process::GetEnv("LIB") ||
+  useWinSysRootLibPath = !Process::GetEnv("LIB") || explicitRoot;
+  if (!Process::GetEnv("LIB") || !portableSysRoot.empty() ||
       Args.hasArg(OPT_lldignoreenv, OPT_winsdkdir, OPT_winsdkversion,
                   OPT_winsysroot)) {
     std::optional<StringRef> WinSdkDir, WinSdkVersion;
@@ -858,6 +879,7 @@ void LinkerDriver::addClangLibSearchPaths(const std::string &argv0) {
   SmallString<128> binDir(lldBinary);
   sys::path::remove_filename(binDir);                 // remove lld-link.exe
   StringRef rootDir = sys::path::parent_path(binDir); // remove 'bin'
+  installRoot = rootDir;
 
   SmallString<128> libDir(rootDir);
   sys::path::append(libDir, "lib");
@@ -901,6 +923,42 @@ void LinkerDriver::addWinSysRootLibSearchPaths() {
     if (appendArchToWindowsSDKLibPath(sdkMajor, windowsSdkLibPath, getArch(),
                                       path))
       searchPaths.push_back(saver().save(path));
+  }
+
+  // Per-target runtime directories of a LLVM_ENABLE_PER_TARGET_RUNTIME_DIR
+  // installation (compiler-rt, libc++, OpenMP), for links that do not go
+  // through the clang driver.
+  if (!ctx.config.mingw && !installRoot.empty()) {
+    StringRef triple;
+    switch (ctx.config.machine) {
+    case AMD64:
+      triple = "x86_64-pc-windows-msvc";
+      break;
+    case I386:
+      triple = "i686-pc-windows-msvc";
+      break;
+    case ARM64:
+      triple = "aarch64-pc-windows-msvc";
+      break;
+    case ARM64EC:
+    case ARM64X:
+      triple = "arm64ec-pc-windows-msvc";
+      break;
+    case ARMNT:
+      triple = "thumbv7-pc-windows-msvc";
+      break;
+    default:
+      break;
+    }
+    if (!triple.empty()) {
+      SmallString<128> rt(installRoot), lib(installRoot);
+      path::append(rt, "lib", "clang", std::to_string(LLVM_VERSION_MAJOR));
+      path::append(rt, "lib", triple);
+      path::append(lib, "lib", triple);
+      for (StringRef dir : {rt.str(), lib.str()})
+        if (sys::fs::is_directory(dir))
+          searchPaths.push_back(saver().save(dir));
+    }
   }
 
   // Libraries specified by `/nodefaultlib:` may not be found in incomplete
@@ -2238,8 +2296,15 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> argsArr) {
       args::getStrings(args, OPT_thinlto_remote_compiler_arg);
 
   // Handle /fat-lto-objects
-  config->fatLTOObjects =
-      args.hasFlag(OPT_fat_lto_objects, OPT_fat_lto_objects_no, false);
+  // LLD_DEFAULT_FAT_LTO_OBJECTS makes it the default for MSVC links;
+  // MinGW mode keeps the upstream default.
+#ifdef LLD_DEFAULT_FAT_LTO_OBJECTS
+  bool defaultFatLTO = !config->mingw;
+#else
+  bool defaultFatLTO = false;
+#endif
+  config->fatLTOObjects = args.hasFlag(OPT_fat_lto_objects,
+                                       OPT_fat_lto_objects_no, defaultFatLTO);
 
   // Handle /dwodir
   config->dwoDir = args.getLastArgValue(OPT_dwodir);

@@ -6,6 +6,8 @@ add_lld_library(lldMinGW
   Driver.cpp
 
   LINK_COMPONENTS
+  BitReader
+  Object
   Option
   Support
   TargetParser

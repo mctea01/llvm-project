@@ -7,6 +7,7 @@ BASE-NOT: -auto-import
 BASE-NOT: -runtime-pseudo-reloc
 BASE-NOT: -debug:dwarf
 BASE-NOT: -build-id
+BASE-NOT: -fat-lto-objects
 BASE:     -out:a.exe
 BASE-SAME: -machine:x64
 BASE-SAME: foo.obj
@@ -58,3 +59,15 @@ IGN: warning: parameter --version-script=foo.map has no effect on PE/COFF target
 RUN: not ld.lld -### -m i386pep --version-script=foo.map foo.obj 2>&1 \
 RUN:   | FileCheck -check-prefix=IGN-MINGW %s
 IGN-MINGW: error: unknown argument: --version-script=foo.map
+
+Fat LTO objects: the COFF linker default applies unless asked explicitly.
+RUN: ld.lld -### -m i386pep --msvc-coff --fat-lto-objects foo.obj 2>&1 | FileCheck -check-prefix=FAT %s
+FAT: -fat-lto-objects{{ }}
+RUN: ld.lld -### -m i386pep --msvc-coff --no-fat-lto-objects foo.obj 2>&1 | FileCheck -check-prefix=NOFAT %s
+NOFAT: -fat-lto-objects:no
+
+--sysroot selects the MSVC sysroot.
+RUN: ld.lld -### -m i386pep --msvc-coff --sysroot=/xwin foo.obj 2>&1 | FileCheck -check-prefix=SYSROOT %s
+SYSROOT: -winsysroot:/xwin
+RUN: ld.lld -### -m i386pep --sysroot=/xwin foo.obj 2>&1 | FileCheck -check-prefix=SYSROOT-MINGW %s
+SYSROOT-MINGW-NOT: -winsysroot

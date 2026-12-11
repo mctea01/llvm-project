@@ -178,6 +178,10 @@ static void translateToGNULinkArg(const ArgList &Args, StringRef A,
     Out.push_back("--pdb=");
   } else if (A.equals_insensitive("-nologo")) {
     // Not needed by the GNU front end.
+  } else if (A.equals_insensitive("-fat-lto-objects")) {
+    Out.push_back("--fat-lto-objects");
+  } else if (A.equals_insensitive("-fat-lto-objects:no")) {
+    Out.push_back("--no-fat-lto-objects");
   } else if (A.starts_with("-") || isMSVCSlashOption(A)) {
     Out.push_back(Args.MakeArgString("-Xlink=" + A));
   } else {
@@ -282,6 +286,17 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
                             llvm::archToLegacyVCArch(TC.getArch()));
     CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + DIAPath));
   }
+  // Portable toolchain: %LIB% is searched first and the portable sysroot
+  // after it, so build systems that put their libraries (or a full MSVC
+  // environment) into LIB keep working and the CRT/SDK are still found.
+  // lld-link gets -lldignoreenv, so LIB is passed here to keep that order.
+  if (TC.usingPortableSysroot())
+    if (std::optional<std::string> Env = llvm::sys::Process::GetEnv("LIB")) {
+      SmallVector<StringRef, 8> Dirs;
+      StringRef(*Env).split(Dirs, ';', /*MaxSplit=*/-1, /*KeepEmpty=*/false);
+      for (StringRef Dir : Dirs)
+        CmdArgs.push_back(Args.MakeArgString(Twine("-libpath:") + Dir));
+    }
   if (!llvm::sys::Process::GetEnv("LIB") || TC.usingPortableSysroot() ||
       Args.hasArg(options::OPT__SLASH_vctoolsdir,
                   options::OPT__SLASH_vctoolsversion,
@@ -510,6 +525,19 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     // Portable toolchain: never fall back to %LIB% from a host environment.
     if (TC.usingPortableSysroot())
       CmdArgs.push_back("-lldignoreenv");
+    // The driver passes the library directories it chose itself, so keep
+    // lld-link from adding <prefix>/sysroot/msvc on its own (which would also
+    // defeat an explicit /winsysroot, /vctoolsdir or /winsdkdir).
+    if (TC.hasPortableSysrootDir())
+      CmdArgs.push_back("-portablesysroot:no");
+    // Use (or ignore) the bitcode in fat LTO objects as requested; without
+    // either flag the linker default applies.
+    if (const Arg *FatArg = Args.getLastArg(options::OPT_ffat_lto_objects,
+                                            options::OPT_fno_fat_lto_objects))
+      CmdArgs.push_back(
+          FatArg->getOption().matches(options::OPT_ffat_lto_objects)
+              ? "-fat-lto-objects"
+              : "-fat-lto-objects:no");
     for (Arg *A : Args.filtered(options::OPT_vfsoverlay))
       CmdArgs.push_back(
           Args.MakeArgString(std::string("/vfsoverlay:") + A->getValue()));
@@ -762,6 +790,12 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
       llvm::findVCToolChainViaRegistry(VCToolChainPath, VSLayout);
 
   loadMultilibsFromYAML(Args, D);
+}
+
+bool MSVCToolChain::hasPortableSysrootDir() const {
+  SmallString<128> Root(getPortablePrefix());
+  llvm::sys::path::append(Root, "sysroot", "msvc");
+  return getVFS().exists(Root);
 }
 
 std::string MSVCToolChain::getPortablePrefix() const {
@@ -1051,15 +1085,15 @@ void MSVCToolChain::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
 
   // Honor %INCLUDE% and %EXTERNAL_INCLUDE%. It should have essential search
   // paths set by vcvarsall.bat. Skip if the user expressly set any of the
-  // Windows SDK or VC Tools options.
-  if (!usingPortableSysroot() &&
-      !DriverArgs.hasArg(
+  // Windows SDK or VC Tools options. With the portable sysroot they are
+  // searched first and the sysroot directories follow as a fallback.
+  if (!DriverArgs.hasArg(
           options::OPT__SLASH_vctoolsdir, options::OPT__SLASH_vctoolsversion,
           options::OPT__SLASH_winsysroot, options::OPT__SLASH_winsdkdir,
           options::OPT__SLASH_winsdkversion)) {
     bool Found = AddSystemIncludesFromEnv("INCLUDE");
     Found |= AddSystemIncludesFromEnv("EXTERNAL_INCLUDE");
-    if (Found)
+    if (Found && !usingPortableSysroot())
       return;
   }
 

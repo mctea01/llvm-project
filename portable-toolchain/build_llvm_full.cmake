@@ -42,6 +42,9 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreadedDLL" CACHE STRING "")
 set(CLANG_DEFAULT_LINKER "lld" CACHE STRING "")
 # LLVM_USE_LINKER跟CLANG_DEFAULT_LINKER不能同時啟用 會被檢測為LLVM_USE_LINKER跟LLVM_ENABLE_LLD都啟用而配置失敗
 set(CLANG_DEFAULT_RTLIB "compiler-rt" CACHE STRING "")
+# lld-link 與 ld.lld --msvc-coff 預設使用 fat LTO 物件內的 bitcode（MinGW 模式不變）。
+# 單次連結可用 /fat-lto-objects:no、--no-fat-lto-objects 或 clang 的 -fno-fat-lto-objects 關閉。
+set(LLD_DEFAULT_FAT_LTO_OBJECTS ON CACHE BOOL "")
 set(LLVM_ENABLE_MODULES ON CACHE BOOL "")
 set(CLANG_DEFAULT_OBJCOPY "llvm-objcopy" CACHE STRING "")
 # CLANG_DEFAULT_CXX_STDLIB 只接受 ""、libstdc++、libc++；MSVC 目標本來就用 MSVC STL，保持空值。
