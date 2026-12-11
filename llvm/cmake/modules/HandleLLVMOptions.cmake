@@ -1242,6 +1242,14 @@ if (LLVM_BUILD_INSTRUMENTED)
       append("-fcs-profile-generate=\"${LLVM_CSPROFILE_DATA_DIR}\""
         CMAKE_EXE_LINKER_FLAGS
         CMAKE_SHARED_LINKER_FLAGS)
+    elseif(LLVM_ENABLE_LTO)
+      # With LTO the context-sensitive instrumentation runs in the linker's LTO
+      # backend. lld-link is invoked directly, so pass what the clang driver
+      # would pass to the linker.
+      append("/lto-cs-profile-generate /lto-cs-profile-file:\"${LLVM_CSPROFILE_FILE_PATTERN}\""
+        CMAKE_EXE_LINKER_FLAGS
+        CMAKE_SHARED_LINKER_FLAGS
+        CMAKE_MODULE_LINKER_FLAGS)
     endif()
   elseif(uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "CSSPGO")
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -1300,6 +1308,14 @@ if(LLVM_PROFDATA_FILE AND EXISTS ${LLVM_PROFDATA_FILE})
       append("-fprofile-instr-use=\"${LLVM_PROFDATA_FILE}\""
         CMAKE_EXE_LINKER_FLAGS
         CMAKE_SHARED_LINKER_FLAGS)
+    elseif(LLVM_ENABLE_LTO AND
+           NOT uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "CSIR")
+      # Context-sensitive profile records are applied in the LTO backend.
+      # Profiles without them are ignored there.
+      append("/lto-cs-profile-file:\"${LLVM_PROFDATA_FILE}\""
+        CMAKE_EXE_LINKER_FLAGS
+        CMAKE_SHARED_LINKER_FLAGS
+        CMAKE_MODULE_LINKER_FLAGS)
     endif()
   else()
     message(FATAL_ERROR "LLVM_PROFDATA_FILE can only be specified when compiling with clang")

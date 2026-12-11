@@ -68,6 +68,43 @@ if(RUNTIMES_CMAKE_ARGS)
 endif()
 set(LLVM_PARALLEL_LINK_JOBS "4" CACHE STRING "")
 
+# 6.1 PGO（預設關閉）。通常由 build-pgo.ps1 設定，也可手動在 -C 前指定：
+#   -DPORTABLE_PGO=IR      插樁建置（只建 clang、lld，不用 LTO，不建 runtimes）
+#   -DPORTABLE_PGO=CSIR    情境敏感插樁（需同時給 PORTABLE_PGO_PROFILE，保留 LTO）
+#   -DPORTABLE_PGO_PROFILE=<合併後的 .profdata>  以設定檔最佳化正式建置
+# 插樁建置請用獨立的 build 目錄。
+set(PORTABLE_PGO "OFF" CACHE STRING "Instrument clang and lld for PGO: OFF, IR or CSIR")
+set(PORTABLE_PGO_PROFILE "" CACHE FILEPATH "Merged .profdata used to optimize the toolchain")
+string(TOUPPER "${PORTABLE_PGO}" _pgo)
+if(NOT _pgo MATCHES "^(OFF|IR|CSIR)$")
+  message(FATAL_ERROR "PORTABLE_PGO must be OFF, IR or CSIR, not '${PORTABLE_PGO}'")
+endif()
+if(_pgo STREQUAL "CSIR" AND NOT PORTABLE_PGO_PROFILE)
+  message(FATAL_ERROR "PORTABLE_PGO=CSIR needs PORTABLE_PGO_PROFILE (the IR profile)")
+endif()
+if(PORTABLE_PGO_PROFILE)
+  file(TO_CMAKE_PATH "${PORTABLE_PGO_PROFILE}" _pgo_profile)
+  if(NOT EXISTS "${_pgo_profile}")
+    message(FATAL_ERROR "PORTABLE_PGO_PROFILE not found: ${_pgo_profile}")
+  endif()
+  set(LLVM_PROFDATA_FILE "${_pgo_profile}" CACHE FILEPATH "" FORCE)
+  set(_PORTABLE_PGO_SET_PROFDATA ON CACHE INTERNAL "")
+elseif(_PORTABLE_PGO_SET_PROFDATA)
+  # 先前由 PORTABLE_PGO_PROFILE 設定，現在清空就一併移除
+  unset(LLVM_PROFDATA_FILE CACHE)
+  unset(_PORTABLE_PGO_SET_PROFDATA CACHE)
+endif()
+if(NOT _pgo STREQUAL "OFF")
+  set(LLVM_BUILD_INSTRUMENTED "${_pgo}" CACHE STRING "" FORCE)
+  set(LLVM_ENABLE_PROJECTS "clang;lld" CACHE STRING "" FORCE)
+  set(LLVM_ENABLE_RUNTIMES "" CACHE STRING "" FORCE)
+  if(_pgo STREQUAL "IR")
+    # IR 插樁在 LTO 前置階段進行，與正式建置的 Full LTO 相容；關掉 LTO 縮短建置時間。
+    # CSIR 的插樁在 LTO 後端，必須保留與正式建置相同的 LTO 模式。
+    set(LLVM_ENABLE_LTO OFF CACHE STRING "" FORCE)
+  endif()
+endif()
+
 # 7. 依賴庫
 set(DEP_DIR "D:/source/LLVM")
 
@@ -191,5 +228,7 @@ set(LLDB_INCLUDE_TESTS OFF CACHE BOOL "")
 set(MLIR_INCLUDE_TESTS OFF CACHE BOOL "")
 set(FLANG_INCLUDE_TESTS OFF CACHE BOOL "")
 
-# 10. 各 MSVC / GPU 目標的 builtins 與 runtimes
-include("${CMAKE_CURRENT_LIST_DIR}/runtimes_targets.cmake")
+# 10. 各 MSVC / GPU 目標的 builtins 與 runtimes（PGO 插樁建置不需要）
+if(_pgo STREQUAL "OFF")
+  include("${CMAKE_CURRENT_LIST_DIR}/runtimes_targets.cmake")
+endif()
