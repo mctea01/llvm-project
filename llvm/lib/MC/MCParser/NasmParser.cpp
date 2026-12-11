@@ -795,9 +795,11 @@ bool NasmParser::parseFloatConstant(unsigned Size, APInt &Bits) {
     std::string Text;
     nasm::normalizeFloat(T.getString(), Text);
     auto Status = F.convertFromString(Text, APFloat::rmNearestTiesToEven);
-    if (!Status)
+    if (!Status) {
+      consumeError(Status.takeError());
       return TokError("invalid floating-point constant `" + T.getString() +
                       "'");
+    }
   } else {
     return TokError("expected floating-point constant");
   }

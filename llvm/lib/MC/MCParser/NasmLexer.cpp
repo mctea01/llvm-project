@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "NasmSupport.h"
+#include "llvm/ADT/StringExtras.h"
 #include "llvm/MC/MCParser/AsmLexer.h"
 #include "llvm/Support/ConvertUTF.h"
 
@@ -66,12 +67,38 @@ const char *nasm::scanNumber(const char *P, bool &IsFloat) {
   while (isDecDigit(*P) || (*P >= 'a' && *P <= 'z') ||
          (*P >= 'A' && *P <= 'Z') || *P == '_')
     ++P;
-  if (*Start == '$')
-    return P;
   StringRef Run(Start, P - Start);
   bool HexPrefix =
       Run.size() > 1 && Run[0] == '0' &&
       (Run[1] == 'x' || Run[1] == 'X' || Run[1] == 'h' || Run[1] == 'H');
+  // Hexadecimal exponent without a fraction: 0x1p0, 0x1p+1, $1p2.
+  if (HexPrefix || *Start == '$') {
+    StringRef Digits = Run.drop_front(*Start == '$' ? 1 : 2);
+    size_t E = Digits.find_first_of("pP");
+    auto IsHex = [](StringRef S) {
+      return !S.empty() && S.find_if([](char C) {
+        return !isHexDigit(C) && C != '_';
+      }) == StringRef::npos;
+    };
+    auto IsDecRun = [](StringRef S) {
+      return S.find_if([](char C) { return !isDecDigit(C) && C != '_'; }) ==
+             StringRef::npos;
+    };
+    if (*P != '.' && E != StringRef::npos && IsHex(Digits.take_front(E)) &&
+        IsDecRun(Digits.drop_front(E + 1))) {
+      if (E + 1 < Digits.size()) {
+        IsFloat = true;
+      } else if ((*P == '+' || *P == '-') && isDecDigit(P[1])) {
+        P += 2;
+        while (isDecDigit(*P) || *P == '_')
+          ++P;
+        IsFloat = true;
+      }
+      return P;
+    }
+  }
+  if (*Start == '$')
+    return P;
   // A '.' after the digits makes this a floating-point constant.
   if (*P == '.' && !Run.contains_insensitive('e') && !HexPrefix &&
       Run.find_if([](char C) { return !isDecDigit(C) && C != '_'; }) ==
@@ -255,8 +282,14 @@ bool nasm::normalizeFloat(StringRef Text, std::string &Out) {
   StringRef S(Out);
   if (S.size() > 2 && S[0] == '0' && (S[1] == 'h' || S[1] == 'H'))
     Out[1] = 'x';
+  else if (S.size() > 1 && S[0] == '$') // $1p2 is hexadecimal.
+    Out = "0x" + Out.substr(1);
   if (StringRef(Out).ends_with(".")) // "1." is a valid NASM float.
     Out += '0';
+  // A hexadecimal float may omit the exponent: 0x1.8 is 1.5.
+  if (StringRef(Out).starts_with_insensitive("0x") &&
+      StringRef(Out).find_first_of("pP") == StringRef::npos)
+    Out += "p0";
   return true;
 }
 
