@@ -89,6 +89,10 @@ public:
   // The original text of a source line, for diagnostics; null if unknown.
   const std::string *getSourceLine(StringRef File, unsigned Line) const;
 
+  // Symbols declared with IMPORT sym, WEAK alias. References to them must
+  // stay on them instead of being folded into the alias.
+  const std::vector<std::string> &weakAliasSymbols() const;
+
   // True if the name was declared with IMPORT or EXTERN.
   bool isImported(StringRef Name) const;
 

@@ -258,6 +258,7 @@ struct Translator::Impl {
   // IMPORT sym, WEAK alias: the alias and where it was named. armasm64
   // takes no alias that is a label of this file, even an exported one.
   std::vector<std::pair<std::string, Loc>> WeakAliases;
+  std::vector<std::string> WeakSyms; // the weak externals with an alias
   StringMap<Loc> FirstUse;
 
   void noteUse(StringRef Name) {
@@ -2274,8 +2275,11 @@ struct Translator::Impl {
     if (Weak) {
       emit("\t.weak\t" + Q);
       if (!Alias.empty()) {
+        // The driver marks Sym so that references stay on it, as in
+        // armasm64, rather than being folded into the alias.
         emit("\t.set\t" + Q + ", " + quoteSym(Alias));
         WeakAliases.push_back({Alias, Cur});
+        WeakSyms.push_back(Sym.str());
       }
     } else if (Import) {
       emit("\t.globl\t" + Q);
@@ -2373,6 +2377,17 @@ struct Translator::Impl {
       return Flow::Normal;
     }
     unsigned F = addFile(*Path, (*Buf)->getBuffer());
+    if (Opts.CodeView) {
+      // armasm64 lists every GET file in the checksum table, even one that
+      // writes no instructions, after the file that reads it.
+      std::string Text;
+      cvFile(Cur.File, Text);
+      cvFile(F, Text);
+      if (!Text.empty()) {
+        Text.pop_back();
+        emit(Text);
+      }
+    }
     Loc Saved = Cur;
     ++IncludeDepth;
     Flow R = process(linesOf(F), /*InMacro=*/false);
@@ -2576,8 +2591,13 @@ struct Translator::Impl {
         ArrayRef<SrcLine> Body = Lines.slice(I + 1, J - I - 1);
         Loc WLoc = Cur;
         StringRef CondRaw = Raw;
+        // armasm64 counts the WHILE line each time it tests it, the body
+        // lines on each pass and the WEND line after each pass and at the
+        // end.
         for (unsigned N = 0;; ++N) {
           Cur = WLoc;
+          if (N > 0)
+            ++CVLineCount;
           if (N >= 1000000) {
             error("WHILE loop does not terminate");
             return Flow::Abort;
@@ -2588,8 +2608,8 @@ struct Translator::Impl {
           Flow R = process(Body, InMacro);
           if (R != Flow::Normal)
             return R;
+          ++CVLineCount;
         }
-        // The body lines are counted as each pass reads them.
         ++CVLineCount;
         I = J;
         continue;
@@ -2937,6 +2957,10 @@ Translator::~Translator() { delete P; }
 
 bool Translator::run(StringRef FileName, StringRef Contents, std::string &Out) {
   return P->run(FileName, Contents, Out);
+}
+
+const std::vector<std::string> &Translator::weakAliasSymbols() const {
+  return P->WeakSyms;
 }
 
 bool Translator::isImported(StringRef Name) const {

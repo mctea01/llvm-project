@@ -24,6 +24,9 @@
 # WEAK:      AuxWeakExternal {
 # WEAK-NEXT:   Linked: fallback
 # WEAK-NEXT:   Search: Alias
+## A reference stays on the weak symbol, as in armasm64.
+# RUN: llvm-readobj -r include.obj | FileCheck %s --check-prefix=WEAKREL
+# WEAKREL: IMAGE_REL_ARM64_BRANCH26 weakfn
 # RUN: sed -e 's/^        IMPORT  fallback$/fallback/' include.asm > weaklocal.asm
 # RUN: not llvm-armasm64 -nologo -i %S/Inputs/inc weaklocal.asm 2>&1 | FileCheck %s --check-prefix=WEAKLOCAL
 # WEAKLOCAL: weaklocal.asm(3) : error: multiple symbol definition or incompatibility; weak alias must be external ('fallback' is defined in this file; IMPORT it instead)

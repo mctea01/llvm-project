@@ -35,6 +35,7 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSubtargetInfo.h"
 #include "llvm/MC/MCSymbol.h"
+#include "llvm/MC/MCSymbolCOFF.h"
 #include "llvm/MC/MCTargetOptions.h"
 #include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/COFF.h"
@@ -846,6 +847,12 @@ bool Driver::assemble(StringRef Source) {
     return false;
   }
   Parser->setTargetParser(*TAP);
+  // armasm64 keeps a reference to a weak external with an alias on the weak
+  // symbol. MC does that for an alias that is marked a weak external, as
+  // .weakref makes on ELF; COFF assembly has no such directive.
+  for (const std::string &W : T.weakAliasSymbols())
+    static_cast<MCSymbolCOFF *>(Ctx.getOrCreateSymbol(W))
+        ->setIsWeakExternal(true);
   bool Failed = Parser->Run(/*NoInitialTextSection=*/!Dwarf);
   if (Failed || Errors)
     return false;

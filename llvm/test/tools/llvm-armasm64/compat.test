@@ -144,3 +144,13 @@
 # RUN: llvm-armasm64 -nologo -g noproc.asm -o noproc.obj
 # RUN: llvm-readobj --codeview noproc.obj | FileCheck %s --check-prefix=NOPROC
 # NOPROC: Procedure (0x1001) {
+
+## A WHILE line counts each time it is tested and a WEND line after each
+## pass and at the end: line 15 here comes after 6 lines of defs.inc, the
+## 2 LCLA and SETA lines, 4 WHILE, 3 x 2 body and 4 WEND lines. A GET file
+## is in the checksum table even when it writes no instructions.
+# RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/cvwhile.asm -o cvwhile.obj
+# RUN: llvm-readobj --codeview cvwhile.obj | FileCheck %s --check-prefix=CVWHILE
+# CVWHILE:      DisplayName: _lc001_000037_
+# CVWHILE:      Filename: {{.*}}cvwhile.asm
+# CVWHILE-NEXT: Filename: {{.*}}defs.inc
