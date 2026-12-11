@@ -138,9 +138,6 @@ class X86AsmParser : public MCTargetAsmParser {
   unsigned NasmOpSize = 0;
   // NasmOpSize comes from a sized mnemonic such as RETD, not O16/O32/O64.
   bool NasmSizedMnemonic = false;
-  // NASM "jmp dword label" / "call word label": the explicit branch operand
-  // size, or 0.
-  unsigned NasmBranchSize = 0;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -3664,22 +3661,26 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   if (Parser.parseExpression(Val, End))
     return true;
   if (isNasmBranch(Name)) {
-    if (Size) {
-      // Only a near JMP or CALL takes an operand size, and it must be one
-      // the mode can encode: WORD or DWORD outside 64-bit mode, QWORD in it.
-      std::string L = Name.lower();
-      if ((L != "jmp" && L != "call") || Size == 8)
-        return Error(Start, "mismatch in operand sizes");
-      if (is64BitMode() != (Size == 64))
-        return Error(Start, "instruction not supported in " +
-                                Twine(is64BitMode()   ? 64
-                                      : is32BitMode() ? 32
-                                                      : 16) +
-                                "-bit mode");
-      NasmBranchSize = Size;
+    // As in NASM 3, a size on a branch target is the operand size of the
+    // branch, like O16/O32: BYTE means SHORT, and the mode's own size (DWORD
+    // or QWORD in 64-bit mode) changes nothing. STRICT asks for the near
+    // form unless SHORT was given.
+    if (Size == 8) {
+      NasmShortBranch = true;
+      Size = 0;
     }
+    if (Size > 64)
+      return Error(Start, "mismatch in operand sizes");
+    if (Size == 64 && !is64BitMode())
+      return Error(Start, "instruction not supported in " +
+                              Twine(is32BitMode() ? 32 : 16) + "-bit mode");
+    unsigned Mode = is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
+    if (Size && Size != Mode && !(Mode == 64 && Size == 32) && !NasmOpSize)
+      NasmOpSize = Size;
+    if (Strict && !NasmShortBranch)
+      ForcedDispEncoding = DispEncoding_Disp32;
     Operands.push_back(X86Operand::CreateMem(
-        getPointerWidth(), Val, Start, End, Size, /*SymName=*/StringRef(),
+        getPointerWidth(), Val, Start, End, /*Size=*/0, /*SymName=*/StringRef(),
         /*OpDecl=*/nullptr, /*FrontendSize=*/0, /*UseUpRegs=*/false,
         /*MaybeDirectBranchDest=*/true));
     return false;
@@ -4202,7 +4203,6 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmStrictQword = false;
   NasmOpSize = Parser.takeNasmOpSize();
   NasmSizedMnemonic = false;
-  NasmBranchSize = 0;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4881,20 +4881,21 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     Inst.setOpcode(X86::CALLpcrel32);
     return true;
   }
-  // NASM "jmp word label" and friends: the operand size selects the
-  // displacement width, and the branch is not relaxed.
-  if (NasmBranchSize) {
-    unsigned Size = NasmBranchSize;
-    NasmBranchSize = 0;
+  // NASM "jmp word label" in 32-bit code and the like: a branch with an
+  // operand size other than the mode's. The short form with a 0x66 prefix
+  // could not be relaxed, so the near form of that size is used unless
+  // SHORT was given.
+  if (getParser().isParsingNasm() && !is64BitMode() && NasmOpSize &&
+      NasmOpSize != (is16BitMode() ? 16u : 32u)) {
     unsigned Opc = Inst.getOpcode();
     unsigned New = 0;
-    if (Opc == X86::JMP_1 || Opc == X86::JMP_2 || Opc == X86::JMP_4)
-      New = Size == 16 ? X86::JMP_2 : X86::JMP_4;
-    else if (Opc == X86::CALLpcrel16 || Opc == X86::CALLpcrel32 ||
-             Opc == X86::CALL64pcrel32)
-      New = Size == 16   ? X86::CALLpcrel16
-            : Size == 64 ? X86::CALL64pcrel32
-                         : X86::CALLpcrel32;
+    bool Word = NasmOpSize == 16;
+    if (Opc == X86::JMP_2 || Opc == X86::JMP_4 ||
+        (Opc == X86::JMP_1 && !NasmShortBranch))
+      New = Word ? X86::JMP_2 : X86::JMP_4;
+    else if (Opc == X86::JCC_2 || Opc == X86::JCC_4 ||
+             (Opc == X86::JCC_1 && !NasmShortBranch))
+      New = Word ? X86::JCC_2 : X86::JCC_4;
     if (New && New != Opc) {
       Inst.setOpcode(New);
       return true;
