@@ -3134,8 +3134,9 @@ static bool isNasmBranch(StringRef Name) {
 // for constants ("/" and "%" are unsigned, "//" and "%%" are signed).
 static const MCExpr *foldNasmMul(const MCExpr *L, const MCExpr *R,
                                  AsmToken::TokenKind K, bool Signed,
-                                 MCContext &Ctx, MCAssembler *Asm,
-                                 StringRef &Err) {
+                                 MCAsmParser &Parser, SMLoc Loc,
+                                 MCAssembler *Asm, StringRef &Err) {
+  MCContext &Ctx = Parser.getContext();
   int64_t A, B;
   if (L->evaluateAsAbsolute(A, Asm) && R->evaluateAsAbsolute(B, Asm)) {
     if (K != AsmToken::Star && B == 0) {
@@ -3150,6 +3151,23 @@ static const MCExpr *foldNasmMul(const MCExpr *L, const MCExpr *R,
     else
       V = Signed ? A % B : int64_t(uint64_t(A) % uint64_t(B));
     return MCConstantExpr::create(V, Ctx);
+  }
+  // A value known only after layout: let the NASM parser lower it, so "/"
+  // and "%" stay unsigned.
+  StringRef Op = K == AsmToken::Star    ? "*"
+                 : K == AsmToken::Slash ? (Signed ? "//" : "/")
+                                        : (Signed ? "%%" : "%");
+  if (const MCExpr *E = Parser.createNasmBinary(Op, L, R, Loc)) {
+    if (K == AsmToken::Star || Signed)
+      return E;
+    // An unsigned quotient can exceed the 32-bit displacement field, which
+    // NASM truncates; keep the low 32 bits, sign-extended, so the encoded
+    // field is the same.
+    const MCExpr *Bias = MCConstantExpr::create(0x80000000, Ctx);
+    return MCBinaryExpr::createSub(
+        MCBinaryExpr::createAnd(MCBinaryExpr::createAdd(E, Bias, Ctx),
+                                MCConstantExpr::create(0xFFFFFFFF, Ctx), Ctx),
+        Bias, Ctx);
   }
   if (K == AsmToken::Star)
     return MCBinaryExpr::createMul(L, R, Ctx);
@@ -3224,7 +3242,7 @@ bool X86AsmParser::parseNasmAddressTerm(bool Negate,
         if ((Reg || HasGroup) && Op != AsmToken::Star)
           return Error(Loc, "invalid effective address: register in a "
                             "division");
-        Val = foldNasmMul(Val, F, Op, Signed, Ctx, Asm, Err);
+        Val = foldNasmMul(Val, F, Op, Signed, Parser, Loc, Asm, Err);
         if (!Val)
           return Error(Loc, Err);
       }

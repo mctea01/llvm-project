@@ -428,8 +428,6 @@ AsmToken AsmLexer::LexNasmToken() {
     return Tok(AsmToken::BackSlash);
   case '#':
     return Tok(AsmToken::Hash);
-  case '@':
-    return Tok(AsmToken::At);
   default:
     break;
   }

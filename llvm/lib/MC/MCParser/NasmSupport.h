@@ -22,10 +22,10 @@
 namespace llvm {
 namespace nasm {
 
-/// First character of an identifier: letters, '_', '.' and '?'.
+/// First character of an identifier: letters, '_', '.', '?' and '@'.
 inline bool isIdentStart(char C) {
   return (C >= 'a' && C <= 'z') || (C >= 'A' && C <= 'Z') || C == '_' ||
-         C == '.' || C == '?';
+         C == '.' || C == '?' || C == '@';
 }
 
 /// Other characters of an identifier.

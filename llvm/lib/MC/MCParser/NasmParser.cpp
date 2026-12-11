@@ -178,6 +178,10 @@ public:
   bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
   bool isParsingNasm() const override { return true; }
   bool isNasmDefaultRel() const override { return DefaultRel; }
+  const MCExpr *createNasmBinary(StringRef Op, const MCExpr *L, const MCExpr *R,
+                                 SMLoc Loc) override {
+    return foldBinary(Op, L, R, Loc);
+  }
   bool takeNasmRexW() override {
     bool P = PendingRexW;
     PendingRexW = false;
@@ -1049,11 +1053,15 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   getTargetParser().onBeginOfFile();
 
   while (Lexer.isNot(AsmToken::Eof)) {
+    SMLoc Start = getTok().getLoc();
     bool HasError = parseStatement();
     if (HasError && !hasPendingError() && Lexer.getTok().is(AsmToken::Error))
       Lex();
     printPendingErrors();
-    if (HasError && !getLexer().justConsumedEOL())
+    // A statement that fails on its first token has consumed nothing, even
+    // though the lexer last saw an end of line; skip the line.
+    if (HasError &&
+        (!getLexer().justConsumedEOL() || getTok().getLoc() == Start))
       eatToEndOfStatement();
   }
 

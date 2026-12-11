@@ -241,6 +241,14 @@ public:
   /// instruction's own REX prefix.
   virtual bool takeNasmRexW() { return false; }
 
+  /// NASM: build "L Op R" with NASM operator semantics for an operand whose
+  /// value is known only after layout (for example the unsigned "/" and "%").
+  /// Returns null if this is not a NASM parser.
+  virtual const MCExpr *createNasmBinary(StringRef Op, const MCExpr *L,
+                                         const MCExpr *R, SMLoc Loc) {
+    return nullptr;
+  }
+
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
   /// MASM: apply an option given on the assembler command line, written as

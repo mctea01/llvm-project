@@ -23,5 +23,7 @@ bits 32
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: an address size override on a memory operand without registers is only supported for moffs forms
 %error custom message
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:1: error: custom message
++ 1
+; CHECK-DAG: errors.asm:[[#@LINE-1]]:1: error: label or instruction expected at start of line
 %if 1
 ; CHECK-DAG: error: expected `%endif' before end of file
