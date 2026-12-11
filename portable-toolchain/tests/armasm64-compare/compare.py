@@ -364,6 +364,38 @@ def preprocess(src, dst, args, opts, log):
     return run(cmd, log)
 
 
+def report_details(out, results):
+    """Everything needed to review the run, as one text file.
+
+    For each variant that did not pass it holds the logs and the diff; for
+    every variant it holds the CodeView summary of Microsoft's object, so
+    its S_COMPILE3 and line tables can be checked too.
+    """
+    lines = []
+
+    def add(title, path, limit=400):
+        if not os.path.exists(path):
+            return
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read().splitlines()
+        lines.append("")
+        lines.append("== %s" % title)
+        lines.extend(text[:limit])
+        if len(text) > limit:
+            lines.append("... %d more lines" % (len(text) - limit))
+
+    for name, status, _ in results:
+        stem, n = name.rsplit("#", 1)
+        vdir = os.path.join(out, stem, n)
+        if status != "PASS":
+            for tag in ("preprocess", "llvm", "ms"):
+                add("%s %s.log" % (name, tag),
+                    os.path.join(vdir, tag + ".log"), 60)
+            add("%s diff" % name, os.path.join(vdir, "diff.txt"))
+        add("%s ms.cv.txt" % name, os.path.join(vdir, "ms.cv.txt"), 80)
+    return lines
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
@@ -492,10 +524,13 @@ def main():
         counts[status] = counts.get(status, 0) + 1
     summary += ["", ", ".join("%s %d" % kv for kv in sorted(counts.items()))]
     write_lines(os.path.join(opts.out, "summary.txt"), summary)
+    write_lines(os.path.join(opts.out, "report.txt"),
+                summary + report_details(opts.out, results))
     print("\n".join(summary[2:]))
+    print("\nReport to send back: %s" % os.path.join(opts.out, "report.txt"))
     if not opts.no_zip:
         z = shutil.make_archive(opts.out, "zip", opts.out)
-        print("\nAll results are in %s" % z)
+        print("All results are in %s" % z)
     return 1 if counts.get("FAIL") else 0
 
 

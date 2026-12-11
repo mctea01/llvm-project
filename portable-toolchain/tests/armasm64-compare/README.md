@@ -81,7 +81,7 @@ pwsh -File llvm-project\portable-toolchain\tests\armasm64-compare\compare.ps1
 | `SMOKE` | 找不到 `armasm64.exe`，只跑了 `llvm-armasm64` |
 | `SKIP` | SDK 案例找不到 SDK 標頭或前置處理器 |
 
-所有輸出都在 `armasm64-compare-out`，並打包成 `armasm64-compare-out.zip`，可以整包傳回來檢查。裡面每組選項有兩邊的目的檔（`ms\`、`llvm\`）、清單檔、記錄檔、整理後的比對文字（`*.norm.txt`、`*.cv.txt`）和差異（`diff.txt`）。
+所有輸出都在 `armasm64-compare-out`，並打包成 `armasm64-compare-out.zip`。要傳回來檢查時，傳 `armasm64-compare-out\report.txt` 就夠了：裡面有結果摘要、每個沒通過的案例的記錄與差異，以及微軟目的檔的 CodeView 摘要。裡面每組選項有兩邊的目的檔（`ms\`、`llvm\`）、清單檔、記錄檔、整理後的比對文字（`*.norm.txt`、`*.cv.txt`）和差異（`diff.txt`）。
 
 ## 新增案例
 
