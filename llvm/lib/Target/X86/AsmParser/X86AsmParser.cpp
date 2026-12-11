@@ -5374,7 +5374,9 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
   if (getTargetOptions().X86Sse2Avx && convertSSEToAVX(Inst))
     return true;
 
-  if (ForcedOpcodePrefix != OpcodePrefix_VEX3 &&
+  // NASM keeps the operands in the order written: swapping the sources of
+  // "vaddps xmm0, xmm1, xmm9" changes which NaN comes out.
+  if (ForcedOpcodePrefix != OpcodePrefix_VEX3 && !getParser().isParsingNasm() &&
       X86::optimizeInstFromVEX3ToVEX2(Inst, MII.get(Inst.getOpcode())))
     return true;
 
