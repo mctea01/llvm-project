@@ -28,9 +28,12 @@ import argparse
 import re
 
 
+# The address column is a hex value for native objects, but llvm-nm prints
+# dashes for LLVM bitcode members (libraries built with -flto), so accept any
+# non-blank token there.
 _UNDERSCORE_REGEX = {
-    False: re.compile(r"^\w+\s+T\s+(LLVM.*)$"),
-    True: re.compile(r"^\w+\s+T\s+_(LLVM.*)$"),
+    False: re.compile(r"^\S+\s+T\s+(LLVM.*)$"),
+    True: re.compile(r"^\S+\s+T\s+_(LLVM.*)$"),
 }
 
 
