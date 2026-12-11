@@ -65,6 +65,20 @@
 // RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
 // MSVC: "-cc1" "-triple" "x86_64-{{pc|unknown}}-windows-msvc
 
+// INCLUDE or LIB set by the user select MSVC without probing any
+// installation, even with <prefix>/sysroot/mingw present. Empty values do not
+// count.
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty INCLUDE=%t/empty \
+// RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty LIB=%t/empty \
+// RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=MSVC %s
+// RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty INCLUDE= LIB= \
+// RUN:   %t/m/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows \
+// RUN:   -### -c %s 2>&1 | FileCheck --check-prefix=MINGW-TRIPLE %s
+// MINGW-TRIPLE: "-cc1" "-triple" "x86_64-w64-windows-gnu"
+
 // --- 1. A complete <prefix>/sysroot/msvc comes first.
 // RUN: mkdir -p %t/m/sysroot/msvc
 // RUN: env -u VCToolsInstallDir -u VCINSTALLDIR PATH=%t/empty \

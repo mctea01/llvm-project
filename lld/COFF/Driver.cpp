@@ -787,6 +787,11 @@ void LinkerDriver::setMachine(MachineTypes machine) {
   addWinSysRootLibSearchPaths();
 }
 
+static bool hasNonEmptyEnv(const char *name) {
+  std::optional<std::string> value = Process::GetEnv(name);
+  return value && !StringRef(*value).trim().empty();
+}
+
 void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
   IntrusiveRefCntPtr<vfs::FileSystem> VFS = vfs::getRealFileSystem();
 
@@ -805,9 +810,12 @@ void LinkerDriver::detectWinSysRoot(const opt::InputArgList &Args) {
   // Portable toolchain: <install root>/sysroot/msvc (an xwin splat with the
   // /winsysroot layout) takes the place of the Visual Studio installation
   // search, unless a sysroot, VC tools or SDK directory is given explicitly.
-  // %LIB% (unless /lldignoreenv) is still searched, before the sysroot.
+  // A %LIB% set by the user (and not ignored with /lldignoreenv) also takes
+  // precedence: the link then uses only %LIB%, as upstream, so libraries
+  // from two different CRT/SDK installations are never mixed.
   if (!WinSysRoot && !VCToolsDir && !Args.hasArg(OPT_winsdkdir) &&
       !installRoot.empty() &&
+      (Args.hasArg(OPT_lldignoreenv) || !hasNonEmptyEnv("LIB")) &&
       Args.hasFlag(OPT_portablesysroot, OPT_portablesysroot_no, true)) {
     SmallString<128> root(installRoot), vc, sdk;
     path::append(root, "sysroot", "msvc");
