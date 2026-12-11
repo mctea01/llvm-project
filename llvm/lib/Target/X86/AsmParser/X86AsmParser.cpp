@@ -138,6 +138,11 @@ class X86AsmParser : public MCTargetAsmParser {
   unsigned NasmOpSize = 0;
   // NasmOpSize comes from a sized mnemonic such as RETD, not O16/O32/O64.
   bool NasmSizedMnemonic = false;
+  // NASM: the lower-case mnemonic after a pseudo prefix such as {nf}.
+  std::string NasmMnemonic;
+  // NASM {zu}, and the SETZUcc mnemonic of "setb eax".
+  bool NasmZU = false;
+  std::string NasmSetZU;
 
   // Does this instruction use apx extended register?
   bool UseApxExtendedReg = false;
@@ -1312,6 +1317,8 @@ private:
                            const MCExpr *&Disp, SMLoc &End);
   bool isNasmRegisterGroup();
   bool parseCFlagsOp(OperandVector &Operands);
+  bool parseNasmCFlags(OperandVector &Operands);
+  bool setNasmPseudoPrefix(StringRef Prefix);
   bool ParseIntelNamedOperator(StringRef Name, IntelExprStateMachine &SM,
                                bool &ParseError, SMLoc &End);
   bool ParseMasmNamedOperator(StringRef Name, IntelExprStateMachine &SM,
@@ -2588,6 +2595,7 @@ bool X86AsmParser::parseCFlagsOp(OperandVector &Operands) {
                          .Case("sf", 0x4)
                          .Case("zf", 0x2)
                          .Case("cf", 0x1)
+                         .Case("pf", getParser().isParsingNasm() ? 0x1 : ~0U)
                          .Default(~0U);
     if (CFlag == ~0U)
       return Error(Tok.getLoc(), "Invalid conditional flags");
@@ -2612,6 +2620,62 @@ bool X86AsmParser::parseCFlagsOp(OperandVector &Operands) {
     Parser.Lex(); // Eat ","
   }
   llvm_unreachable("Unexpected control flow");
+}
+
+// NASM: the default flags value of CCMPcc and CTESTcc, as {dfv=...} with an
+// optional comma after it, or as an immediate followed by a comma.
+bool X86AsmParser::parseNasmCFlags(OperandVector &Operands) {
+  MCAsmParser &Parser = getParser();
+  if (getLexer().is(AsmToken::LCurly)) {
+    if (parseCFlagsOp(Operands))
+      return true;
+    if (getLexer().is(AsmToken::Comma))
+      Parser.Lex();
+    return false;
+  }
+  SMLoc Start = getLexer().getLoc(), End;
+  const MCExpr *Val;
+  if (Parser.parseExpression(Val, End))
+    return true;
+  int64_t V;
+  if (!Val->evaluateAsAbsolute(V) || V < 0 || V > 15)
+    return Error(Start, "the default flags value must be a constant from 0 "
+                        "to 15");
+  Operands.push_back(X86Operand::CreateImm(
+      MCConstantExpr::create(V, Parser.getContext()), Start, End));
+  if (getLexer().isNot(AsmToken::Comma))
+    return Error(getLexer().getLoc(), "expected `,' after the default flags "
+                                      "value");
+  Parser.Lex();
+  return false;
+}
+
+// Applies a pseudo prefix written in braces; returns false if Prefix is not
+// one.
+bool X86AsmParser::setNasmPseudoPrefix(StringRef Prefix) {
+  if (Prefix == "rex")
+    ForcedOpcodePrefix = OpcodePrefix_REX;
+  else if (Prefix == "rex2")
+    ForcedOpcodePrefix = OpcodePrefix_REX2;
+  else if (Prefix == "vex")
+    ForcedOpcodePrefix = OpcodePrefix_VEX;
+  else if (Prefix == "vex2")
+    ForcedOpcodePrefix = OpcodePrefix_VEX2;
+  else if (Prefix == "vex3")
+    ForcedOpcodePrefix = OpcodePrefix_VEX3;
+  else if (Prefix == "evex")
+    ForcedOpcodePrefix = OpcodePrefix_EVEX;
+  else if (Prefix == "disp8")
+    ForcedDispEncoding = DispEncoding_Disp8;
+  else if (Prefix == "disp32")
+    ForcedDispEncoding = DispEncoding_Disp32;
+  else if (Prefix == "nf")
+    ForcedNoFlag = true;
+  else if (Prefix == "zu")
+    NasmZU = true;
+  else
+    return false;
+  return true;
 }
 
 /// Parse the '.' operator.
@@ -3126,7 +3190,8 @@ static unsigned nasmSizeKeyword(StringRef L) {
 
 static bool isNasmBranch(StringRef Name) {
   std::string L = Name.lower();
-  return StringRef(L).starts_with("j") || L == "call" || L == "loop" ||
+  return (StringRef(L).starts_with("j") && L != "jmpabs") || L == "call" ||
+         L == "loop" ||
          L == "loope" || L == "loopz" || L == "loopne" || L == "loopnz" ||
          L == "xbegin";
 }
@@ -3640,9 +3705,37 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       !ParseRegister(Reg, RS, RE, /*RestoreOnFailure=*/true)) {
     if (Reg == X86::RIP || Reg == X86::EIP)
       return Error(RS, "rip can only be used as a base register");
+    X86Operand &Mnem = static_cast<X86Operand &>(*Operands[0]);
+    std::string M = Mnem.isToken() ? Mnem.getToken().lower() : std::string();
+    if (getTok().is(AsmToken::Colon) && Operands.size() == 1 &&
+        (M == "push2" || M == "push2p" || M == "pop2" || M == "pop2p")) {
+      // "push2 rax:rbx": a register pair, high:low, for PUSH2 and POP2.
+      Lex();
+      MCRegister Low;
+      SMLoc LS, LE;
+      if (getTok().isNot(AsmToken::Identifier) ||
+          ParseRegister(Low, LS, LE, /*RestoreOnFailure=*/true))
+        return Error(getTok().getLoc(), "expected a register after `:'");
+      bool Push = M[1] == 'u';
+      Operands.push_back(X86Operand::CreateReg(Push ? Reg : Low, RS, LE));
+      Operands.push_back(X86Operand::CreateReg(Push ? Low : Reg, RS, LE));
+      return false;
+    }
     if (getTok().is(AsmToken::Colon))
       return Error(RS, "segment overrides go inside the brackets in NASM, "
                        "as in [fs:rax]");
+    // "setb eax": SETcc with a wider register is the zero-upper form.
+    if (Operands.size() == 1 && StringRef(M).starts_with("set") &&
+        !getX86MCRegisterClass(X86::GR8RegClassID).contains(Reg) &&
+        (getX86MCRegisterClass(X86::GR16RegClassID).contains(Reg) ||
+         getX86MCRegisterClass(X86::GR32RegClassID).contains(Reg) ||
+         getX86MCRegisterClass(X86::GR64RegClassID).contains(Reg))) {
+      Reg = getX86SubSuperRegister(Reg, 8);
+      if (!StringRef(M).starts_with("setzu")) {
+        NasmSetZU = "setzu" + M.substr(3);
+        Mnem.setTokenValue(NasmSetZU);
+      }
+    }
     Operands.push_back(X86Operand::CreateReg(Reg, RS, RE));
     FixMovsx();
     // "fadd to st1" means "fadd st1, st0".
@@ -4233,6 +4326,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmStrictQword = false;
   NasmOpSize = Parser.takeNasmOpSize();
   NasmSizedMnemonic = false;
+  NasmZU = false;
   UseApxExtendedReg = false;
   ForcedNoFlag = false;
 
@@ -4265,6 +4359,8 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
         ForcedDispEncoding = DispEncoding_Disp32;
       else if (Prefix == "nf")
         ForcedNoFlag = true;
+      else if (Prefix == "zu" && Parser.isParsingNasm())
+        NasmZU = true;
       else
         return Error(NameLoc, "unknown prefix");
 
@@ -4277,6 +4373,10 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
           return Error(Parser.getTok().getLoc(), "Expected identifier");
         // FIXME: The mnemonic won't match correctly if its not in lower case.
         Name = Parser.getTok().getString();
+        if (Parser.isParsingNasm()) {
+          NasmMnemonic = Name.lower();
+          Name = NasmMnemonic;
+        }
         Parser.Lex();
       }
       continue;
@@ -4302,6 +4402,29 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
       }
     }
     break;
+  }
+
+  if (Parser.isParsingNasm()) {
+    // NASM also takes pseudo prefixes after the mnemonic: "add {nf} rax, rbx".
+    while (getLexer().is(AsmToken::LCurly)) {
+      AsmToken Buf[2];
+      if (getLexer().peekTokens(Buf) != 2 ||
+          Buf[0].isNot(AsmToken::Identifier) ||
+          Buf[1].isNot(AsmToken::RCurly) ||
+          !setNasmPseudoPrefix(Buf[0].getIdentifier().lower()))
+        break;
+      Parser.Lex();
+      Parser.Lex();
+      Parser.Lex();
+    }
+    // {zu} selects SETZUcc; other instructions are handled once their
+    // operands are known.
+    if (NasmZU && Name.starts_with_insensitive("set") &&
+        !Name.starts_with_insensitive("setzu")) {
+      NasmMnemonic = "setzu" + Name.substr(3).lower();
+      Name = NasmMnemonic;
+      NasmZU = false;
+    }
   }
 
   // Support the suffix syntax for overriding displacement size as well.
@@ -4610,7 +4733,8 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
 
   // Parse condtional flags after mnemonic.
   if ((Name.starts_with("ccmp") || Name.starts_with("ctest")) &&
-      parseCFlagsOp(Operands))
+      (getParser().isParsingNasm() ? parseNasmCFlags(Operands)
+                                   : parseCFlagsOp(Operands)))
     return true;
 
   // This does the actual operand parsing.  Don't parse any more if we have a
@@ -4643,6 +4767,41 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
         (getLexer().is(AsmToken::LCurly) || getLexer().is(AsmToken::RCurly));
     if (getLexer().isNot(AsmToken::EndOfStatement) && !CurlyAsEndOfStatement)
       return TokError("unexpected token in argument list");
+  }
+
+  // NASM {zu}: an operation with a register destination that has a new
+  // data destination form uses it, with the destination repeated, which
+  // zeroes the rest of the register; "imul r, r/m, imm" becomes IMULZU.
+  // Other instructions with a 32- or 64-bit register destination zero the
+  // upper part anyway, so ADCX and ADOX keep their legacy forms.
+  if (NasmZU && Parser.isParsingNasm() && Operands.size() >= 2) {
+    NasmZU = false;
+    X86Operand &Mnem = static_cast<X86Operand &>(*Operands[0]);
+    X86Operand &Dst = static_cast<X86Operand &>(*Operands[1]);
+    std::string M = Mnem.getToken().lower();
+    size_t N = Operands.size() - 1;
+    bool Unary = M == "inc" || M == "dec" || M == "neg" || M == "not";
+    bool Binary = M == "add" || M == "adc" || M == "and" || M == "or" ||
+                  M == "sub" || M == "sbb" || M == "xor" || M == "imul" ||
+                  M == "shl" || M == "sal" || M == "shr" || M == "sar" ||
+                  M == "rol" || M == "ror" || M == "rcl" || M == "rcr";
+    bool Double = M == "shld" || M == "shrd";
+    bool Narrow =
+        Dst.isReg() &&
+        (getX86MCRegisterClass(X86::GR8RegClassID).contains(Dst.getReg()) ||
+         getX86MCRegisterClass(X86::GR16RegClassID).contains(Dst.getReg()));
+    bool Carry = M == "adcx" || M == "adox";
+    if (!Dst.isReg() || (Carry && Narrow) ||
+        !(Unary || Binary || Double || Carry || M == "imulzu"))
+      return Error(NameLoc, "{zu} not applicable to this instruction");
+    if (M == "imul" && N == 3) {
+      NasmMnemonic = "imulzu";
+      Mnem.setTokenValue(NasmMnemonic);
+    } else if ((Unary && N == 1) || (Binary && N == 2) || (Double && N == 3)) {
+      Operands.insert(Operands.begin() + 1,
+                      X86Operand::CreateReg(Dst.getReg(), Dst.getStartLoc(),
+                                            Dst.getEndLoc()));
+    }
   }
 
   // Push the immediate if we extracted one from the mnemonic.
@@ -4857,7 +5016,98 @@ static bool convertSSEToAVX(MCInst &Inst) {
 
 static bool isNasmDefault64(unsigned Opc);
 
+// NASM encodes the EVEX forms of the ALU instructions with two registers
+// with the "reg, r/m" opcode (03 for ADD).
+static unsigned getNasmEvexAluRev(unsigned Opc) {
+#define NASM_REV(OP, V)                                                        \
+  case X86::OP##8rr_##V:                                                       \
+    return X86::OP##8rr_##V##_REV;                                             \
+  case X86::OP##16rr_##V:                                                      \
+    return X86::OP##16rr_##V##_REV;                                            \
+  case X86::OP##32rr_##V:                                                      \
+    return X86::OP##32rr_##V##_REV;                                            \
+  case X86::OP##64rr_##V:                                                      \
+    return X86::OP##64rr_##V##_REV;
+#define NASM_REV4(OP)                                                          \
+  NASM_REV(OP, EVEX) NASM_REV(OP, ND) NASM_REV(OP, NF) NASM_REV(OP, NF_ND)
+  switch (Opc) {
+    NASM_REV4(ADD)
+    NASM_REV4(SUB)
+    NASM_REV4(AND)
+    NASM_REV4(OR)
+    NASM_REV4(XOR)
+    NASM_REV(ADC, EVEX)
+    NASM_REV(ADC, ND)
+    NASM_REV(SBB, EVEX)
+    NASM_REV(SBB, ND)
+  }
+#undef NASM_REV4
+#undef NASM_REV
+  return 0;
+}
+
 bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
+  if (getParser().isParsingNasm())
+    if (unsigned Rev = getNasmEvexAluRev(Inst.getOpcode())) {
+      Inst.setOpcode(Rev);
+      return true;
+    }
+  // NASM, like its optimizer: {nf} ROR/ROL with a new destination and an
+  // immediate count becomes RORX, and {nf} SAR/SHL/SHR with a new
+  // destination and a CL count becomes SARX/SHLX/SHRX, which leave the flags
+  // alone without an EVEX prefix.
+  if (getParser().isParsingNasm() && ForcedOpcodePrefix != OpcodePrefix_EVEX) {
+    unsigned Opc = Inst.getOpcode();
+    unsigned New = 0;
+    bool Rol = false, Shift = false;
+    switch (Opc) {
+    case X86::ROL32ri_NF_ND: Rol = true; [[fallthrough]];
+    case X86::ROR32ri_NF_ND: New = X86::RORX32ri; break;
+    case X86::ROL64ri_NF_ND: Rol = true; [[fallthrough]];
+    case X86::ROR64ri_NF_ND: New = X86::RORX64ri; break;
+    case X86::ROL32mi_NF_ND: Rol = true; [[fallthrough]];
+    case X86::ROR32mi_NF_ND: New = X86::RORX32mi; break;
+    case X86::ROL64mi_NF_ND: Rol = true; [[fallthrough]];
+    case X86::ROR64mi_NF_ND: New = X86::RORX64mi; break;
+    case X86::SAR32rCL_NF_ND: New = X86::SARX32rr; Shift = true; break;
+    case X86::SAR64rCL_NF_ND: New = X86::SARX64rr; Shift = true; break;
+    case X86::SHL32rCL_NF_ND: New = X86::SHLX32rr; Shift = true; break;
+    case X86::SHL64rCL_NF_ND: New = X86::SHLX64rr; Shift = true; break;
+    case X86::SHR32rCL_NF_ND: New = X86::SHRX32rr; Shift = true; break;
+    case X86::SHR64rCL_NF_ND: New = X86::SHRX64rr; Shift = true; break;
+    case X86::SAR32mCL_NF_ND: New = X86::SARX32rm; Shift = true; break;
+    case X86::SAR64mCL_NF_ND: New = X86::SARX64rm; Shift = true; break;
+    case X86::SHL32mCL_NF_ND: New = X86::SHLX32rm; Shift = true; break;
+    case X86::SHL64mCL_NF_ND: New = X86::SHLX64rm; Shift = true; break;
+    case X86::SHR32mCL_NF_ND: New = X86::SHRX32rm; Shift = true; break;
+    case X86::SHR64mCL_NF_ND: New = X86::SHRX64rm; Shift = true; break;
+    }
+    if (New) {
+      MCInst Out;
+      Out.setOpcode(New);
+      Out.setLoc(Inst.getLoc());
+      Out.setFlags(Inst.getFlags());
+      for (const MCOperand &Op : Inst)
+        Out.addOperand(Op);
+      bool Is64 = MII.get(New).TSFlags & X86II::REX_W;
+      if (Shift) {
+        Out.addOperand(MCOperand::createReg(Is64 ? X86::RCX : X86::ECX));
+      } else {
+        MCOperand &Imm = Out.getOperand(Out.getNumOperands() - 1);
+        if (Imm.isImm()) {
+          unsigned Bits = Is64 ? 64 : 32;
+          int64_t N = Imm.getImm() & (Bits - 1);
+          Imm.setImm(Rol ? (Bits - N) & (Bits - 1) : N);
+        } else if (Rol) {
+          New = 0;
+        }
+      }
+      if (New) {
+        Inst = Out;
+        return true;
+      }
+    }
+  }
   // NASM in 64-bit mode: relative branches have no 16-bit form, and RETD,
   // LEAVED and the like have no 32-bit one.
   if (getParser().isParsingNasm() && is64BitMode() && NasmOpSize) {
@@ -5751,7 +6001,10 @@ unsigned X86AsmParser::checkTargetMatchPredicate(MCInst &Inst) {
 
   if (UseApxExtendedReg && !X86II::canUseApxExtendedReg(MCID))
     return Match_Unsupported;
-  if (ForcedNoFlag == !(TSFlags & X86II::EVEX_NF) && !X86::isCFCMOVCC(Opc))
+  if (ForcedNoFlag == !(TSFlags & X86II::EVEX_NF) && !X86::isCFCMOVCC(Opc) &&
+      // NASM ignores {nf} on an instruction that leaves the flags alone.
+      !(ForcedNoFlag && getParser().isParsingNasm() &&
+        !MCID.hasImplicitDefOfPhysReg(X86::EFLAGS)))
     return Match_Unsupported;
 
   switch (ForcedOpcodePrefix) {

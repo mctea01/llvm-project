@@ -939,6 +939,39 @@ bool NasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
   case AsmToken::LParen:
     Lex();
     return parseParenExpression(Res, EndLoc);
+  case AsmToken::LCurly: {
+    // "{dfv=of,cf}": the default flags value of CCMPcc and CTESTcc, with OF,
+    // SF, ZF and CF as bits 3 to 0 (PF is an alias for CF).
+    Lex();
+    if (getTok().isNot(AsmToken::Identifier) ||
+        !getTok().getIdentifier().equals_insensitive("dfv"))
+      return TokError("expected `dfv=' after `{' in an expression");
+    Lex();
+    if (parseToken(AsmToken::Equal, "expected `=' after `dfv'"))
+      return true;
+    uint64_t V = 0;
+    while (getTok().is(AsmToken::Identifier)) {
+      uint64_t F = StringSwitch<uint64_t>(getTok().getIdentifier().lower())
+                       .Case("of", 8)
+                       .Case("sf", 4)
+                       .Case("zf", 2)
+                       .Cases({"cf", "pf"}, 1)
+                       .Default(0);
+      if (!F)
+        return TokError("invalid flag `" + getTok().getIdentifier() +
+                        "' in {dfv=}");
+      V |= F;
+      Lex();
+      if (getTok().isNot(AsmToken::Comma))
+        break;
+      Lex();
+    }
+    EndLoc = getTok().getEndLoc();
+    if (parseToken(AsmToken::RCurly, "expected `}'"))
+      return true;
+    Res = MCConstantExpr::create(V, C);
+    return false;
+  }
   case AsmToken::Minus:
   case AsmToken::Plus:
   case AsmToken::Tilde:
@@ -1174,6 +1207,9 @@ bool NasmParser::parseStatementBody() {
     Lex();
     return false;
   }
+  // "{nf} add rax, rbx" and the other pseudo prefixes in braces.
+  if (T.is(AsmToken::LCurly))
+    return parseInstructionStatement();
   if (T.isNot(AsmToken::Identifier))
     return TokError("label or instruction expected at start of line");
   std::string L = T.getIdentifier().lower();
@@ -1210,7 +1246,8 @@ bool NasmParser::parseInstructionStatement() {
     return Error(IDLoc, "attempt to assemble code in [ABSOLUTE] space");
   if (checkForValidSection())
     return true;
-  std::string Opcode = ID.getIdentifier().lower();
+  std::string Opcode =
+      ID.is(AsmToken::LCurly) ? std::string("{") : ID.getIdentifier().lower();
   Lex();
   // Instruction prefixes, in any order. The bytes are kept for the target,
   // which merges them with the instruction's own prefixes.
