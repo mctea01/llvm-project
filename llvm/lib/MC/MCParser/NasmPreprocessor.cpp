@@ -648,6 +648,8 @@ static size_t appendTrailingCall(std::vector<Token> &Body,
 bool NasmPreprocessor::expand(const std::vector<Token> &In,
                               std::vector<Token> &Out,
                               std::vector<const SLMacro *> &Active) {
+  if (ExpansionDepth == 0)
+    MacroTokens = 0;
   if (++ExpansionDepth > MaxExpansionDepth) {
     --ExpansionDepth;
     error("macro expansion nested too deeply");
@@ -739,6 +741,13 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
     if (T.Kind != TK_Ident) {
       Out.push_back(T);
       continue;
+    }
+    // As NASM does, count the names looked up for one line: a macro that
+    // doubles at each level would otherwise use up the memory.
+    if (++MacroTokens >= MacroTokenLimit) {
+      error("interminable macro recursion");
+      --ExpansionDepth;
+      return true;
     }
     std::string Name = canonicalName(T.Text);
     if (Name == "__LINE__") {
@@ -2064,7 +2073,9 @@ bool NasmPreprocessor::expandFunction(StringRef Name,
                        .Case("lines", 2000000000)
                        .Case("params", 16383)
                        .Default(0);
-    uint64_t V = N == "rep" ? RepLimit : Def;
+    uint64_t V = N == "rep"            ? RepLimit
+                 : N == "macro-tokens" ? MacroTokenLimit
+                                       : Def;
     if (Def && StringRef(Which).equals_insensitive("maximum"))
       V = N == "params" ? 1073741823 : Unlimited;
     Out.push_back({TK_Number, std::to_string(V)});
@@ -2787,21 +2798,35 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
   if (D == "%pragma") {
     // Pragmas go to the assembler as "[pragma ...]"; it handles the ones it
     // knows and ignores the others, as NASM does.
-    // "%pragma limit rep N" changes the %rep limit here.
+    // "%pragma limit rep N" and "%pragma limit macro-tokens N" change those
+    // limits here.
     std::vector<Token> W;
     for (const Token &T : Args)
       if (T.Kind != TK_Space)
         W.push_back(T);
     if (isActive() && W.size() >= 3 &&
-        StringRef(W[0].Text).equals_insensitive("limit") &&
-        StringRef(W[1].Text).equals_insensitive("rep")) {
-      std::vector<Token> Expr(W.begin() + 2, W.end());
+        StringRef(W[0].Text).equals_insensitive("limit")) {
+      // The limit's name, with its hyphens: "macro", "-", "tokens".
+      std::string Name = W[1].Text;
+      size_t E = 2;
+      while (E + 1 < W.size() && W[E].Kind == TK_Op && W[E].Text == "-" &&
+             W[E + 1].Kind == TK_Ident) {
+        Name += "-" + W[E + 1].Text;
+        E += 2;
+      }
+      Name = StringRef(Name).lower();
+      uint64_t *Limit = Name == "rep"            ? &RepLimit
+                        : Name == "macro-tokens" ? &MacroTokenLimit
+                                                 : nullptr;
+      std::vector<Token> Expr(W.begin() + E, W.end());
       int64_t N;
-      if (Expr.size() == 1 &&
-          StringRef(Expr[0].Text).equals_insensitive("unlimited"))
-        RepLimit = (uint64_t(1) << 62) - 1;
+      if (!Limit || Expr.empty())
+        ;
+      else if (Expr.size() == 1 &&
+               StringRef(Expr[0].Text).equals_insensitive("unlimited"))
+        *Limit = (uint64_t(1) << 62) - 1;
       else if (!expandLine(Expr) && !evaluate(Expr, N) && N >= 0)
-        RepLimit = N;
+        *Limit = N;
     }
     if (isActive()) {
       Out += "[pragma " + StringRef(join(Toks, 1)).trim().str() + "]\n";

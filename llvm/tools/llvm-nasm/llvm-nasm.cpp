@@ -79,6 +79,8 @@ struct Config {
   std::optional<std::string> DepTarget;
   // Messages.
   bool VCStyle = false, NoWarnings = false, Werror = false;
+  // NASM's number-overflow warning class: 0 off, 1 warning, 2 error.
+  int NumberOverflow = 1;
   bool MsgStdout = false;
   std::string MsgFile;
   bool HadOptionError = false;
@@ -94,10 +96,20 @@ struct Messages {
 
   void print(const SMDiagnostic &D) {
     SourceMgr::DiagKind K = D.getKind();
+    // "byte exceeds bounds" and the like are NASM's number-overflow class,
+    // which NASM names after the message.
+    StringRef Class;
+    if (K == SourceMgr::DK_Warning && !C->Yasm &&
+        D.getMessage().ends_with("exceeds bounds")) {
+      Class = "number-overflow";
+      if (C->NumberOverflow == 0)
+        return;
+    }
+    bool ClassError = !Class.empty() && C->NumberOverflow == 2;
     if (K == SourceMgr::DK_Warning) {
       if (C->NoWarnings)
         return;
-      if (C->Werror)
+      if (C->Werror || ClassError)
         K = SourceMgr::DK_Error;
     }
     if (K == SourceMgr::DK_Error)
@@ -107,8 +119,6 @@ struct Messages {
     const char *Kind = K == SourceMgr::DK_Error     ? "error"
                        : K == SourceMgr::DK_Warning ? "warning"
                                                     : "note";
-    if (C->Yasm && K == SourceMgr::DK_Error)
-      Kind = "error";
     raw_ostream &O = *OS;
     if (D.getLineNo() > 0 && !D.getFilename().empty()) {
       if (C->VCStyle)
@@ -118,7 +128,10 @@ struct Messages {
     } else {
       O << C->ProgName << ": ";
     }
-    O << Kind << ": " << D.getMessage() << '\n';
+    O << Kind << ": " << D.getMessage();
+    if (!Class.empty())
+      O << (K == SourceMgr::DK_Error ? " [-w+error=" : " [-w+") << Class << ']';
+    O << '\n';
   }
 };
 
@@ -172,9 +185,8 @@ void printNasmHelp(const Config &C) {
             "\"BITS nn\")\n"
             "  Accepted and ignored: -O..., -w+x/-w-x, -L..., -g, -F, -l, "
             "-t, -a,\n"
-            "    --no-line, --reproducible, --limit-* (except --limit-rep), "
-            "--info,\n"
-            "    --debug\n"
+            "    --no-line, --reproducible, --limit-* (except --limit-rep\n"
+            "    and --limit-macro-tokens), --info, --debug\n"
             "  llvm-nasm writes object files with LLVM's object writers; "
             "the formats\n"
             "  aout, aoutb, as86, coff, obj, obj2, ieee and dbg are not "
@@ -354,9 +366,11 @@ bool parseNasmArgs(ArrayRef<std::string> Args, Config &C, bool &Exit) {
         LongParam();
         optionError(C, "option `--" + Name + "' is not supported by llvm-nasm");
       } else if (Name.starts_with("limit-")) {
-        // The %rep limit is kept; NASM's other limits are not.
-        if (auto P = LongParam(); P && Name == "limit-rep")
-          C.ParserOptions.push_back("--before=%pragma limit rep " + *P);
+        // The %rep and macro-tokens limits are kept; NASM's others are not.
+        if (auto P = LongParam();
+            P && (Name == "limit-rep" || Name == "limit-macro-tokens"))
+          C.ParserOptions.push_back(
+              ("--before=%pragma limit " + Name.substr(6) + " " + *P).str());
       } else if (Name == "no-line" || Name == "reproducible" ||
                  Name == "info" || Name == "debug") {
         // Nothing to do.
@@ -440,6 +454,20 @@ bool parseNasmArgs(ArrayRef<std::string> Args, Config &C, bool &Exit) {
         C.Werror = true;
       else if (W == "-error" || W == "no-error")
         C.Werror = false;
+      // The number-overflow class (or the "number" group it is in).
+      else if (W == "-number-overflow" || W == "no-number-overflow" ||
+               W == "-number" || W == "no-number")
+        C.NumberOverflow = 0;
+      else if (W == "+number-overflow" || W == "+number" ||
+               (Opt == 'W' && (W == "number-overflow" || W == "number")))
+        C.NumberOverflow = 1;
+      else if (W == "+error=number-overflow" || W == "error=number-overflow" ||
+               W == "+error=number" || W == "error=number")
+        C.NumberOverflow = 2;
+      else if (W == "-error=number-overflow" ||
+               W == "no-error=number-overflow" || W == "-error=number" ||
+               W == "no-error=number")
+        C.NumberOverflow = 1;
       break;
     }
     case 'v':

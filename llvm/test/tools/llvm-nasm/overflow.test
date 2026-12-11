@@ -16,6 +16,42 @@
 # CHECK-NEXT: 23 b0 2c b0 01 ea 45 23 01 00 10 00 ea 10 00 00
 # CHECK-NEXT: 00 45 23 ea 45 23 10 00
 
+## The sign-extended imm8 forms take a value of the operand's width: these
+## assemble with no warning, even with -w+error.
+# RUN: llvm-nasm -w+error -f bin %t/sext.asm -o %t/sext.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v %t/sext.bin | FileCheck %s --check-prefix=SEXT
+# SEXT:      83 e4 f0 83 f8 ff 6b c3 ff 83 28 80 6a ff 66 83
+# SEXT-NEXT: e0 f0 83 e0 f0 6a f0 83 e4 f0
+
+## Immediates are cut to the operand's width before the encoding is picked;
+## unsigned byte operands keep their low byte.
+# RUN: llvm-nasm -f bin %t/imm.asm -o %t/imm.bin 2>&1 | FileCheck %s --check-prefix=IMM --implicit-check-not=warning:
+# IMM:      imm.asm:2: warning: dword exceeds bounds
+# IMM-NEXT: imm.asm:3: warning: dword exceeds bounds
+# IMM-NEXT: imm.asm:4: warning: word exceeds bounds
+# IMM-NEXT: imm.asm:5: warning: dword exceeds bounds
+# IMM-NEXT: imm.asm:6: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:7: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:8: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:9: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:10: warning: word exceeds bounds
+# IMM-NEXT: imm.asm:10: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:11: warning: signed byte exceeds bounds
+# IMM-NEXT: imm.asm:13: warning: signed dword exceeds bounds
+# IMM-NEXT: imm.asm:14: warning: signed dword exceeds bounds
+# IMM-NEXT: imm.asm:15: warning: signed dword exceeds bounds
+## The warnings are NASM's number-overflow class, which -w options control.
+# RUN: llvm-nasm -f bin %t/imm.asm -o %t/x.bin 2>&1 | FileCheck %s --check-prefix=TAG
+# TAG: imm.asm:2: warning: dword exceeds bounds [-w+number-overflow]
+# RUN: llvm-nasm -f bin -w-number-overflow %t/imm.asm -o %t/x.bin 2>&1 | count 0
+# RUN: llvm-nasm -f bin -Wno-number-overflow %t/imm.asm -o %t/x.bin 2>&1 | count 0
+# RUN: not llvm-nasm -f bin -w+error=number-overflow %t/imm.asm -o %t/x.bin 2>&1 | FileCheck %s --check-prefix=TAGERR
+# TAGERR: imm.asm:2: error: dword exceeds bounds [-w+error=number-overflow]
+# RUN: od -An -tx1 -v %t/imm.bin | FileCheck %s --check-prefix=IMMBYTES
+# IMMBYTES:      83 e4 f0 68 34 12 00 00 66 6a f0 6b c0 f0 c1 e0
+# IMMBYTES-NEXT: 2c 0f ba e0 ff cd 00 e4 00 c8 00 00 2c 83 c0 ff
+# IMMBYTES-NEXT: 48 25 ff ff ff 7f 6a 00 48 c7 00 00 00 00 00
+
 #--- data.asm
 bits 32
   dw 0x12345
@@ -31,3 +67,34 @@ bits 32
   jmp 0x12345:0x10
 bits 16
   jmp 0x10:0x12345
+
+#--- sext.asm
+bits 32
+  and esp,0xfffffff0
+  cmp eax,0xffffffff
+  imul eax,ebx,0xffffffff
+  sub dword [eax],0xffffff80
+  push 0xffffffff
+  and ax,0xfff0
+bits 16
+  and ax,0xfff0
+  push 0xfff0
+bits 64
+  and esp,0xfffffff0
+
+#--- imm.asm
+bits 32
+  and esp,0x1fffffff0
+  push 0x100001234
+  push word 0x1fff0
+  imul eax,0x1fffffff0
+  shl eax,300
+  bt eax,-1
+  int 0x100
+  in al,0x100
+  enter 0x10000,300
+  add eax,byte 255
+bits 64
+  and rax,-0x80000001
+  push 0x100000000
+  mov qword [rax],0x100000000

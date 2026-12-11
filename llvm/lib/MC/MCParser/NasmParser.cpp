@@ -820,7 +820,7 @@ bool NasmParser::parseExpression(const MCExpr *&Res, SMLoc &EndLoc) {
   if (ExprNest == 0)
     ExprOps = 0;
   ++ExprNest;
-  auto Leave = make_scope_exit([&] { --ExprNest; });
+  scope_exit Leave([&] { --ExprNest; });
   if (parseBinary(0, Res, EndLoc))
     return true;
   if (getTok().isNot(AsmToken::Question))
@@ -1837,7 +1837,17 @@ bool NasmParser::parseInstructionStatement() {
       }
     }
     if (getTok().is(AsmToken::EndOfStatement)) {
-      // Prefixes alone on their line are emitted there, as NASM does.
+      // Prefixes alone on their line are emitted there, as NASM does; BND
+      // needs a branch.
+      if (PendingBnd) {
+        PendingAddrPrefix = false;
+        PendingOpSize = 0;
+        PendingPrefixBytes.clear();
+        PendingBnd = false;
+        Error(IDLoc, "bnd prefix is not allowed");
+        Lex();
+        return false;
+      }
       if (PendingAddrPrefix)
         PendingPrefixBytes.push_back(0x67);
       if (PendingOpSize && PendingOpSize != 64 &&

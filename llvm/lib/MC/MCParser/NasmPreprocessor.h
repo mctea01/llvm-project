@@ -152,6 +152,10 @@ private:
   unsigned ExpansionDepth = 0;
   // The largest %rep count, as NASM's "--limit-rep" and "%pragma limit rep".
   uint64_t RepLimit = 1000000;
+  // The tokens one line's single-line macro expansion may go through, as
+  // NASM's "--limit-macro-tokens", and the count so far.
+  uint64_t MacroTokenLimit = 10000000;
+  uint64_t MacroTokens = 0;
 
   bool isActive() const { return Conds.empty() || Conds.back().Active; }
   void error(const Twine &Msg);

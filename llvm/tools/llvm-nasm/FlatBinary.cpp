@@ -23,6 +23,7 @@
 #include "llvm/Object/ELFObjectFile.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <vector>
@@ -599,7 +600,13 @@ void FlatBinary::writeBin(raw_ostream &OS) {
   for (Section *S = Sections; S; S = S->Next) {
     if (!(S->Flags & TYPE_PROGBITS) || S->Length == 0)
       continue;
-    OS.write_zeros(S->Start - Addr);
+    // write_zeros takes an unsigned count: write a gap of 4 GiB or more in
+    // parts.
+    for (uint64_t Gap = S->Start - Addr; Gap;) {
+      unsigned N = unsigned(std::min<uint64_t>(Gap, 1u << 30));
+      OS.write_zeros(N);
+      Gap -= N;
+    }
     OS.write(reinterpret_cast<const char *>(S->Contents.data()),
              S->Contents.size());
     Addr = S->Start + S->Length;

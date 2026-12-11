@@ -1410,6 +1410,7 @@ private:
                                uint64_t &ErrorInfo,
                                bool MatchingInlineAsm) override;
 
+  void fitNasmUnsignedByte(OperandVector &Operands, bool MatchingInlineAsm);
   void MatchFPUWaitAlias(SMLoc IDLoc, X86Operand &Op, OperandVector &Operands,
                          MCStreamer &Out, bool MatchingInlineAsm);
 
@@ -3661,7 +3662,7 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
 
   // Size and distance keywords.
   unsigned Size = 0;
-  bool To = false, Strict = false;
+  bool To = false, Strict = false, Near = false;
   while (getTok().is(AsmToken::Identifier)) {
     std::string L = getTok().getIdentifier().lower();
     if (unsigned S = nasmSizeKeyword(L)) {
@@ -3674,8 +3675,7 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       if (isNasmBranch(Name))
         NasmShortBranch = true;
     } else if (L == "near") {
-      if (isNasmBranch(Name))
-        ForcedDispEncoding = DispEncoding_Disp32;
+      Near = true;
     } else if (L == "far") {
       if (!Name.equals_insensitive("jmp") && !Name.equals_insensitive("call"))
         return TokError("FAR is only valid on JMP and CALL");
@@ -3687,6 +3687,10 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
     }
     Lex();
   }
+  // NEAR on a branch target asks for the rel16/32 form; on a memory operand
+  // ("call near [rbx+0x38]") it changes nothing.
+  if (Near && isNasmBranch(Name) && getTok().isNot(AsmToken::LBrac))
+    ForcedDispEncoding = DispEncoding_Disp32;
 
   // AVX-512 rounding control as a separate operand.
   if (getTok().is(AsmToken::LCurly))
@@ -3886,9 +3890,9 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       ((Size == 8 && DestSize != 8) || (Size == 32 && DestSize == 64))) {
     if (Known) {
       if (Size == 8 && !isInt<8>(V))
-        Warning(Start, "signed byte value exceeds bounds");
+        Warning(Start, "signed byte exceeds bounds");
       if (Size == 32 && !isInt<32>(V))
-        Warning(Start, "signed dword immediate exceeds bounds");
+        Warning(Start, "signed dword exceeds bounds");
       Val = MCConstantExpr::create(
           Size == 8 ? int64_t(int8_t(V)) : int64_t(int32_t(V)), getContext());
     } else if (Size == 8 && DestSize) {
@@ -3900,14 +3904,30 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
     if (Size == 32 && !IsMov && Operands.size() >= 2)
       ForcedLongImmediate = true;
   }
-  // An unsized immediate for a 64-bit operand that only fits in 32 bits
-  // unsigned is taken as a signed dword ("cmp rax, 0x80000000"), except in
-  // "mov r64, imm", which has a 64-bit immediate form.
-  if ((!Size || Size == 64) && Known && !isInt<32>(V) && isUInt<32>(V) &&
+  // An unsized immediate for a 64-bit operand that does not fit in a signed
+  // dword is cut to one ("cmp rax, 0x80000000"), except in "mov r64, imm",
+  // which has a 64-bit immediate form.
+  if ((!Size || Size == 64) && Known && !isInt<32>(V) &&
       ((DestSize == 64 && !(IsMov && RegDest) && Operands.size() >= 2) ||
        (IsPush && Operands.size() == 1 && is64BitMode()))) {
-    Warning(Start, "signed dword value exceeds bounds");
+    Warning(Start, "signed dword exceeds bounds");
     Val = MCConstantExpr::create(int64_t(int32_t(V)), getContext());
+  }
+  // An unsized value too wide for a 16- or 32-bit operand is cut to the
+  // operand's width, with NASM's warning, before an encoding is picked:
+  // "and esp, 0x1fffffff0" is "and esp, byte -0x10".
+  // "push word" takes a word whatever the mode.
+  unsigned Width = IsPush && Operands.size() == 1 && (Size == 16 || Size == 32)
+                       ? Size
+                       : DestSize;
+  if ((Width == 16 || Width == 32) && (!Size || Size == Width) && Known &&
+      !MovHint) {
+    int64_t Max = int64_t((uint64_t(1) << Width) - 1);
+    if (V > Max || V < -Max) {
+      Warning(Start, Twine(Width == 16 ? "word" : "dword") + " exceeds bounds");
+      V = Width == 16 ? int64_t(int16_t(V)) : int64_t(int32_t(V));
+      Val = MCConstantExpr::create(V, getContext());
+    }
   }
   // "push word 0xffff": the value is taken as a 16-bit one.
   if (IsPush && Operands.size() == 1 && Size == 16 && Known && isUInt<16>(V))
@@ -5705,11 +5725,34 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       CheckImm(0, X86II::getSizeOfImm(TS));
       CheckImm(1, 2);
       break;
-    default:
-      if (ImmT == X86II::Imm8 || ImmT == X86II::Imm16 || ImmT == X86II::Imm32)
+    case X86::ENTER:
+      CheckImm(0, 2);
+      if (Inst.getOperand(1).isImm() && !isUInt<8>(Inst.getOperand(1).getImm()))
+        Warning(Inst.getLoc(), "unsigned byte exceeds bounds");
+      break;
+    default: {
+      // The sign-extended imm8 forms (0x83, 0x6a, 0x6b) hold a value of the
+      // operand's width that fits once sign-extended; parseNasmOperand has
+      // already checked it against that width.
+      uint8_t Base = X86II::getBaseOpcodeFor(TS);
+      uint64_t Map = TS & X86II::OpMapMask;
+      bool SExt8 = ImmT == X86II::Imm8 &&
+                   (Map == X86II::OB || Map == X86II::T_MAP4) &&
+                   (Base == 0x83 || Base == 0x6a || Base == 0x6b);
+      if (!SExt8 &&
+          (ImmT == X86II::Imm8 || ImmT == X86II::Imm16 || ImmT == X86II::Imm32))
         CheckImm(Inst.getNumOperands() - 1, X86II::getSizeOfImm(TS));
     }
+    }
     SmallVector<uint8_t, 4> Pre;
+    // BND goes with a near branch, call or return only.
+    const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+    if (getParser().hasNasmBndPrefix() &&
+        !(Desc.isBranch() || Desc.isCall() || Desc.isReturn())) {
+      getParser().takeNasmPrefixBytes(Pre);
+      Error(Inst.getLoc(), "bnd prefix is not allowed");
+      return;
+    }
     getParser().takeNasmPrefixBytes(Pre);
     unsigned OpSize = NasmOpSize;
     NasmOpSize = 0;
@@ -6088,11 +6131,67 @@ bool X86AsmParser::matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
   if (Prefixes)
     Inst.setFlags(Prefixes);
 
+  if (getParser().isParsingNasm()) {
+    // "fcmovb st4" is "fcmovb st0, st4".
+    X86Operand &Op1 = static_cast<X86Operand &>(*Operands.back());
+    if (Operands.size() == 2 &&
+        static_cast<X86Operand &>(*Operands[0])
+            .getToken()
+            .starts_with_insensitive("fcmov") &&
+        Op1.isReg() &&
+        getX86MCRegisterClass(X86::RSTRegClassID).contains(Op1.getReg()))
+      Operands.insert(Operands.begin() + 1,
+                      X86Operand::CreateReg(X86::ST0, Op1.getStartLoc(),
+                                            Op1.getStartLoc()));
+    fitNasmUnsignedByte(Operands, MatchingInlineAsm);
+  }
+
   return isParsingIntelSyntax()
              ? matchAndEmitIntelInstruction(IDLoc, Opcode, Inst, Operands, Out,
                                             ErrorInfo, MatchingInlineAsm)
              : matchAndEmitATTInstruction(IDLoc, Opcode, Inst, Operands, Out,
                                           ErrorInfo, MatchingInlineAsm);
+}
+
+// NASM keeps the low byte of an unsigned byte immediate (a port, an
+// interrupt number, a shift or bit count) outside 0..255, with a warning,
+// where LLVM's operand classes reject the value. When the instruction does
+// not match as written, match it again with the last immediate cut to a
+// byte.
+void X86AsmParser::fitNasmUnsignedByte(OperandVector &Operands,
+                                       bool MatchingInlineAsm) {
+  for (unsigned I = Operands.size(); I-- > 1;) {
+    X86Operand &Op = static_cast<X86Operand &>(*Operands[I]);
+    if (!Op.isImm())
+      continue;
+    const auto *CE = dyn_cast<MCConstantExpr>(Op.getImm());
+    if (!CE || isUInt<8>(CE->getValue()))
+      return;
+    MCInst Tmp;
+    uint64_t ErrorInfo;
+    FeatureBitset Missing;
+    if (MatchInstruction(Operands, Tmp, ErrorInfo, Missing, MatchingInlineAsm,
+                         isParsingIntelSyntax()) == Match_Success) {
+      // A negative count or port matches, but NASM still warns.
+      StringRef Name = static_cast<X86Operand &>(*Operands[0]).getToken();
+      if (CE->getValue() < 0 &&
+          is_contained({"int", "in", "out", "shl", "shr", "sal", "sar", "rol",
+                        "ror", "rcl", "rcr", "bt", "bts", "btr", "btc", "shld",
+                        "shrd"},
+                       Name.lower()))
+        Warning(Op.getStartLoc(), "unsigned byte exceeds bounds");
+      return;
+    }
+    const MCExpr *Old = Op.Imm.Val;
+    Op.Imm.Val = MCConstantExpr::create(CE->getValue() & 0xff, getContext());
+    Tmp.clear();
+    if (MatchInstruction(Operands, Tmp, ErrorInfo, Missing, MatchingInlineAsm,
+                         isParsingIntelSyntax()) == Match_Success)
+      Warning(Op.getStartLoc(), "unsigned byte exceeds bounds");
+    else
+      Op.Imm.Val = Old;
+    return;
+  }
 }
 
 void X86AsmParser::MatchFPUWaitAlias(SMLoc IDLoc, X86Operand &Op,

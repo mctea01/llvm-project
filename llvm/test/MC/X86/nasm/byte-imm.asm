@@ -8,7 +8,7 @@ section .text
 ; BYTE sizes an unsized memory operand and selects the sign-extended imm8.
 mov [rax], byte 1
 add eax, byte 255
-; WARN: :[[#@LINE-1]]:10: warning: signed byte value exceeds bounds
+; WARN: :[[#@LINE-1]]:10: warning: signed byte exceeds bounds
 add eax, byte -1
 add [rax], byte 5
 add qword [rax], byte 5
@@ -34,12 +34,12 @@ mov rax, 0xffffffff
 mov rax, strict dword 5
 mov rax, dword -1
 mov qword [rax], dword 0xffffffff
-; WARN: :[[#@LINE-1]]:18: warning: signed dword immediate exceeds bounds
+; WARN: :[[#@LINE-1]]:18: warning: signed dword exceeds bounds
 add rax, dword 5
 add rax, dword 0xffffffff
-; WARN: :[[#@LINE-1]]:10: warning: signed dword immediate exceeds bounds
+; WARN: :[[#@LINE-1]]:10: warning: signed dword exceeds bounds
 imul rax, rbx, dword 0xffffffff
-; WARN: :[[#@LINE-1]]:16: warning: signed dword immediate exceeds bounds
+; WARN: :[[#@LINE-1]]:16: warning: signed dword exceeds bounds
 ; CHECK-NEXT: b8 ff ff ff ff
 ; CHECK-NEXT: b8 05 00 00 00
 ; CHECK-NEXT: b8 05 00 00 00
@@ -55,13 +55,13 @@ imul rax, rbx, dword 0xffffffff
 ; unsigned is taken as a signed dword, with a warning; "mov r64, imm" has a
 ; 64-bit immediate form and is not affected.
 cmp rax, 0x80000000
-; WARN: :[[#@LINE-1]]:10: warning: signed dword value exceeds bounds
+; WARN: :[[#@LINE-1]]:10: warning: signed dword exceeds bounds
 add qword [rax], 0xffffffff
-; WARN: :[[#@LINE-1]]:18: warning: signed dword value exceeds bounds
+; WARN: :[[#@LINE-1]]:18: warning: signed dword exceeds bounds
 push 0xffffffff
-; WARN: :[[#@LINE-1]]:6: warning: signed dword value exceeds bounds
+; WARN: :[[#@LINE-1]]:6: warning: signed dword exceeds bounds
 test rax, 0xffffffff
-; WARN: :[[#@LINE-1]]:11: warning: signed dword value exceeds bounds
+; WARN: :[[#@LINE-1]]:11: warning: signed dword exceeds bounds
 ; CHECK-NEXT: 48 3d 00 00 00 80
 ; CHECK-NEXT: 48 83 00 ff
 ; CHECK-NEXT: 6a ff
