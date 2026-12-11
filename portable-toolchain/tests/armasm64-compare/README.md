@@ -36,7 +36,7 @@ pwsh -File llvm-project\portable-toolchain\tests\armasm64-compare\build-armasm64
 ```powershell
 cmake -G Ninja -S llvm-project\llvm -B build-armasm -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON -DLLVM_TARGETS_TO_BUILD=AArch64 -DLLVM_INCLUDE_BENCHMARKS=OFF -DLLVM_INCLUDE_EXAMPLES=OFF
 ninja -C build-armasm llvm-armasm64 llvm-readobj llvm-objdump
-ninja -C build-armasm FileCheck not count yaml2obj llvm-objcopy llvm-dwarfdump llvm-pdbutil llvm-msvc-shim
+ninja -C build-armasm llvm-config FileCheck not count yaml2obj llvm-objcopy llvm-dwarfdump llvm-pdbutil llvm-msvc-shim
 py -3 build-armasm\bin\llvm-lit.py -sv llvm-project\llvm\test\tools\llvm-armasm64
 ```
 

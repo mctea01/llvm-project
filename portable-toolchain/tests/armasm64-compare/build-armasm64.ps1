@@ -117,8 +117,10 @@ if ($Reconfigure -or -not (Test-Path (Join-Path $BuildDir "build.ninja"))) {
 
 $targets = @("llvm-armasm64", "llvm-readobj", "llvm-objdump")
 if ($Test) {
-    $targets += @("FileCheck", "not", "count", "yaml2obj", "llvm-objcopy",
-                  "llvm-dwarfdump", "llvm-pdbutil", "llvm-msvc-shim")
+    # lit itself runs llvm-config to read the build mode.
+    $targets += @("llvm-config", "FileCheck", "not", "count", "yaml2obj",
+                  "llvm-objcopy", "llvm-dwarfdump", "llvm-pdbutil",
+                  "llvm-msvc-shim")
 }
 $ninjaJobs = if ($Jobs -gt 0) { @("-j", "$Jobs") } else { @() }
 Run ninja (@("-C", $BuildDir) + $ninjaJobs + $targets)
