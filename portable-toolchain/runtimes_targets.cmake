@@ -193,6 +193,21 @@ foreach(t IN LISTS PORTABLE_GPU_TARGETS)
         set(${_p}_${t}_CMAKE_${_lang}_COMPILER_ARG1 "--target=x86_64-unknown-linux-gnu"
           CACHE STRING "Default target seen by CMake compiler identification" FORCE)
       endforeach()
+      # 既有子建置會沿用 CMakeFiles/<ver>/CMake<LANG>Compiler.cmake 的辨識結果，
+      # 新的 COMPILER_ARG1 不會讓 CMake 重新辨識。若舊結果是 MSVC 相容，就像上游
+      # 的 <name>-clear 目標一樣刪掉這個子建置與其 stamp，讓它重新設定與建置。
+      string(TOLOWER "${_p}" _name)
+      set(_bins "${CMAKE_BINARY_DIR}/runtimes/${_name}-${t}-bins")
+      file(GLOB _ids "${_bins}/CMakeFiles/*/CMakeCCompiler.cmake"
+                     "${_bins}/CMakeFiles/*/CMakeCXXCompiler.cmake")
+      foreach(_id IN LISTS _ids)
+        file(STRINGS "${_id}" _msvc REGEX "_SIMULATE_ID \"MSVC\"")
+        if(_msvc)
+          message(STATUS "Clearing ${_name}-${t}: compiler was identified as MSVC compatible")
+          file(REMOVE_RECURSE "${_bins}" "${CMAKE_BINARY_DIR}/runtimes/${_name}-${t}-stamps")
+          break()
+        endif()
+      endforeach()
     endif()
   endforeach()
   # 舊版 build fix 在既有快取留下 GPU 專用設定（--target 旗標、-march 連結
