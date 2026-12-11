@@ -3695,17 +3695,26 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       NasmPushSize = Size;
   }
   // The size of the operand the immediate goes with, or 0 if unknown. A
-  // lone immediate (push) is as wide as the stack slot.
-  unsigned DestSize = Operands.size() == 1 ? 64 : 0;
-  if (Size && Operands.size() >= 2) {
+  // lone immediate (push) is as wide as the mode's stack slot.
+  unsigned DestSize = Operands.size() != 1 ? 0
+                      : is64BitMode()     ? 64
+                      : is32BitMode()     ? 32
+                                          : 16;
+  X86Operand &Mnemonic = static_cast<X86Operand &>(*Operands[0]);
+  bool IsMov = Mnemonic.isToken() && Mnemonic.getToken().equals_insensitive("mov");
+  bool IsPush =
+      Mnemonic.isToken() && Mnemonic.getToken().equals_insensitive("push");
+  bool RegDest = false;
+  if (Operands.size() >= 2) {
+    X86Operand &Prev = static_cast<X86Operand &>(*Operands.back());
     // "mov [rax], dword 1": an immediate size gives an unsized memory
     // operand its size.
-    X86Operand &Prev = static_cast<X86Operand &>(*Operands.back());
-    if (Prev.isMem() && Prev.Mem.Size == 0)
+    if (Size && Prev.isMem() && Prev.Mem.Size == 0)
       Prev.Mem.Size = Size;
     if (Prev.isMem()) {
       DestSize = Prev.Mem.Size;
     } else if (Prev.isReg()) {
+      RegDest = true;
       MCRegister R = Prev.getReg();
       if (getX86MCRegisterClass(X86::GR8RegClassID).contains(R))
         DestSize = 8;
@@ -3717,12 +3726,18 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
         DestSize = 64;
     }
   }
-  // "add eax, byte 255" and "mov rax, dword 0xffffffff": a size smaller than
+  int64_t V;
+  bool Known = Val->evaluateAsAbsolute(V);
+  // As in NASM 3, DWORD on "mov r64, imm" is only a hint: a value that fits
+  // in 32 bits, signed or unsigned, is assembled as if no size were given.
+  bool MovHint = IsMov && RegDest && DestSize == 64 && Size == 32 && !Strict &&
+                 Known && (isInt<32>(V) || isUInt<32>(V));
+  // "add eax, byte 255" and "add rax, dword 0xffffffff": a size smaller than
   // the operand selects the sign-extended immediate form, so the value is
   // taken as a signed byte or dword.
-  if ((Size == 8 && DestSize != 8) || (Size == 32 && DestSize == 64)) {
-    int64_t V;
-    if (Val->evaluateAsAbsolute(V)) {
+  if (!MovHint &&
+      ((Size == 8 && DestSize != 8) || (Size == 32 && DestSize == 64))) {
+    if (Known) {
       if (Size == 8 && !isInt<8>(V))
         Warning(Start, "signed byte value exceeds bounds");
       if (Size == 32 && !isInt<32>(V))
@@ -3734,7 +3749,22 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
                           "with 8-bit operands");
     }
     NasmDwordImm = Size == 32;
+    // NASM 3 keeps the imm32 form for DWORD, even when a byte would do.
+    if (Size == 32 && !IsMov && Operands.size() >= 2)
+      ForcedLongImmediate = true;
   }
+  // An unsized immediate for a 64-bit operand that only fits in 32 bits
+  // unsigned is taken as a signed dword ("cmp rax, 0x80000000"), except in
+  // "mov r64, imm", which has a 64-bit immediate form.
+  if ((!Size || Size == 64) && Known && !isInt<32>(V) && isUInt<32>(V) &&
+      ((DestSize == 64 && !(IsMov && RegDest) && Operands.size() >= 2) ||
+       (IsPush && Operands.size() == 1 && is64BitMode()))) {
+    Warning(Start, "signed dword value exceeds bounds");
+    Val = MCConstantExpr::create(int64_t(int32_t(V)), getContext());
+  }
+  // "push word 0xffff": the value is taken as a 16-bit one.
+  if (IsPush && Operands.size() == 1 && Size == 16 && Known && isUInt<16>(V))
+    Val = MCConstantExpr::create(int64_t(int16_t(V)), getContext());
   // "strict dword 1" keeps the full-width immediate; processInstruction
   // replaces the sign-extended imm8 form the matcher picks.
   if (Strict && Size > 8)
