@@ -259,6 +259,15 @@ def end_lib : F<"end-lib">,
   HelpText<"End group of objects treated as if they were in a library">;
 def exclude_all_symbols : F<"exclude-all-symbols">;
 def export_all_symbols : F<"export-all-symbols">;
+// Export control for MSVC links (also usable in MinGW mode).
+def exclude_libs : P<"exclude-libs",
+    "Do not export symbols from these libraries automatically (ALL for every "
+    "library)">, MetaVarName<"<lib[,lib,...]>">;
+def exportglob : P<"exportglob",
+    "Export the defined symbols whose C name matches the glob pattern">;
+def exportglobcxx : P<"exportglobcxx",
+    "Export the defined C++ symbols whose demangled name matches the glob "
+    "pattern">;
 defm demangle : B<"demangle",
     "Demangle symbols in output (default)",
     "Do not demangle symbols in output">;

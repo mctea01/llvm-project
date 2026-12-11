@@ -13,11 +13,25 @@
 | COFF 組譯器 | `llvm/lib/MC/MCParser/COFFAsmParser.cpp` | 接受 `.type sym,@function`、`.size`、`.ident`、`.version`；MSVC 環境另接受 `.hidden` 等，`.rodata*` 對應 `.rdata[$x]`，`.text.x`/`.data.x`/`.bss.x` 對應 `$` 分組，ELF 旗標語法，忽略 `.note.GNU-stack`。MinGW 行為不變 |
 | llvm-rc | `llvm/tools/llvm-rc/llvm-rc.cpp` | 偵測到 `-O`、`-J`、`-F`、`-o`、`--xxx` 等 GNU windres 專屬旗標時自動切換 windres 模式；預設目標為 MSVC 的工具鏈中，windres 預設改用 MSVC triple |
 | llvm-ml | `llvm/lib/MC/MCParser/MasmParser.cpp`、`llvm/lib/Target/X86/AsmParser/X86AsmParser.cpp` | HLL 指令 `.IF`/`.ELSEIF`/`.ELSE`/`.ENDIF`、`.WHILE`/`.ENDW`、`.REPEAT`/`.UNTIL`/`.UNTILCXZ`、`.BREAK`/`.CONTINUE [.IF]`（支援 `&&`、`\|\|`、`!`、括號、`CARRY?` 等旗標；有 SBYTE/SWORD/SDWORD/SQWORD 型別時用有號比較）；字串函式 `@SubStr`/`@InStr`/`@SizeStr` 與 `CATSTR`/`SUBSTR`/`INSTR`/`SIZESTR`；`ASSUME reg:ptr type` 讓 `[reg].field` 解析欄位並推導 `[reg]` 寬度 |
-| LLD | `lld/MinGW/Driver.cpp`、`lld/MinGW/Options.td` | 新增 `--msvc-coff`：不傳 `-lldmingw`（無 auto-import、pseudo relocation、全符號匯出）、`-shared` 自動產生同名 `.lib`、`-lfoo` 依序找 `foo.lib`、`libfoo.lib`、`libfoo.a`，找不到交給 lld-link 的 libpath；`--version-script`、`-soname` 警告後忽略；未給 `-m` 時依第一個輸入物件推導機器類型（也不再需要 `-m` 才進 PE 模式）；`--sysroot=<dir>` 轉為 `/winsysroot:<dir>` |
+| LLD | `lld/MinGW/Driver.cpp`、`lld/MinGW/Options.td` | 新增 `--msvc-coff`：不傳 `-lldmingw`（無 auto-import、pseudo relocation、全符號匯出）、`-shared` 自動產生同名 `.lib`、`-lfoo` 依序找 `foo.lib`、`libfoo.lib`、`libfoo.a`，找不到交給 lld-link 的 libpath；`-soname` 警告後忽略；DLL 匯出見下方「DLL 匯出」；未給 `-m` 時依第一個輸入物件推導機器類型（也不再需要 `-m` 才進 PE 模式）；`--sysroot=<dir>` 轉為 `/winsysroot:<dir>` |
 | lld-link 可攜 sysroot | `lld/COFF/Driver.cpp` | 直接執行 lld-link（含 `link` 別名、`ld.lld --msvc-coff`）時，`<安裝目錄>/sysroot/msvc` 視同隱含的 `/winsysroot`，依物件的機器類型選 `lib/<架構>`；有設定 `LIB` 時先找 `LIB`，找不到才找 sysroot（`/lldignoreenv` 不讀 `LIB`）；另搜尋 `lib/clang/<ver>/lib/<triple>` 與 `lib/<triple>`。`/winsysroot`、`/vctoolsdir`、`/winsdkdir`、`/portablesysroot:no` 優先；MinGW 模式不受影響。clang 會自行傳入路徑並加 `-portablesysroot:no` |
 | Fat LTO | `lld/CMakeLists.txt`、`lld/COFF/Driver.cpp`、`lld/MinGW/Driver.cpp`、`clang/lib/Driver/ToolChains/MSVC.cpp` | 建置選項 `LLD_DEFAULT_FAT_LTO_OBJECTS=ON`（本設定已開啟）讓 lld-link 與 `ld.lld --msvc-coff` 預設使用 fat LTO 物件中的 bitcode；單次關閉用 `/fat-lto-objects:no`、`--no-fat-lto-objects` 或 clang 連結時的 `-fno-fat-lto-objects`。clang 連結時的 `-ffat-lto-objects`/`-fno-fat-lto-objects` 會轉送給連結器。MinGW 模式維持上游預設（關閉） |
 | MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
+
+## DLL 匯出（`ld.lld --msvc-coff`）
+
+MSVC 模式預設與 link.exe 相同，只匯出 `__declspec(dllexport)`、`.def` 與 `/export` 指定的符號，不會像 MinGW 自動匯出全部。需要時可用以下選項，全部由連結器處理，不依賴 MinGW 執行期：
+
+| 選項 | 效果 |
+|---|---|
+| `--export-all-symbols` | 匯出所有已定義的外部符號。排除 CRT、C++ 標準庫、compiler-rt 等靜態庫（libcmt、msvcrt、libvcruntime、libucrt、libcpmt、clang_rt.* 等），也排除 `DllMain`、MSVC 的常數 COMDAT（`??_C@`、`__real@`、`__xmm@`）與 RTTI/EH 資料。資料符號自動標成 DATA |
+| `--exclude-libs=a.lib,b.lib` 或 `ALL` | 指定靜態庫中的符號不自動匯出 |
+| `--exclude-symbols=a,b` | 指定符號不自動匯出 |
+| `--version-script=file` | `global:` 的名稱與萬用字元轉為匯出，`extern "C++"` 內的樣式比對去除回傳型別的反修飾名稱（如 `ns::*`、`ns::f(int)`）。`local:` 的確切名稱排除於 `--export-all-symbols` 之外。版本標籤沒有 PE 對應，會忽略 |
+| `--out-def=file` | 輸出實際匯出的 `.def` |
+
+i386 的樣式比對不含前置底線與 stdcall 的 `@N`，實際匯出名稱則與 dllexport 相同。直接使用 lld-link 時可用對應的 `-export-all-symbols`、`-exclude-libs:`、`-exportglob:`、`-exportglobcxx:`。LTO（bitcode）輸入同樣適用。
 
 ## MSVC 命令列工具
 
