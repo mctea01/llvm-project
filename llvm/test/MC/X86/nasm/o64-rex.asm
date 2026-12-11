@@ -26,3 +26,10 @@ x: o64 mov eax, [rel x]
 ; CHECK-NEXT: 48 83 c0 01
 ; CHECK-NEXT: 48 eb 00
 ; CHECK:      48 8b 05 f9 ff ff ff
+
+; "o64 mov rax, 1" still shrinks to "mov eax, 1", without REX.W.
+section .text
+o64 mov rax, 1
+o64 mov rax, -1
+; CHECK:      b8 01 00 00 00
+; CHECK-NEXT: 48 c7 c0 ff ff ff ff

@@ -991,8 +991,29 @@ bool NasmPreprocessor::parseDefine(std::vector<Token> Args,
     ++I;
   }
   M.Body = trim(std::vector<Token>(Args.begin() + I, Args.end()));
-  if (ExpandNow && expandLine(M.Body))
-    return true;
+  if (ExpandNow) {
+    // Parameters are substituted at invocation, so hide them from the
+    // definition-time expansion behind reserved-looking identifiers.
+    const std::string Mark = "..@xdefine@param";
+    for (Token &T : M.Body) {
+      auto PIt = T.Kind == TK_Ident ? find(M.Params, T.Text) : M.Params.end();
+      if (PIt != M.Params.end())
+        T.Text = Mark + std::to_string(PIt - M.Params.begin()) + "@";
+    }
+    if (expandLine(M.Body))
+      return true;
+    // Put the names back, also inside tokens that "%+" pasted together.
+    for (Token &T : M.Body) {
+      size_t P;
+      while ((P = T.Text.find(Mark)) != std::string::npos) {
+        size_t E = T.Text.find('@', P + Mark.size());
+        if (E == std::string::npos)
+          break;
+        unsigned Idx = std::stoul(T.Text.substr(P + Mark.size()));
+        T.Text.replace(P, E - P + 1, M.Params[Idx]);
+      }
+    }
+  }
   addMacro(Name, std::move(M));
   return false;
 }

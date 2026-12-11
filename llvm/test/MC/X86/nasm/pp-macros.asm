@@ -67,3 +67,21 @@ db 4
 ; CHECK-NEXT: db 'a'
 ; CHECK-NEXT: db 'bcde'
 ; CHECK-NEXT: db 3
+
+; %xdefine expands its body at definition time, but not its parameters.
+%define xp 10
+%xdefine XF(xp) xp
+db XF(2)
+%define yv 5
+%xdefine XG(a) a+yv
+%define yv 6
+db XG(1)
+%define XADD(p,q) (p)+(q)
+%xdefine XH(a) XADD(a, yv)
+db XH(1)
+%xdefine XK(a) a %+ 1
+db XK(xp)
+; CHECK-NEXT: db 2
+; CHECK-NEXT: db 1+5
+; CHECK-NEXT: db (1)+(6)
+; CHECK-NEXT: db a1

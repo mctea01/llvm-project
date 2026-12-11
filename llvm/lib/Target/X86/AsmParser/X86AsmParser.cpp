@@ -4773,6 +4773,8 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     }
     if ((Op.isImm() && isUInt<32>(Op.getImm())) ||
         (Op.isExpr() && Op.getExpr()->evaluateAsAbsolute(V) && isUInt<32>(V))) {
+      // The 32-bit form must not get O64's REX.W.
+      NasmRexW = false;
       MCInst New;
       New.setOpcode(X86::MOV32ri);
       New.setLoc(Inst.getLoc());
