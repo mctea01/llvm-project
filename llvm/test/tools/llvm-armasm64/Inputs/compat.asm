@@ -10,6 +10,8 @@ Alt
         DCD     (Proc1 - ({PC} + 4)) + 1
         ret
         ENDP
+        EXPORT  Out
+Out     ret
         AREA    |.data|, DATA
         DCD     Proc1 - {PC}
         END

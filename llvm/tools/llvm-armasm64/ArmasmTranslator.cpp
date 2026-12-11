@@ -290,17 +290,44 @@ struct Translator::Impl {
   size_t PendingCVPos = std::string::npos;
 
   // Areas with the CODE attribute, and whether the current one is one.
-  StringSet<> CodeAreas;
-  bool CurCode = false;
-  // Symbol types. armasm64 gives an exported label in a code area the
-  // function type, and a PROC label only with -g. MC keeps a branch to a
-  // symbol of function type as a relocation, as armasm64 does for these
-  // labels, so every PROC label gets the type here, and the driver clears
-  // it in the object where armasm64 would not set it.
+  StringSet<> CodeAreas, DataAreas;
+  bool CurCode = false, CurData = false;
+  // Symbol types. armasm64 gives the function type to an exported label
+  // inside a PROC, to a PROC label only with -g, and to EXPORT sym [FUNC].
+  // MC keeps a branch to a symbol of function type as a relocation, as
+  // armasm64 does for exported labels and PROC labels, so all of these get
+  // the type here, and the driver clears it in the object where armasm64
+  // would not set it.
+  enum : unsigned { LabelProc = 1, LabelInProc = 2 };
   StringSet<> ExportedSyms;
-  StringSet<> FuncAttrSyms;   // EXPORT sym [FUNC]
-  StringMap<bool> CodeLabels; // label in a code area -> defined by PROC
+  StringSet<> FuncAttrSyms;       // EXPORT sym [FUNC]
+  StringMap<unsigned> CodeLabels; // label in a code area -> Label* flags
   StringSet<> TypedSyms;
+  // The PROC that is open, and the area it is in.
+  bool InProc = false;
+  std::string ProcArea;
+
+  // CodeView symbol records (-g), as armasm64 writes them: S_GPROC32 and
+  // S_END around each PROC, S_LABEL32 for the other labels in code areas,
+  // and S_LDATA32 or, when exported, S_GDATA32 for labels in other areas.
+  // They are grouped by the COMDAT key of their area, since the records of
+  // a COMDAT section go in its associative .debug$S section. A record for a
+  // label in another area while a PROC is open goes after the procedures,
+  // so it is not taken as part of one.
+  struct CVSym {
+    enum KindT { Proc, End, Label, Data } Kind;
+    std::string Name;
+    unsigned ProcId = 0;
+    bool InDataArea = false;
+  };
+  struct CVGroup {
+    std::vector<CVSym> Syms, Deferred;
+  };
+  std::map<std::string, CVGroup> CVGroups;
+  unsigned NextCVProc = 0, NextCVRec = 0;
+  int CVProc = -1; // the open procedure, or -1
+  std::string CVProcGroup;
+  std::vector<bool> CVProcHasEnd;
   // A label in a code area gets a temporary twin at the same address, and a
   // symbol in an expression with a subtraction is written as a placeholder
   // that becomes that twin at the end when the label is in the area of the
@@ -504,6 +531,7 @@ struct Translator::Impl {
   }
 
   void emitCodeViewSection() {
+    cvEndProc();
     cvClose();
     SmallString<256> Obj(Opts.ObjectName);
     if (!Obj.empty()) {
@@ -541,6 +569,8 @@ struct Translator::Impl {
          "\"");
     emit("\t.p2align\t2");
     emit(".Larmasm_cvc1:");
+    if (Opts.CodeView)
+      emitCVSyms("", /*Wrap=*/false);
     emit(".Larmasm_cvs1:");
     emit("\t.p2align\t2");
     if (!Opts.CodeView)
@@ -556,15 +586,39 @@ struct Translator::Impl {
       emit("\t.cv_filechecksums");
       emit("\t.cv_stringtable");
     }
-    for (unsigned F = 0; F < NextCVFunc; ++F) {
-      if (CVFuncComdat[F].empty())
+    std::set<std::string> Keys;
+    for (unsigned F = 0; F < NextCVFunc; ++F)
+      Keys.insert(CVFuncComdat[F]);
+    for (const auto &G : CVGroups)
+      Keys.insert(G.first);
+    for (const std::string &K : Keys) {
+      if (K.empty())
         continue;
-      emit("\t.section\t.debug$S,\"dr\",associative," +
-           quoteSym(CVFuncComdat[F]));
+      emit("\t.section\t.debug$S,\"dr\",associative," + quoteSym(K));
       emit("\t.p2align\t2");
       emit("\t.long\t4");
-      lineTable(F);
+      emitCVSyms(K, /*Wrap=*/true);
+      for (unsigned F = 0; F < NextCVFunc; ++F)
+        if (CVFuncComdat[F] == K)
+          lineTable(F);
     }
+    if (NextCVProc == 0)
+      return;
+    // The type of every procedure: LF_ARGLIST with no arguments (0x1000)
+    // and LF_PROCEDURE returning void with the near C convention (0x1001).
+    emit("\t.section\t.debug$T,\"dr\"");
+    emit("\t.p2align\t2");
+    emit("\t.long\t4");
+    emit("\t.short\t6");
+    emit("\t.short\t4609"); // LF_ARGLIST
+    emit("\t.long\t0");
+    emit("\t.short\t14");
+    emit("\t.short\t4104"); // LF_PROCEDURE
+    emit("\t.long\t3");     // T_VOID
+    emit("\t.byte\t0");
+    emit("\t.byte\t0");
+    emit("\t.short\t0");
+    emit("\t.long\t4096");
   }
 
   void emitLabel(StringRef Label, bool Proc = false) {
@@ -587,9 +641,119 @@ struct Translator::Impl {
       if (LabelTwins.try_emplace(Label, Twin).second)
         emit(Twin + ":");
       LabelAreas[Label] = CurArea;
-      CodeLabels.try_emplace(Label, Proc);
+      unsigned Flags = Proc                              ? LabelProc
+                       : (InProc && ProcArea == CurArea) ? LabelInProc
+                                                         : 0;
+      CodeLabels.try_emplace(Label, Flags);
       maybeType(Label);
     }
+    cvSymbol(Label, Proc);
+  }
+
+  // Notes the CodeView record for a label just defined.
+  void cvSymbol(StringRef Label, bool Proc) {
+    if (!Opts.CodeView)
+      return;
+    std::string Group = AreaComdats.lookup(CurArea);
+    CVGroup &G = CVGroups[Group];
+    if (Proc && CurCode) {
+      cvEndProc();
+      CVProc = NextCVProc++;
+      CVProcGroup = Group;
+      CVProcHasEnd.push_back(false);
+      G.Syms.push_back({CVSym::Proc, Label.str(), unsigned(CVProc)});
+      return;
+    }
+    // In an area with the DATA attribute armasm64 writes a record only for
+    // an exported label (seen for |.pdata| and |.data|; areas without CODE
+    // or DATA, like the SDK's |.xdata|, get one for every label).
+    CVSym S{CurCode ? CVSym::Label : CVSym::Data, Label.str()};
+    S.InDataArea = CurData && !CurCode;
+    if (CVProc >= 0 && (!InProc || ProcArea != CurArea))
+      G.Deferred.push_back(S);
+    else
+      G.Syms.push_back(S);
+  }
+
+  // Closes the open procedure. Its end label is written here when the
+  // current area is the procedure's, else the procedure gets size 0.
+  void cvEndProc() {
+    if (CVProc < 0)
+      return;
+    if (InProc && ProcArea == CurArea) {
+      emit(".Larmasm_pe" + Twine(CVProc) + ":");
+      CVProcHasEnd[CVProc] = true;
+    }
+    CVGroups[CVProcGroup].Syms.push_back({CVSym::End, "", unsigned(CVProc)});
+    CVProc = -1;
+  }
+
+  // One symbol record: its length, kind and fields, padded to 4 bytes.
+  std::string cvRecord(unsigned Kind, const std::string &Body) {
+    std::string N = std::to_string(NextCVRec++);
+    std::string B = ".Larmasm_cvr" + N + "b", E = ".Larmasm_cvr" + N + "e";
+    return "\t.short\t" + E + "-" + B + "\n" + B + ":\n\t.short\t" +
+           std::to_string(Kind) + "\n" + Body + "\t.p2align\t2\n" + E + ":\n";
+  }
+
+  std::string cvSymText(const CVSym &S) {
+    std::string Sym = quoteSym(S.Name);
+    std::string Loc = "\t.secrel32\t" + Sym + "\n\t.secidx\t" + Sym + "\n";
+    switch (S.Kind) {
+    case CVSym::Proc: {
+      std::string Size = "0";
+      if (CVProcHasEnd[S.ProcId])
+        Size = ".Larmasm_pe" + std::to_string(S.ProcId) + "-" +
+               LabelTwins.lookup(S.Name);
+      // S_GPROC32: parent, end and next are 0 in an object file; the
+      // debug range is the whole procedure; type 0x1001 is the
+      // LF_PROCEDURE in .debug$T.
+      return cvRecord(0x1110, "\t.long\t0\n\t.long\t0\n\t.long\t0\n"
+                              "\t.long\t" +
+                                  Size + "\n\t.long\t0\n\t.long\t" + Size +
+                                  "\n\t.long\t4097\n" + Loc +
+                                  "\t.byte\t0\n\t.asciz\t" + cvQuote(S.Name) +
+                                  "\n");
+    }
+    case CVSym::End:
+      return cvRecord(0x0006, "");
+    case CVSym::Label:
+      return cvRecord(0x1105,
+                      Loc + "\t.byte\t0\n\t.asciz\t" + cvQuote(S.Name) + "\n");
+    case CVSym::Data:
+      if (S.InDataArea && !ExportedSyms.contains(S.Name))
+        return "";
+      return cvRecord(ExportedSyms.contains(S.Name) ? 0x110D : 0x110C,
+                      "\t.long\t0\n" + Loc + "\t.asciz\t" + cvQuote(S.Name) +
+                          "\n");
+    }
+    return "";
+  }
+
+  // The records of one group, inside a DEBUG_S_SYMBOLS subsection when
+  // Wrap is set.
+  void emitCVSyms(const std::string &Key, bool Wrap) {
+    auto It = CVGroups.find(Key);
+    if (It == CVGroups.end())
+      return;
+    std::string Text;
+    for (const CVSym &S : It->second.Syms)
+      Text += cvSymText(S);
+    for (const CVSym &S : It->second.Deferred)
+      Text += cvSymText(S);
+    if (Text.empty())
+      return;
+    Text.pop_back();
+    if (!Wrap) {
+      emit(Text);
+      return;
+    }
+    std::string N = std::to_string(NextCVRec++);
+    emit("\t.long\t241");
+    emit("\t.long\t.Larmasm_cvg" + N + "e-.Larmasm_cvg" + N + "b");
+    emit(".Larmasm_cvg" + N + "b:");
+    emit(Text);
+    emit(".Larmasm_cvg" + N + "e:");
   }
 
   // Give a label the function type for MC; see TypedSyms.
@@ -599,7 +763,7 @@ struct Translator::Impl {
     auto It = CodeLabels.find(Name);
     if (It == CodeLabels.end())
       return;
-    if (!It->second && !ExportedSyms.contains(Name))
+    if (!(It->second & LabelProc) && !ExportedSyms.contains(Name))
       return;
     TypedSyms.insert(Name);
     emitFunctionType(quoteSym(Name));
@@ -730,6 +894,14 @@ struct Translator::Impl {
     return "";
   }
 
+  // An arithmetic variable substitutes as hexadecimal digits, 8 when the
+  // value fits in 32 bits and 16 otherwise, as armasm64 writes them.
+  static std::string substText(int64_t V) {
+    bool Fits = V >= INT32_MIN && V <= int64_t(UINT32_MAX);
+    std::string R = utohexstr(Fits ? uint64_t(uint32_t(V)) : uint64_t(V));
+    return std::string((Fits ? 8 : 16) - R.size(), '0') + R;
+  }
+
   // Replace $name and $name. with macro arguments and variable values.
   std::string substitute(StringRef S) {
     if (S.find('$') == StringRef::npos)
@@ -758,7 +930,7 @@ struct Translator::Impl {
         }
         if (!Rep)
           if (Value *V = findVar(Name))
-            Rep = valueText(*V);
+            Rep = V->Kind == Value::Int ? substText(V->I) : valueText(*V);
       }
       if (!Rep) {
         R += '$';
@@ -1878,6 +2050,7 @@ struct Translator::Impl {
       CurAreaStart = AreaStarts[Id];
       CurArea = Id;
       CurCode = CodeAreas.contains(Id);
+      CurData = DataAreas.contains(Id);
       LocalLabels.clear();
       return;
     }
@@ -1946,6 +2119,11 @@ struct Translator::Impl {
     else
       CodeAreas.erase(Id);
     CurCode = Code;
+    if (Data)
+      DataAreas.insert(Id);
+    else
+      DataAreas.erase(Id);
+    CurData = Data;
     bool First = Prev == OpenedAreas.end();
     OpenedAreas[Id] = Operands;
     CurArea = Id;
@@ -2162,6 +2340,12 @@ struct Translator::Impl {
     ++IncludeDepth;
     Flow R = process(linesOf(F), /*InMacro=*/false);
     --IncludeDepth;
+    if (R == Flow::Normal) {
+      // armasm64 needs END at the end of a GET file.
+      Loc L = {F, unsigned(FileLines[F].size())};
+      diag(Diagnostic::Error, L,
+           "unexpected end of file in an include file; it must end with END");
+    }
     Cur = Saved;
     return R == Flow::Abort ? Flow::Abort : Flow::Normal;
   }
@@ -2430,9 +2614,13 @@ struct Translator::Impl {
         emitFunctionType(quoteSym(St.Label));
       } else {
         emitLabel(St.Label, /*Proc=*/true);
+        InProc = CurCode;
+        ProcArea = CurArea;
       }
     } else if (Op == "ENDP" || Op == "ENDFUNC") {
       emitLabel(St.Label);
+      cvEndProc();
+      InProc = false;
     } else if (Op == "DCB") {
       doData(St, ".byte", 0, true);
     } else if (Op == "DCW" || Op == "DCWU") {
@@ -2716,8 +2904,11 @@ std::vector<ListingLine> Translator::getListing() const {
 
 bool Translator::dropsFunctionType(StringRef Name) const {
   auto It = P->CodeLabels.find(Name);
-  return It != P->CodeLabels.end() && It->second && !P->Opts.CodeView &&
-         !P->FuncAttrSyms.contains(Name);
+  if (It == P->CodeLabels.end() || P->FuncAttrSyms.contains(Name))
+    return false;
+  if (It->second & Impl::LabelProc)
+    return !P->Opts.CodeView;
+  return !((It->second & Impl::LabelInProc) && P->ExportedSyms.contains(Name));
 }
 
 const std::string *Translator::getSourceLine(StringRef File,

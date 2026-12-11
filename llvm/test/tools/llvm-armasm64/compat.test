@@ -24,13 +24,15 @@
 # OBJ-NEXT:  }
 # DATA:      0010 edffffff c0035fd6
 
-## A PROC label has the function type only with -g; an exported label in a
-## code area always has it.
+## A PROC label has the function type only with -g; an exported label
+## inside a PROC always has it, and one outside a PROC never.
 # OBJ:         Name: Proc1
 # PLAIN:       ComplexType: Null (0x0)
 # DEBUG:       ComplexType: Function (0x2)
 # OBJ:         Name: Alt
 # OBJ:         ComplexType: Function (0x2)
+# OBJ:         Name: Out
+# OBJ:         ComplexType: Null (0x0)
 
 ## Without -g, .debug$S holds S_OBJNAME and an S_COMPILE3 that says the
 ## object has no debug information.
@@ -57,4 +59,53 @@
 # LINES-NEXT:     LineNumberStart: 10
 # LINES:        +0x14 [
 # LINES-NEXT:     LineNumberStart: 11
+# LINES:        +0x18 [
+# LINES-NEXT:     LineNumberStart: 14
 # LINES-NOT:    LineNumberStart
+
+## With -g, a PROC gets S_GPROC32 and S_END around the S_LABEL32 of the
+## labels inside it, and its type is a procedure returning void.
+# RUN: llvm-readobj --codeview debug.obj | FileCheck %s --check-prefix=SYMS
+# SYMS:      GlobalProcSym {
+# SYMS-NEXT:   Kind: S_GPROC32 (0x1110)
+# SYMS:        CodeSize: 0x18
+# SYMS-NEXT:   DbgStart: 0x0
+# SYMS-NEXT:   DbgEnd: 0x18
+# SYMS-NEXT:   FunctionType: void () (0x1001)
+# SYMS-NEXT:   CodeOffset: Proc1+0x0
+# SYMS:        DisplayName: Proc1
+# SYMS:      LabelSym {
+# SYMS:        CodeOffset: Alt+0x0
+# SYMS:      ScopeEndSym {
+# SYMS:      LabelSym {
+# SYMS:        CodeOffset: Out+0x0
+# RUN: llvm-readobj --codeview debug.obj | FileCheck %s --check-prefix=TYPES
+# TYPES:      CodeViewTypes [
+# TYPES:        ArgList (0x1000) {
+# TYPES:          NumArgs: 0
+# TYPES:        Procedure (0x1001) {
+# TYPES-NEXT:     TypeLeafKind: LF_PROCEDURE (0x1008)
+# TYPES-NEXT:     ReturnType: void (0x3)
+# TYPES-NEXT:     CallingConvention: NearC (0x0)
+
+## Without -g there are no symbol records and no .debug$T.
+# RUN: llvm-readobj --codeview plain.obj | FileCheck %s --check-prefix=NOSYMS
+# NOSYMS-NOT: GlobalProcSym
+# NOSYMS-NOT: CodeViewTypes
+
+## An arithmetic variable substitutes as 8 hexadecimal digits.
+# RUN: echo '        AREA |.text|, CODE' > hex.asm
+# RUN: echo '        GBLA N' >> hex.asm
+# RUN: echo 'N       SETA 10' >> hex.asm
+# RUN: echo '|L.$N| ret' >> hex.asm
+# RUN: echo '        END' >> hex.asm
+# RUN: llvm-armasm64 -nologo hex.asm -o hex.obj
+# RUN: llvm-readobj --symbols hex.obj | FileCheck %s --check-prefix=HEX
+# HEX: Name: L.0000000A
+
+## A GET file must end with END.
+# RUN: echo '        AREA |.text|, CODE' > noend.inc
+# RUN: echo '        GET noend.inc' > noend.asm
+# RUN: echo '        END' >> noend.asm
+# RUN: not llvm-armasm64 -nologo noend.asm -o noend.obj 2>&1 | FileCheck %s --check-prefix=NOEND
+# NOEND: noend.inc(1) : error: unexpected end of file in an include file; it must end with END

@@ -1,4 +1,5 @@
-; Functions, data, macros, conditionals, loops and local labels.
+; Functions, data, macros, variables and local labels. Conditionals and
+; loops are in 11-if.asm and 12-while.asm.
 ; ARGS:
 ; ARGS: -g
 ; ARGS: -g -gh:SHA1
@@ -18,15 +19,7 @@ $lab    add     $reg, $reg, #$n
 add2    PROC
         ADDN    x0, 2
 again   ADDN    x1, 1
-        IF Count > 2
         mov     x2, #Count
-        ELSE
-        mov     x2, #0
-        ENDIF
-        WHILE Count > 0
-        nop
-Count   SETA    Count - 1
-        WEND
 1       subs    x3, x3, #1
         b.ne    %B1
         cbz     x3, %F2

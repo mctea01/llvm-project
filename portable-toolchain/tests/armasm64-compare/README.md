@@ -68,7 +68,11 @@ $b = "build-armasm\bin"
 - 沒寫 `ALIGN` 的 `AREA` 對齊 8 位元組。
 - 我們接受 `RN`、`DCI` 和巨集參數預設值（`$n=1`），armasm64 不接受，所以比對案例不使用它們。
 - armasm64 的 `GET` 不接受數字開頭的檔名。
-- `-g` 時 armasm64 還會寫 `S_GPROC32`、`S_END`、`S_LABEL32`、`S_LDATA32`、`S_GDATA32`，`-sourcelink` 時寫一筆 0x117E 記錄；這些我們還沒寫。`compare.py` 會把它們解出來放在報告裡。
+- armasm64 的 `GET` 檔必須以 `END` 結尾，否則是錯誤。
+- `$變數` 代換算術變數時寫成 8 位十六進位數字（例如 `0000000A`），SDK 的 `Temp.` 標籤就是這樣來的。
+- 匯出的標籤在 `PROC` 裡面才有函式型別；`PROC` 標籤只有 `-g` 時才有。
+- `-g` 時每個 `PROC` 寫 `S_GPROC32` 和 `S_END`，程式碼區段的其他標籤寫 `S_LABEL32`，其他區段的標籤寫 `S_LDATA32`，匯出的寫 `S_GDATA32`；`.debug$T` 有一個無參數、回傳 void 的程序型別（0x1001）。有 `DATA` 屬性的區段裡沒有匯出的標籤不寫記錄，這條規則還待比對確認。
+- `-sourcelink` 時 armasm64 寫一筆 0x117E 記錄，內容是指向 `.debug$T` 的型別索引；我們還沒寫。`compare.py` 會把 `.debug$T` 解出來放在報告裡。
 
 ## 和 Microsoft armasm64 比對
 
@@ -79,7 +83,7 @@ pwsh -File llvm-project\portable-toolchain\tests\armasm64-compare\compare.ps1
 腳本會用 `build-armasm\bin\llvm-armasm64.exe`（或 `-Llvm` 指定的），並用 vswhere 找 `armasm64.exe`（或 `-Ms` 指定的）。每個案例的每組選項都交給兩邊組譯，再讀回兩個目的檔比較：
 
 - 比的部分：區段名稱與 COMDAT 鍵、屬性、大小、內容位元組、重定位、外部與弱外部符號。區段順序、`@comp.id`、`@feat.00`、`.file` 和區域標籤不比。
-- CodeView 另外比：`S_COMPILE3` 的語言與機器、檔案雜湊種類、行號（換算成區段內的偏移後再比）。
+- CodeView 另外比：`S_COMPILE3` 的語言與機器、檔案雜湊種類、行號（換算成區段內的偏移後再比）、程序、標籤和資料符號記錄，以及 `.debug$T` 的型別記錄。
 
 結果：
 

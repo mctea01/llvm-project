@@ -3,3 +3,4 @@ VAL     EQU     42
         RET2
         ret
         MEND
+        END

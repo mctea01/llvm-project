@@ -239,6 +239,40 @@ def describe_record(c, sec, relocs, rkind, rec, pos):
                                                 printable)
 
 
+def describe_types(d):
+    """One line for each type record of a .debug$T section."""
+    out = []
+    o = 4
+    index = 0x1000
+    while o + 4 <= len(d):
+        reclen, kind = struct.unpack_from("<HH", d, o)
+        rec = d[o + 4:o + 2 + reclen]
+        line = None
+        try:
+            if kind == 0x1201:
+                (count,) = struct.unpack_from("<I", rec, 0)
+                args = struct.unpack_from("<%dI" % count, rec, 4)
+                line = "arglist (%s)" % ", ".join("0x%X" % a for a in args)
+            elif kind == 0x1008:
+                rv, cc, attr, nparm, arglist = struct.unpack_from(
+                    "<IBBHI", rec, 0)
+                line = ("procedure return=0x%X call=%d attr=0x%X params=%d "
+                        "arglist=0x%X" % (rv, cc, attr, nparm, arglist))
+        except struct.error:
+            pass
+        if line is None:
+            text = rec[:512].hex()
+            words = " ".join(text[k:k + 8] for k in range(0, len(text), 8))
+            printable = "".join(chr(b) if 32 <= b < 127 else "."
+                                for b in rec[:512])
+            line = "record 0x%04X len=%d %s |%s|" % (kind, len(rec), words,
+                                                    printable)
+        out.append("cv type 0x%X %s" % (index, line))
+        index += 1
+        o += 2 + reclen
+    return out
+
+
 def normalize_cv(c):
     """Read the CodeView records and line tables of all .debug$S sections."""
     out = []
@@ -304,6 +338,10 @@ def normalize_cv(c):
                                       linfo & 0xFFFFFF))
                     f += cbblock
             o = (end + 3) & ~3
+
+    for sec in c.sections:
+        if sec["name"] == ".debug$T" and len(sec["data"]) >= 4:
+            out.extend(describe_types(sec["data"]))
 
     def filename(fileid):
         if fileid not in checksums:
