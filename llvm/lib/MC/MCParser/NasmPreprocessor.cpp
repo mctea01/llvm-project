@@ -2315,8 +2315,16 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     }
     return true;
   }
-  if (D == "%line" || D == "%pragma" || D == "%use" || D == "%warning" ||
-      D == "%note")
+  if (D == "%pragma") {
+    // Pragmas go to the assembler as "[pragma ...]"; it handles the ones it
+    // knows and ignores the others, as NASM does.
+    if (isActive()) {
+      Out += "[pragma " + StringRef(join(Toks, 1)).trim().str() + "]\n";
+      LineMap.push_back(CurLoc);
+    }
+    return true;
+  }
+  if (D == "%line" || D == "%use" || D == "%warning" || D == "%note")
     return true;
   if (D == "%macro" || D == "%imacro" || D == "%rmacro" || D == "%irmacro" ||
       D == "%endmacro" || D == "%unmacro" || D == "%push" || D == "%pop" ||

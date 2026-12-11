@@ -46,6 +46,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/VersionTuple.h"
 #include "llvm/Support/raw_ostream.h"
 #include <ctime>
 #include <optional>
@@ -283,6 +284,8 @@ private:
   bool parseUtfFunction(std::string &Bytes);
   bool parseIlog2Function(StringRef Name, const MCExpr *&Res, SMLoc &EndLoc);
   bool parseFloatDirective();
+  bool parsePragma();
+  bool parseBuildVersion();
   void defineFloatMacros();
   void defineTimeMacros();
   bool parseWrt(const MCExpr *&Res, SMLoc &EndLoc);
@@ -943,6 +946,99 @@ bool NasmParser::parseIlog2Function(StringRef Name, const MCExpr *&Res,
   return false;
 }
 
+// "%pragma namespace directive ...": the output format pragmas this parser
+// knows; the others are ignored, as NASM ignores pragmas for other output
+// formats and tools.
+bool NasmParser::parsePragma() {
+  auto Skip = [&]() {
+    while (getTok().isNot(AsmToken::RBrac) &&
+           getTok().isNot(AsmToken::EndOfStatement))
+      Lex();
+    return endDirective();
+  };
+  if (getTok().isNot(AsmToken::Identifier))
+    return Skip();
+  std::string NS = getTok().getIdentifier().lower();
+  Lex();
+  if (getTok().isNot(AsmToken::Identifier))
+    return Skip();
+  std::string D = getTok().getIdentifier().lower();
+  if ((NS == "macho" || NS == "output") && Format == OF_MachO &&
+      D == "build_version") {
+    Lex();
+    if (parseBuildVersion())
+      return true;
+    return endDirective();
+  }
+  return Skip();
+}
+
+// Mach-O "build_version platform, major, minor[, update] [sdk_version major,
+// minor[, update]]": an LC_BUILD_VERSION load command.
+bool NasmParser::parseBuildVersion() {
+  if (getTok().isNot(AsmToken::Identifier))
+    return TokError("expected a platform name");
+  std::string P = getTok().getIdentifier().lower();
+  unsigned Platform = StringSwitch<unsigned>(P)
+                          .Case("macos", MachO::PLATFORM_MACOS)
+                          .Case("ios", MachO::PLATFORM_IOS)
+                          .Case("tvos", MachO::PLATFORM_TVOS)
+                          .Case("watchos", MachO::PLATFORM_WATCHOS)
+                          .Case("bridgeos", MachO::PLATFORM_BRIDGEOS)
+                          .Case("macCatalyst", MachO::PLATFORM_MACCATALYST)
+                          .Case("maccatalyst", MachO::PLATFORM_MACCATALYST)
+                          .Case("iossimulator", MachO::PLATFORM_IOSSIMULATOR)
+                          .Case("tvossimulator", MachO::PLATFORM_TVOSSIMULATOR)
+                          .Case("watchossimulator",
+                                MachO::PLATFORM_WATCHOSSIMULATOR)
+                          .Case("driverkit", MachO::PLATFORM_DRIVERKIT)
+                          .Default(0);
+  if (!Platform)
+    return TokError("unknown platform `" + getTok().getIdentifier() + "'");
+  Lex();
+  auto ParseVersion = [&](unsigned (&V)[3], bool &Ok) -> bool {
+    for (unsigned I = 0; I != 3; ++I) {
+      if (getTok().isNot(AsmToken::Comma)) {
+        if (I < 2)
+          return TokError("malformed version number");
+        break;
+      }
+      Lex();
+      if (getTok().isNot(AsmToken::Integer))
+        return TokError("malformed version number");
+      V[I] = getTok().getIntVal();
+      Lex();
+    }
+    Ok = true;
+    return false;
+  };
+  unsigned Min[3] = {0, 0, 0}, Sdk[3] = {0, 0, 0};
+  bool Ok = false, HasSdk = false;
+  if (ParseVersion(Min, Ok))
+    return true;
+  if (getTok().is(AsmToken::Identifier) &&
+      getTok().getIdentifier().equals_insensitive("sdk_version")) {
+    Lex();
+    // The SDK version starts without a comma.
+    if (getTok().isNot(AsmToken::Integer))
+      return TokError("malformed version number");
+    Sdk[0] = getTok().getIntVal();
+    Lex();
+    for (unsigned I = 1; I != 3 && getTok().is(AsmToken::Comma); ++I) {
+      Lex();
+      if (getTok().isNot(AsmToken::Integer))
+        return TokError("malformed version number");
+      Sdk[I] = getTok().getIntVal();
+      Lex();
+    }
+    HasSdk = true;
+  }
+  Out.emitBuildVersion(Platform, Min[0], Min[1], Min[2],
+                       HasSdk ? VersionTuple(Sdk[0], Sdk[1], Sdk[2])
+                              : VersionTuple());
+  return false;
+}
+
 // FLOAT DAZ/NODAZ/NEAR/UP/DOWN/ZERO/DEFAULT.
 bool NasmParser::parseFloatDirective() {
   while (getTok().is(AsmToken::Identifier)) {
@@ -1272,6 +1368,9 @@ void NasmParser::definePredefinedMacros() {
   PP.define("__NASM_VER__", "\"3.02\"");
   defineFloatMacros();
   defineTimeMacros();
+  // There is no listing file, so no listing options are active.
+  PP.define("__LIST_OPTIONS__", "''");
+  PP.define("__LIST_OPTIONS_DEFAULT__", "''");
   PP.define("__PASS__", "2");
   PP.define("__LLVM_NASM__", "1");
   // %ifdirective, %ifusable, %ifusing and %ifdef on functions work.
@@ -1446,6 +1545,12 @@ bool NasmParser::parseStatementBody() {
     Lex();
     return parseDirective(L, Loc);
   }
+  if (L == "build_version" && Format == OF_MachO) {
+    Lex();
+    if (parseBuildVersion())
+      return true;
+    return endDirective();
+  }
   return parseInstructionStatement();
 }
 
@@ -1575,6 +1680,8 @@ bool NasmParser::parseBracketDirective() {
   SMLoc Loc = getTok().getLoc();
   Lex();
   Bracketed = true;
+  if (L == "pragma")
+    return parsePragma();
   if (L == "dollarhex") {
     // Switch the lexer now, before the next line is read.
     std::string V = getTok().is(AsmToken::Identifier)
