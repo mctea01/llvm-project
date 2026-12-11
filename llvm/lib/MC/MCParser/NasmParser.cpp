@@ -152,6 +152,41 @@ class NasmParser : public MCAsmParser {
   std::string LocalBase;
 
   enum ObjFormat { OF_COFF, OF_ELF, OF_MachO, OF_Other } Format = OF_Other;
+  // The -f name given to the driver, for __OUTPUT_FORMAT__.
+  std::string OutputFormat;
+  // Where -E writes the preprocessed text; empty for standard output.
+  std::string PPOutputPath;
+
+  // Flat binary output (-f bin, ith and srec). The source is assembled into
+  // an ELF64 object whose ".nasm.bin" section describes the bin sections,
+  // the origin and the map request; the llvm-nasm driver lays the sections
+  // out and applies the relocations.
+  bool BinMode = false;
+  enum BinFlags {
+    BF_Start = 1,
+    BF_VStart = 2,
+    BF_Align = 4,
+    BF_VAlign = 8,
+    BF_Follows = 16,
+    BF_VFollows = 32,
+    BF_TypeDefined = 64,
+    BF_Progbits = 128,
+    BF_Nobits = 256,
+  };
+  struct BinSection {
+    std::string Name;
+    MCSection *Sec = nullptr;
+    unsigned Flags = 0;
+    uint64_t Start = 0, VStart = 0, Align = 0, VAlign = 0;
+    std::string Follows, VFollows;
+  };
+  std::vector<BinSection> BinSections;
+  StringMap<unsigned> BinSectionIndex;
+  unsigned CurBinSection = 0;
+  std::optional<uint64_t> BinOrigin;
+  std::vector<std::string> BinMaps;
+  std::vector<std::string> BinExterns;
+  bool SectAlignUpdates = true;
 
   // ABSOLUTE and STRUC state: labels become constants and RES* advances the
   // counter instead of emitting bytes.
@@ -316,6 +351,11 @@ private:
   bool parseSection(SMLoc Loc);
   bool switchToCOFFSection(StringRef Name, SMLoc Loc);
   bool switchToELFSection(StringRef Name, SMLoc Loc);
+  bool switchToBinSection(StringRef Name, SMLoc Loc);
+  BinSection &getBinSection(StringRef Name);
+  std::string readRawWord();
+  void binSectAlign(uint64_t A);
+  void emitBinDescription();
   bool switchToMachOSection(StringRef Name, StringRef SecName, SMLoc Loc);
   void enterSection(MCSection *Sec, std::optional<uint64_t> AlignV,
                     uint64_t DefaultAlign);
@@ -368,6 +408,27 @@ NasmParser::~NasmParser() {
 bool NasmParser::addCommandLineOption(StringRef Option) {
   if (Option == "-E") {
     PreprocessOnly = true;
+    return false;
+  }
+  // "--before=LINE": a source line read before the input, as nasm --before.
+  if (Option.consume_front("--before=")) {
+    PP.addPrelude(Option.str() + "\n");
+    return false;
+  }
+  if (Option.consume_front("--preprocess-output=")) {
+    PreprocessOnly = true;
+    PPOutputPath = Option.str();
+    return false;
+  }
+  // "--format=NAME": the -f name. bin, ith and srec select flat binary
+  // output, which needs an ELF64 x86-64 object to assemble into.
+  if (Option.consume_front("--format=")) {
+    OutputFormat = Option.lower();
+    BinMode = OutputFormat == "bin" || OutputFormat == "ith" ||
+              OutputFormat == "srec";
+    if (BinMode &&
+        (Format != OF_ELF || !getContext().getTargetTriple().isArch64Bit()))
+      return true;
     return false;
   }
   if (Option.consume_front("-D")) {
@@ -1443,6 +1504,10 @@ void NasmParser::definePredefinedMacros() {
     Bits = 64;
   if (TT.getEnvironment() == Triple::CODE16)
     Bits = 16;
+  if (!OutputFormat.empty())
+    Fmt = OutputFormat;
+  if (BinMode)
+    Bits = 16;
   if (Yasm && !YasmObjFmt.empty())
     Fmt = YasmObjFmt;
   PP.define("__OUTPUT_FORMAT__", Fmt);
@@ -1491,7 +1556,47 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   // Keep assembling after preprocessor errors to report more of them.
   bool PPFailed = PP.run(SrcMgr.getMainFileID(), Text, LineMap);
   if (PreprocessOnly) {
-    outs() << Text;
+    // The incbin files are dependencies too (nasm -M lists them, yasm -M
+    // does not), so load them as the assembler would.
+    SmallVector<StringRef, 64> Lines;
+    if (!Yasm)
+      StringRef(Text).split(Lines, '\n');
+    for (StringRef L : Lines) {
+      L = L.ltrim();
+      if (L.size() < 7 || !L.take_front(6).equals_insensitive("incbin") ||
+          !isSpace(L[6]))
+        continue;
+      L = L.drop_front(6).ltrim();
+      if (L.empty() || (L[0] != '"' && L[0] != '\'' && L[0] != '`'))
+        continue;
+      size_t End = L.find(L[0], 1);
+      if (End == StringRef::npos)
+        continue;
+      StringRef File = L.slice(1, End);
+      SmallVector<std::string, 4> Candidates{File.str()};
+      for (const std::string &Dir : SrcMgr.getIncludeDirs()) {
+        SmallString<256> P(Dir);
+        sys::path::append(P, File);
+        Candidates.push_back(std::string(P));
+      }
+      for (const std::string &C : Candidates)
+        if (auto Buf = MemoryBuffer::getFile(C, /*IsText=*/false)) {
+          SrcMgr.AddNewSourceBuffer(std::move(*Buf), SMLoc());
+          break;
+        }
+    }
+    if (PPOutputPath.empty() || PPOutputPath == "-") {
+      outs() << Text;
+      return PPFailed;
+    }
+    std::error_code EC;
+    raw_fd_ostream OS(PPOutputPath, EC, sys::fs::OF_Text);
+    if (EC) {
+      errs() << "error: unable to open output file `" << PPOutputPath
+             << "': " << EC.message() << "\n";
+      return true;
+    }
+    OS << Text;
     return PPFailed;
   }
   StringRef MainName =
@@ -1510,9 +1615,17 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
     } else {
       Out.initSections(getTargetParser().getSTI());
     }
+    // Flat binary output starts in the ".text" section.
+    if (BinMode)
+      getBinSection(".text").Sec = Out.getCurrentSectionOnly();
   }
 
-  Lex();
+  // Flat binary output starts in 16-bit mode; the target's .code16 reads
+  // the first token as the end of its statement would.
+  if (BinMode)
+    getTargetParser().parseDirective(AsmToken(AsmToken::Identifier, ".code16"));
+  else
+    Lex();
   HadError = PPFailed;
   getTargetParser().onBeginOfFile();
 
@@ -1540,6 +1653,8 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   if (!HadError && !NoFinalize) {
     if (auto *TS = Out.getTargetStreamer())
       TS->emitConstantPools();
+    if (BinMode)
+      emitBinDescription();
     // Layout diagnostics (fixup ranges and the like) point into the
     // preprocessed text too; send them through the line map while finishing.
     MCContext &C = getContext();
@@ -1974,6 +2089,16 @@ bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {
       return true;
     return endDirective();
   }
+  if (L == "map" && BinMode) {
+    const char *B = getTok().getLoc().getPointer();
+    while (!isEndOfDirective())
+      Lex();
+    StringRef Args = StringRef(B, getTok().getLoc().getPointer() - B).trim();
+    if (Bracketed)
+      Args = Args.rtrim("]").rtrim();
+    BinMaps.push_back(Args.str());
+    return endDirective();
+  }
   if (L == "cpu" || L == "warning" || L == "list" || L == "map" ||
       L == "group" || L == "required" || L == "uppercase") {
     while (!isEndOfDirective() && getTok().isNot(AsmToken::EndOfStatement))
@@ -1984,7 +2109,10 @@ bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {
     return parseAlign(L == "alignb", Loc);
   if (L == "sectalign") {
     if (getTok().is(AsmToken::Identifier)) {
-      Lex(); // "on" or "off".
+      std::string V = getTok().getIdentifier().lower();
+      if (V == "on" || V == "off")
+        SectAlignUpdates = V == "on";
+      Lex();
       return endDirective();
     }
     int64_t A;
@@ -1994,11 +2122,22 @@ bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {
       return Error(Loc, "`sectalign' requires a power of two");
     if (!InAbsolute && !checkForValidSection())
       getStreamer().getCurrentSectionOnly()->ensureMinAlignment(Align(A));
+    if (!InAbsolute)
+      binSectAlign(A);
     return endDirective();
   }
-  if (L == "org")
-    return Error(Loc, "`org' is only supported in the flat binary output "
-                      "format");
+  if (L == "org") {
+    if (!BinMode)
+      return Error(Loc, "`org' is only supported in the flat binary output "
+                        "format");
+    int64_t V;
+    if (parseAbsoluteExpression(V))
+      return true;
+    if (BinOrigin && *BinOrigin != uint64_t(V))
+      return Error(Loc, "program origin redefined");
+    BinOrigin = V;
+    return endDirective();
+  }
   if (L == "absolute")
     return parseAbsolute(Loc);
   if (L == "struc")
@@ -2345,6 +2484,10 @@ bool NasmParser::parseIncbin(SMLoc Loc) {
     if (Count >= 0)
       Bytes = Bytes.take_front(Count);
     Out.emitBytes(Bytes);
+    // Keep the file in the source manager so that the driver can list it
+    // among the dependencies (as nasm does; yasm leaves it out).
+    if (!Yasm)
+      SrcMgr.AddNewSourceBuffer(std::move(*Buf), SMLoc());
     return false;
   }
   return Error(Loc, "unable to open `incbin' file `" + File + "'");
@@ -2405,6 +2548,8 @@ bool NasmParser::parseSection(SMLoc Loc) {
     return TokError("expected section name");
   }
   InAbsolute = false;
+  if (BinMode)
+    return switchToBinSection(Name, Loc);
   if (Format == OF_MachO && getTok().is(AsmToken::Comma)) {
     Lex();
     StringRef Sec;
@@ -2422,6 +2567,192 @@ bool NasmParser::parseSection(SMLoc Loc) {
   default:
     return Error(Loc, "sections are not supported for this output format");
   }
+}
+
+NasmParser::BinSection &NasmParser::getBinSection(StringRef Name) {
+  auto [It, New] = BinSectionIndex.try_emplace(Name, BinSections.size());
+  if (New) {
+    BinSection S;
+    S.Name = Name.str();
+    if (Name == ".text" || Name == ".data")
+      S.Flags |= BF_TypeDefined | BF_Progbits;
+    else if (Name == ".bss")
+      S.Flags |= BF_TypeDefined | BF_Nobits;
+    BinSections.push_back(S);
+  }
+  return BinSections[It->second];
+}
+
+/// Read the source text up to the next blank (or the end of the directive),
+/// as NASM reads a section name or an attribute it does not know.
+std::string NasmParser::readRawWord() {
+  const char *Begin = getTok().getLoc().getPointer();
+  const char *End = getTok().getEndLoc().getPointer();
+  Lex();
+  while (!isEndOfDirective() && getTok().getLoc().getPointer() == End) {
+    End = getTok().getEndLoc().getPointer();
+    Lex();
+  }
+  return std::string(Begin, End);
+}
+
+void NasmParser::binSectAlign(uint64_t A) {
+  if (!BinMode || BinSections.empty())
+    return;
+  BinSection &S = BinSections[CurBinSection];
+  if (A > S.Align)
+    S.Align = A;
+  S.Flags |= BF_Align;
+}
+
+// The attributes of NASM's bin format, with its rules and messages.
+bool NasmParser::switchToBinSection(StringRef Name, SMLoc Loc) {
+  BinSection *S = &getBinSection(Name);
+  while (!isEndOfDirective()) {
+    SMLoc ALoc = getTok().getLoc();
+    std::string A = getTok().is(AsmToken::Identifier)
+                        ? getTok().getIdentifier().lower()
+                        : std::string();
+    bool HasValue = Lexer.peekTok().is(AsmToken::Equal) &&
+                    getTok().getEndLoc() == Lexer.peekTok().getLoc();
+    if ((A == "nobits" || A == "progbits") && !HasValue) {
+      Lex();
+      bool Nobits = A == "nobits";
+      if ((S->Flags & BF_TypeDefined) &&
+          (S->Flags & (Nobits ? BF_Progbits : BF_Nobits)))
+        Error(ALoc, Nobits ? "attempt to change section type from progbits "
+                             "to nobits"
+                           : "attempt to change section type from nobits "
+                             "to progbits");
+      else
+        S->Flags |= BF_TypeDefined | (Nobits ? BF_Nobits : BF_Progbits);
+      continue;
+    }
+    if (HasValue && (A == "follows" || A == "vfollows")) {
+      Lex();
+      Lex();
+      bool V = A == "vfollows";
+      if (isEndOfDirective()) {
+        Error(ALoc, "expecting section name for `" + A + "' attribute");
+        continue;
+      }
+      std::string Target = readRawWord();
+      if (V && (S->Flags & BF_VStart)) {
+        Error(ALoc, "cannot combine `vstart' and `vfollows' section "
+                    "attributes");
+        continue;
+      }
+      if (!V && (S->Flags & BF_Start))
+        Error(ALoc, "cannot combine `start' and `follows' section attributes");
+      (V ? S->VFollows : S->Follows) = Target;
+      S->Flags |= V ? BF_VFollows : BF_Follows;
+      continue;
+    }
+    if (HasValue &&
+        (A == "start" || A == "vstart" || A == "align" || A == "valign")) {
+      Lex();
+      Lex();
+      if (isEndOfDirective()) {
+        Warning(ALoc, "No value given to attribute in `section' directive");
+        continue;
+      }
+      int64_t SV;
+      if (parseAbsoluteExpression(SV))
+        return true;
+      uint64_t Value = SV;
+      if (A == "align" || A == "valign") {
+        bool V = A == "valign";
+        unsigned AF = V ? BF_VAlign : BF_Align;
+        uint64_t &Cur = V ? S->VAlign : S->Align;
+        if (!Value || (Value & (Value - 1))) {
+          Error(ALoc, "argument to `" + A + "' is not a power of two");
+          continue;
+        }
+        if ((S->Flags & AF) && Value < Cur)
+          Value = Cur;
+        if (!V && (S->Flags & BF_Start) && (S->Start & (Value - 1)))
+          Error(ALoc, "`align' value conflicts with section start address");
+        else if (V && (S->Flags & BF_VStart) && (S->VStart & (Value - 1)))
+          Error(ALoc, "`valign' value conflicts with `vstart' address");
+        else {
+          Cur = Value;
+          S->Flags |= AF;
+        }
+        continue;
+      }
+      if (A == "start") {
+        if (S->Flags & BF_Follows)
+          Error(ALoc,
+                "cannot combine `start' and `follows' section attributes");
+        else if ((S->Flags & BF_Start) && Value != S->Start)
+          Error(ALoc, "section start address redefined");
+        else {
+          S->Start = Value;
+          S->Flags |= BF_Start;
+          if (S->Flags & BF_Align) {
+            if (S->Start & (S->Align - 1))
+              Error(ALoc, "`start' address conflicts with section alignment");
+            S->Flags &= ~BF_Align;
+          }
+        }
+        continue;
+      }
+      // vstart
+      if (S->Flags & BF_VFollows)
+        Error(ALoc, "cannot combine `vstart' and `vfollows' section "
+                    "attributes");
+      else if ((S->Flags & BF_VStart) && Value != S->VStart)
+        Error(ALoc, "section virtual start address (vstart) redefined");
+      else {
+        S->VStart = Value;
+        S->Flags |= BF_VStart;
+        if (S->Flags & BF_VAlign) {
+          if (S->VStart & (S->VAlign - 1))
+            Error(ALoc, "`vstart' address conflicts with `valign' value");
+          S->Flags &= ~BF_VAlign;
+        }
+      }
+      continue;
+    }
+    std::string Word = readRawWord();
+    Warning(ALoc, "ignoring unknown section attribute: \"" + Word + "\"");
+  }
+  if (endDirective())
+    return true;
+  if (!(S->Flags & BF_TypeDefined))
+    S->Flags |= BF_TypeDefined | BF_Progbits;
+  if (!S->Sec) {
+    bool Nobits = S->Flags & BF_Nobits;
+    S->Sec = getContext().getELFSection(
+        S->Name, Nobits ? ELF::SHT_NOBITS : ELF::SHT_PROGBITS,
+        ELF::SHF_ALLOC | ELF::SHF_WRITE | (Nobits ? 0 : ELF::SHF_EXECINSTR));
+  }
+  CurBinSection = BinSectionIndex[S->Name];
+  getStreamer().switchSection(S->Sec);
+  return false;
+}
+
+// One line per item, fields separated by tabs:
+//   org VALUE
+//   section NAME FLAGS START VSTART ALIGN VALIGN FOLLOWS VFOLLOWS
+//   map ARGS
+//   extern NAME
+void NasmParser::emitBinDescription() {
+  std::string D;
+  raw_string_ostream OS(D);
+  if (BinOrigin)
+    OS << "org\t" << *BinOrigin << '\n';
+  for (const BinSection &S : BinSections)
+    OS << "section\t" << S.Name << '\t' << S.Flags << '\t' << S.Start << '\t'
+       << S.VStart << '\t' << S.Align << '\t' << S.VAlign << '\t' << S.Follows
+       << '\t' << S.VFollows << '\n';
+  for (const std::string &M : BinMaps)
+    OS << "map\t" << M << '\n';
+  for (const std::string &E : BinExterns)
+    OS << "extern\t" << E << '\n';
+  Out.switchSection(
+      getContext().getELFSection(".nasm.bin", ELF::SHT_PROGBITS, 0));
+  Out.emitBytes(D);
 }
 
 bool NasmParser::switchToCOFFSection(StringRef Name, SMLoc Loc) {
@@ -2661,6 +2992,8 @@ bool NasmParser::parseGlobal(StringRef Kind) {
     SMLoc NameLoc = getTok().getLoc();
     Lex();
     MCSymbol *Sym = getContext().getOrCreateSymbol(qualify(Name));
+    if (BinMode && Kind == "extern")
+      BinExterns.push_back(Sym->getName().str());
     if (Kind == "global" && !Out.emitSymbolAttribute(Sym, MCSA_Global))
       return Error(NameLoc, "unable to make `" + Name + "' global");
     if (getTok().is(AsmToken::Colon)) {
@@ -2724,6 +3057,8 @@ bool NasmParser::parseGlobal(StringRef Kind) {
 }
 
 bool NasmParser::parseCommon() {
+  if (BinMode)
+    return TokError("binary output format does not support common variables");
   if (getTok().isNot(AsmToken::Identifier))
     return TokError("expected symbol name");
   MCSymbol *Sym =
@@ -2803,6 +3138,8 @@ bool NasmParser::parseAlign(bool IsAlignB, SMLoc Loc) {
     AbsCounter = alignTo(AbsCounter, A);
     return false;
   }
+  if (SectAlignUpdates)
+    binSectAlign(A);
   if (checkForValidSection())
     return true;
   if (getStreamer().getCurrentSectionOnly()->isBssSection())

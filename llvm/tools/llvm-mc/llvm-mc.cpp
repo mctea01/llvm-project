@@ -220,6 +220,13 @@ static cl::opt<std::string> NasmYasm(
              "and Win64 SEH directives. The value is the yasm -f name"),
     cl::cat(MCCategory));
 
+static cl::opt<std::string> NasmFormat(
+    "nasm-format", cl::value_desc("format"),
+    cl::desc("With --nasm, the nasm -f name for __OUTPUT_FORMAT__; bin, ith "
+             "and srec need an x86_64 ELF triple and describe the flat "
+             "binary sections for llvm-nasm in a .nasm.bin section"),
+    cl::cat(MCCategory));
+
 static cl::opt<bool> NasmPreprocessOnly(
     "nasm-preprocess-only",
     cl::desc("With --nasm, print the preprocessed source and stop"),
@@ -405,6 +412,12 @@ static int AssembleInput(const char *ProgName, const Target *TheTarget,
       Parser->addCommandLineOption("-U" + U);
     if (NasmPreprocessOnly)
       Parser->addCommandLineOption("-E");
+    if (!NasmFormat.empty() &&
+        Parser->addCommandLineOption("--format=" + NasmFormat)) {
+      WithColor::error(errs(), ProgName) << "output format '" << NasmFormat
+                                         << "' needs an x86_64 ELF target\n";
+      return 1;
+    }
     if (NasmYasm.getNumOccurrences())
       Parser->addCommandLineOption(NasmYasm.empty() ? "--yasm"
                                                     : "--yasm=" + NasmYasm);

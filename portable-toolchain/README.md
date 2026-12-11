@@ -32,6 +32,16 @@ post-install 會在 `bin` 以 hardlink 建立上述 MSVC 名稱，全部指向 `
 
 參數（Windows 上為原始命令列）、標準輸入輸出與結束碼都原封不動傳遞。Microsoft 原版工具不隨工具鏈散布。
 
+## NASM / YASM 工具
+
+| 名稱 | 實作 | 說明 |
+|---|---|---|
+| `nasm` | `llvm-nasm`（新） | NASM 3.02 命令列：`-f bin/ith/srec/elf32/elf64/elfx32/win32/win64/macho32/macho64`（含 `elf`、`win`、`macho` 別名）、`-o`、`-D`/`-U`/`-I`/`-P`、`--before`/`--pragma`/`--bits`、`-E`、`-M`/`-MF`/`-MD`/`-MT`/`-MQ`/`-MP`/`-MW`、`-X gnu/vc`、`-s`、`-Z`、`-@` 回應檔、`NASMENV`；預設輸出檔名與錯誤訊息比照原版。`-f bin`/`ith`/`srec` 依 NASM 的規則排列 section（`org`、`start=`、`vstart=`、`align=`、`valign=`、`follows=`、`vfollows=`、`section.NAME.start`）並寫出 `[map]` 檔，輸出與 NASM 3.02 位元組一致。`aout`、`coff`、`obj`、`as86`、`ieee`、`dbg` 不支援；`-l`、`-g`、`-F` 警告後忽略 |
+| `yasm` | `llvm-nasm`（以 yasm 名稱執行） | YASM 1.3.0 命令列：`-f`（含 `x64`）、`-m amd64/x32`、`-p nasm/gas`、`-r nasm/raw`（`-p gas` 時另有 `cpp`，呼叫 PATH 上的 `cpp` 或同目錄的 `clang`）、`-e`、`-M`、`-w`、`-E`；預先定義 `__YASM_*__` 巨集，win64 接受 `[proc_frame]` 等 SEH 指令與 yasm 的 win64 巨集。`-r raw` 仍會做 NASM 前置處理；`-p tasm`、`-f dosexe/rdf/xdf` 不支援 |
+| `ndisasm` | `llvm-ndisasm`（新） | NDISASM 相容的反組譯器：`-b 16/32/64`、`-u`、`-o`、`-e`、`-s`、`-k`、`-a`/`-i`、`-p`、`-r` |
+
+post-install 以一般 hardlink 建立 `nasm.exe`、`yasm.exe`、`ndisasm.exe`。`llvm-nasm` 依自己的名稱（結尾為 `yasm`）切換成 YASM 命令列；測試或其他名稱可在第一個參數用 `--yasm-cli`。
+
 ## 使用流程（Windows）
 
 以 PowerShell 7、x64 主機和 `D:\Toolchain` 為例。在 `D:\source` 執行下列命令。先將本次更新的三個檔案放回原分支的 `llvm-project\portable-toolchain`，保留原有的 `runtimes_targets.cmake`、`post-install.ps1` 及其他腳本。以下指令假設已有可執行的 clang-cl、lld-link、llvm-rc、llvm-mt、Ninja、CMake 和原專案的第三方依賴。

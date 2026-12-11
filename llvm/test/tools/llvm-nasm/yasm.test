@@ -1,0 +1,73 @@
+## The yasm command line: llvm-nasm run as yasm (or with --yasm-cli first)
+## takes YASM 1.3.0's options. The expected output is that of yasm 1.3.0.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## -f elf is 32-bit unless -m amd64 asks for 64-bit; -f x64 is win64.
+# RUN: llvm-nasm --yasm-cli -f elf y32.asm
+# RUN: llvm-readobj --file-headers y32.o | FileCheck %s --check-prefix=ELF32
+# ELF32: Format: elf32-i386
+# RUN: llvm-nasm --yasm-cli -f elf -m amd64 y64.asm
+# RUN: llvm-readobj --file-headers y64.o | FileCheck %s --check-prefix=ELF64
+# ELF64: Format: elf64-x86-64
+# RUN: llvm-nasm --yasm-cli -f x64 y64.asm
+# RUN: llvm-readobj --file-headers y64.obj | FileCheck %s --check-prefix=X64
+# X64: Format: COFF-x86-64
+# RUN: llvm-nasm --yasm-cli -f bin -o flat.bin flat.asm
+# RUN: od -An -tx1 flat.bin | FileCheck %s --check-prefix=BIN
+# BIN: b8 03 01 78
+
+## __YASM_OBJFMT__ keeps the name given with -f.
+# RUN: llvm-nasm --yasm-cli -f x64 objfmt.asm -o objfmt.obj
+# RUN: llvm-objdump -s -j .data objfmt.obj | FileCheck %s --check-prefix=OBJFMT
+# OBJFMT: 78363478 3634 x64x64
+
+## -p gas takes GNU as syntax.
+# RUN: llvm-nasm --yasm-cli -p gas -f elf64 gas.s -o gas.o
+# RUN: llvm-objdump -d gas.o | FileCheck %s --check-prefix=GAS
+# GAS: b8 01 00 00 00 movl $0x1, %eax
+
+## Dependencies: yasm lists no incbin files.
+# RUN: llvm-nasm --yasm-cli -M deps.asm | FileCheck %s --check-prefix=DEP --match-full-lines
+# DEP: deps: deps.asm y32.asm
+
+## Bad command lines.
+# RUN: not llvm-nasm --yasm-cli -f foo flat.asm 2>&1 | FileCheck %s --check-prefix=BADFMT
+# BADFMT: yasm: FATAL: unrecognized object format `foo'
+# RUN: not llvm-nasm --yasm-cli 2>&1 | FileCheck %s --check-prefix=NOINPUT
+# NOINPUT: yasm: No input files specified
+# RUN: not llvm-nasm --yasm-cli -r cpp flat.asm 2>&1 | FileCheck %s --check-prefix=CPP
+# CPP: yasm: FATAL: `cpp' is not a valid preprocessor for parser `nasm'
+# RUN: not llvm-nasm --yasm-cli -m arm flat.asm 2>&1 | FileCheck %s --check-prefix=MACHINE
+# MACHINE: yasm: FATAL: `arm' is not a valid machine for architecture `x86'
+# RUN: llvm-nasm --yasm-cli -q -f bin flat.asm -o q.bin 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+# UNKNOWN: yasm: warning: unrecognized option `-q'
+# RUN: llvm-nasm --yasm-cli -f bin y32.asm flat.asm -o two.bin 2>&1 | FileCheck %s --check-prefix=TWO
+# TWO: yasm: warning: can open only one input file, only the last file will be processed
+# RUN: llvm-nasm --yasm-cli --version | FileCheck %s --check-prefix=VERSION
+# VERSION: yasm 1.3.0
+
+#--- y32.asm
+mov eax, 1
+#--- y64.asm
+bits 64
+mov rax, [rel x]
+x: dq 0
+#--- flat.asm
+org 0x100
+mov ax, msg
+msg: db "x"
+#--- objfmt.asm
+section .data
+%ifidn __YASM_OBJFMT__, x64
+db "x64"
+%endif
+%ifidn __OUTPUT_FORMAT__, x64
+db "x64"
+%endif
+#--- gas.s
+.text
+movl $1, %eax
+#--- deps.asm
+%include "y32.asm"
+incbin "flat.asm"
