@@ -4,7 +4,7 @@
 ; RUN: llvm-objdump -d -j .t64 %t | FileCheck --check-prefix=B64 %s
 ; RUN: not llvm-mc --nasm -triple x86_64-pc-linux-gnu -filetype=obj --nasm-define=ERR -o /dev/null %s 2>&1 | FileCheck %s --check-prefix=ERR --implicit-check-not=error:
 ; Far jumps and calls: "jmp seg:off" and "jmp far [mem]". The bytes match
-; NASM 2.16.01 and 3.02.
+; NASM 3.02 (and NASM 2.16.01, except where noted).
 
 section .t16 progbits exec
 bits 16
@@ -35,6 +35,13 @@ bits 32
 ; B32: 66 ff 18
   o16 jmp far [eax]
 ; B32: 66 ff 28
+; NASM 3 also takes FAR with seg:off (NASM 2.16 rejects it).
+  jmp far 0x10:0x20
+; B32: ea 20 00 00 00 10 00
+  call far 0x10:0x20
+; B32: 9a 20 00 00 00 10 00
+  jmp far word 0x10:0x20
+; B32: 66 ea 20 00 10 00
 
 section .t64 progbits exec
 bits 64
@@ -57,8 +64,6 @@ bits 32
   jmp far lbl
 ; ERR: far-branch.asm:[[#@LINE-1]]:{{[0-9]+}}: error: output format does not support segment base references
 lbl:
-  jmp far 0x10:0x20
-; ERR: far-branch.asm:[[#@LINE-1]]:{{[0-9]+}}: error: mismatch in operand sizes
   jmp far qword [eax]
 ; ERR: far-branch.asm:[[#@LINE-1]]:{{[0-9]+}}: error: instruction not supported in 32-bit mode
   nop far

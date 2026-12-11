@@ -3778,9 +3778,8 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       return true;
     if (is64BitMode())
       return Error(Start, "instruction not supported in 64-bit mode");
-    // NASM has no "jmp far seg:off"; the segment already makes it far.
-    if (NasmFarSize >= 0)
-      return Error(Start, "mismatch in operand sizes");
+    // NASM 3 also takes "jmp far seg:off" (NASM 2 rejected it); FAR adds
+    // nothing, since the segment already makes the branch far.
     if (Size && Size != 16 && Size != 32)
       return Error(Start, "invalid operand sizes for instruction");
     NasmFarSize = Size;
