@@ -1,0 +1,52 @@
+## SIMD registers with an arrangement, RN names in any register operand, and
+## EQU constants. None of them may become a :lo12: symbol reference.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo %S/Inputs/operands.asm -o operands.obj
+# RUN: llvm-objdump -d operands.obj | FileCheck %s
+# RUN: llvm-readobj -r operands.obj | FileCheck %s --check-prefix=NORELOC
+# CHECK:      add v0.4s, v1.4s, v2.4s
+# CHECK-NEXT: add v4.2d, v5.2d, v6.2d
+# CHECK-NEXT: adds x0, x1, x2
+# CHECK-NEXT: add x0, x1, x5
+# CHECK-NEXT: ldr x0, [x1, x5]
+# CHECK-NEXT: add x0, x1, #0x10
+# CHECK-NEXT: ldr x0, [x1, #0x10]
+# NORELOC-NOT: IMAGE_REL
+
+## Architecture extensions, SVE included, are all available.
+# RUN: llvm-armasm64 -nologo %S/Inputs/extensions.asm -o extensions.obj
+# RUN: llvm-objdump -d --mattr=+all extensions.obj | FileCheck %s --check-prefix=EXT
+# EXT:      casal x0, x1, [x2]
+# EXT-NEXT: ldadd w0, w1, [x2]
+# EXT-NEXT: crc32b w0, w1, w2
+# EXT-NEXT: aese v0.16b, v1.16b
+# EXT-NEXT: sha256h q0, q1, v2.4s
+# EXT-NEXT: sdot v0.4s, v1.16b, v2.16b
+# EXT-NEXT: fmla v0.8h, v1.8h, v2.8h
+# EXT-NEXT: ldapr x0, [x1]
+# EXT-NEXT: add z0.s, z1.s, z2.s
+
+# RUN: llvm-armasm64 -nologo %S/Inputs/wrap.asm -o wrap.obj
+# RUN: llvm-objdump -s -j .data wrap.obj | FileCheck %s --check-prefix=WRAP
+# WRAP: 0000 00000000 00000080 00000000 00000080
+# WRAP: 0010 00000000 00000080 00000000 00000000
+
+## COFF sections align to at most 8192 bytes.
+# RUN: not llvm-armasm64 -nologo %S/Inputs/limits.asm -o limits.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LIMITS -DFILE=%S/Inputs/limits.asm
+# LIMITS: [[FILE]](1) : error: AREA ALIGN must be between 0 and 13
+# LIMITS: [[FILE]](2) : error: ALIGN value must be at most 8192
+
+## armasm64 rejects a constant that is used before its EQU.
+# RUN: not llvm-armasm64 -nologo %S/Inputs/forward.asm -o forward.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=FORWARD -DFILE=%S/Inputs/forward.asm
+# FORWARD: [[FILE]](2) : error: 'OFF' is used before its EQU definition
+# FORWARD: [[FILE]](3) : error: 'OFF' is used before its EQU definition
+# FORWARD: [[FILE]](4) : error: 'OFF' is used before its EQU definition
+# FORWARD-NOT: error
+
+## Data directives may use them; the value is filled in later.
+# RUN: llvm-armasm64 -nologo %S/Inputs/forward-data.asm -o forward-data.obj
+# RUN: llvm-objdump -s -j .data forward-data.obj | FileCheck %s --check-prefix=FDATA
+# FDATA: 0000 10000000 00000000 40000000

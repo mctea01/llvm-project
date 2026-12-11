@@ -1,0 +1,164 @@
+## Object details that follow Microsoft armasm64.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: llvm-armasm64 -nologo %S/Inputs/compat.asm -o plain.obj
+# RUN: llvm-readobj --sections --symbols -r plain.obj | FileCheck %s --check-prefixes=OBJ,PLAIN
+# RUN: llvm-objdump -s -j .text plain.obj | FileCheck %s --check-prefix=DATA
+# RUN: llvm-armasm64 -nologo -g %S/Inputs/compat.asm -o debug.obj
+# RUN: llvm-readobj --sections --symbols -r debug.obj | FileCheck %s --check-prefixes=OBJ,DEBUG
+# RUN: llvm-objdump -s -j .text debug.obj | FileCheck %s --check-prefix=DATA
+
+## An area without ALIGN is aligned to 8 bytes.
+# OBJ:       Name: .text
+# OBJ:       IMAGE_SCN_ALIGN_16BYTES
+# OBJ:       Name: .data
+# OBJ:       IMAGE_SCN_ALIGN_8BYTES
+
+## Branches to exported labels and differences across sections keep their
+## relocations; a difference inside .text is folded.
+# OBJ:       Section (1) .text {
+# OBJ-NEXT:    0x0 IMAGE_REL_ARM64_BRANCH26 Alt
+# OBJ-NEXT:  }
+# OBJ-NEXT:  Section (2) .data {
+# OBJ-NEXT:    0x0 IMAGE_REL_ARM64_REL32 Proc1
+# OBJ-NEXT:  }
+# DATA:      0010 edffffff c0035fd6
+
+## A PROC label has the function type only with -g; an exported label
+## inside a PROC always has it, and one outside a PROC never.
+# OBJ:         Name: Proc1
+# PLAIN:       ComplexType: Null (0x0)
+# DEBUG:       ComplexType: Function (0x2)
+# OBJ:         Name: Alt
+# OBJ:         ComplexType: Function (0x2)
+# OBJ:         Name: Out
+# OBJ:         ComplexType: Null (0x0)
+
+## Without -g, .debug$S holds S_OBJNAME and an S_COMPILE3 that says the
+## object has no debug information.
+# RUN: llvm-readobj --codeview plain.obj | FileCheck %s --check-prefix=NODBG
+# NODBG:      ObjNameSym {
+# NODBG:        ObjectName: {{.*}}plain.obj
+# NODBG:      Compile3Sym {
+# NODBG-NEXT:   Kind: S_COMPILE3 (0x113C)
+# NODBG-NEXT:   Language: Masm (0x3)
+# NODBG-NEXT:   Flags [ (0x200)
+# NODBG-NEXT:     NoDbgInfo (0x200)
+# NODBG-NEXT:   ]
+# NODBG-NOT:  FunctionLineTable
+
+## A line that writes several instructions has one line table entry, and an
+## ALIGN gives its padding to the next line that writes bytes.
+# RUN: llvm-readobj --codeview debug.obj | FileCheck %s --check-prefix=LINES
+# LINES:      FunctionLineTable [
+# LINES:        +0x0 [
+# LINES-NEXT:     LineNumberStart: 6
+# LINES:        +0x4 [
+# LINES-NEXT:     LineNumberStart: 7
+# LINES:        +0x8 [
+# LINES-NEXT:     LineNumberStart: 10
+# LINES:        +0x14 [
+# LINES-NEXT:     LineNumberStart: 11
+# LINES:        +0x18 [
+# LINES-NEXT:     LineNumberStart: 14
+# LINES-NOT:    LineNumberStart
+
+## With -g, a PROC gets S_GPROC32 and S_END around the S_LABEL32 of the
+## labels inside it, and its type is a procedure returning void.
+# RUN: llvm-readobj --codeview debug.obj | FileCheck %s --check-prefix=SYMS
+# SYMS:      GlobalProcSym {
+# SYMS-NEXT:   Kind: S_GPROC32 (0x1110)
+# SYMS:        CodeSize: 0x18
+# SYMS-NEXT:   DbgStart: 0x0
+# SYMS-NEXT:   DbgEnd: 0x18
+# SYMS-NEXT:   FunctionType: void () (0x1001)
+# SYMS-NEXT:   CodeOffset: Proc1+0x0
+# SYMS:        DisplayName: Proc1
+# SYMS:      LabelSym {
+# SYMS:        CodeOffset: Alt+0x0
+# SYMS:      ScopeEndSym {
+# SYMS:      LabelSym {
+# SYMS:        CodeOffset: Out+0x0
+# RUN: llvm-readobj --codeview debug.obj | FileCheck %s --check-prefix=TYPES
+# TYPES:      CodeViewTypes [
+# TYPES:        ArgList (0x1000) {
+# TYPES:          NumArgs: 0
+# TYPES:        Procedure (0x1001) {
+# TYPES-NEXT:     TypeLeafKind: LF_PROCEDURE (0x1008)
+# TYPES-NEXT:     ReturnType: void (0x3)
+# TYPES-NEXT:     CallingConvention: NearC (0x0)
+
+## Without -g there are no symbol records and no .debug$T.
+# RUN: llvm-readobj --codeview plain.obj | FileCheck %s --check-prefix=NOSYMS
+# NOSYMS-NOT: GlobalProcSym
+# NOSYMS-NOT: CodeViewTypes
+
+## An arithmetic variable substitutes as 8 hexadecimal digits.
+# RUN: echo '        AREA |.text|, CODE' > hex.asm
+# RUN: echo '        GBLA N' >> hex.asm
+# RUN: echo 'N       SETA 10' >> hex.asm
+# RUN: echo '|L.$N| ret' >> hex.asm
+# RUN: echo '        END' >> hex.asm
+# RUN: llvm-armasm64 -nologo hex.asm -o hex.obj
+# RUN: llvm-readobj --symbols hex.obj | FileCheck %s --check-prefix=HEX
+# HEX: Name: L.0000000A
+
+## A GET file must end with END.
+# RUN: echo '        AREA |.text|, CODE' > noend.inc
+# RUN: echo '        GET noend.inc' > noend.asm
+# RUN: echo '        END' >> noend.asm
+# RUN: not llvm-armasm64 -nologo noend.asm -o noend.obj 2>&1 | FileCheck %s --check-prefix=NOEND
+# NOEND: noend.inc(1) : error: unexpected end of file in an include file; it must end with END
+
+## Other -g records: S_LPROC32 for a PROC that is not exported; S_LABEL32
+## _lcNNN_LLLLLL_ for local label NNN, where LLLLLL counts the lines read,
+## macro expansion lines included (line 10 here comes after 2 of them);
+## S_LDATA32 typed by the directive on the label's line; no record for a
+## label in |.pdata|.
+# RUN: llvm-armasm64 -nologo -g %S/Inputs/cvsyms.asm -o cvsyms.obj
+# RUN: llvm-readobj --codeview cvsyms.obj | FileCheck %s --check-prefix=CVSYMS
+# CVSYMS:      Kind: S_LPROC32 (0x110F)
+# CVSYMS:      DisplayName: loc
+# CVSYMS:      LabelSym {
+# CVSYMS:        CodeOffset: .text+0x8
+# CVSYMS:        DisplayName: _lc001_000012_
+# CVSYMS:      ScopeEndSym {
+# CVSYMS:        Type: unsigned __int16 (0x73)
+# CVSYMS-NEXT:   DisplayName: w
+# CVSYMS:        Type: unsigned (0x75)
+# CVSYMS-NEXT:   DisplayName: d
+# CVSYMS:        Type: unsigned __int64 (0x77)
+# CVSYMS-NEXT:   DisplayName: q
+# CVSYMS:        Type: float (0x40)
+# CVSYMS-NEXT:   DisplayName: s
+# CVSYMS:        Type: unsigned char (0x20)
+# CVSYMS-NEXT:   DisplayName: b
+# CVSYMS:        Type: 0x0
+# CVSYMS-NEXT:   DisplayName: z
+# CVSYMS-NOT:    DisplayName: pd
+
+## The procedure types are written with -g even with no PROC.
+# RUN: echo '        AREA |.data|, DATA' > noproc.asm
+# RUN: echo 'x       DCD 1' >> noproc.asm
+# RUN: echo '        END' >> noproc.asm
+# RUN: llvm-armasm64 -nologo -g noproc.asm -o noproc.obj
+# RUN: llvm-readobj --codeview noproc.obj | FileCheck %s --check-prefix=NOPROC
+# NOPROC: Procedure (0x1001) {
+
+## A WHILE line counts each time it is tested and a WEND line after each
+## pass and at the end: line 15 here comes after 6 lines of defs.inc, the
+## 2 LCLA and SETA lines, 4 WHILE, 3 x 2 body and 4 WEND lines. A GET file
+## is in the checksum table only once a macro that it defines is expanded:
+## nothing here uses defs.inc.
+# RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/cvwhile.asm -o cvwhile.obj
+# RUN: llvm-readobj --codeview cvwhile.obj | FileCheck %s --check-prefix=CVWHILE
+# CVWHILE:      DisplayName: _lc001_000037_
+# CVWHILE:      Filename: {{.*}}cvwhile.asm
+# CVWHILE-NOT:  Filename: {{.*}}defs.inc
+
+## include.asm expands RET2 from defs.inc, which then is in the table even
+## though the line entries of the macro name include.asm.
+# RUN: llvm-armasm64 -nologo -g -i %S/Inputs/inc %S/Inputs/include.asm -o cvget.obj
+# RUN: llvm-readobj --codeview cvget.obj | FileCheck %s --check-prefix=CVGET
+# CVGET:      Filename: {{.*}}include.asm
+# CVGET-NEXT: Filename: {{.*}}defs.inc

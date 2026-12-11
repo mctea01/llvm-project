@@ -1,0 +1,101 @@
+## Command line handling: include paths, predefines, response files, output
+## names, the error file and ARM64EC.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: cp %S/Inputs/include.asm %S/Inputs/basic.asm .
+
+## The object file defaults to the source name with .obj in the current
+## directory; a second file name or -o picks another one.
+# RUN: llvm-armasm64 -nologo -i %S/Inputs/inc -predefine "FLAG SETA 7" include.asm
+# RUN: llvm-objdump -d include.obj | FileCheck %s --check-prefix=PD
+# RUN: llvm-armasm64 -nologo /i %S/Inputs/inc include.asm second.obj
+# RUN: llvm-objdump -d second.obj | FileCheck %s --check-prefix=NOPD
+# PD:        mov x0, #0x2a
+# PD-NEXT:   mov x1, #0x7
+# PD-NEXT:   bl
+# NOPD:      mov x0, #0x2a
+# NOPD-NEXT: bl
+
+## IMPORT with a WEAK alias makes a weak external that searches the alias,
+## which has to be imported, as armasm64 requires.
+# RUN: llvm-readobj --symbols include.obj | FileCheck %s --check-prefix=WEAK
+# WEAK:      Name: weakfn
+# WEAK:      StorageClass: WeakExternal
+# WEAK:      AuxWeakExternal {
+# WEAK-NEXT:   Linked: fallback
+# WEAK-NEXT:   Search: Alias
+## A reference stays on the weak symbol, as in armasm64.
+# RUN: llvm-readobj -r include.obj | FileCheck %s --check-prefix=WEAKREL
+# WEAKREL: IMAGE_REL_ARM64_BRANCH26 weakfn
+# RUN: sed -e 's/^        IMPORT  fallback$/fallback/' include.asm > weaklocal.asm
+# RUN: not llvm-armasm64 -nologo -i %S/Inputs/inc weaklocal.asm 2>&1 | FileCheck %s --check-prefix=WEAKLOCAL
+# WEAKLOCAL: weaklocal.asm(3) : error: multiple symbol definition or incompatibility; weak alias must be external ('fallback' is defined in this file; IMPORT it instead)
+
+## Options read from a -via file, with ARM64EC selected there.
+# RUN: echo '-nologo -machine ARM64EC -o "ec out.obj"' > args.via
+# RUN: llvm-armasm64 -via args.via basic.asm
+# RUN: llvm-readobj -h "ec out.obj" | FileCheck %s --check-prefix=EC
+# EC: Machine: IMAGE_FILE_MACHINE_ARM64EC (0xA641)
+# RUN: llvm-armasm64 -nologo -machine:arm64 basic.asm -o a64.obj
+# RUN: llvm-readobj -h a64.obj | FileCheck %s --check-prefix=A64
+# A64: Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)
+
+## -errors sends diagnostics to a file instead of standard error.
+# RUN: not llvm-armasm64 -nologo -errors err.txt include.asm 2> stderr.txt
+# RUN: FileCheck %s --check-prefix=ERRFILE < err.txt
+# RUN: count 0 < stderr.txt
+# ERRFILE: include.asm(1) : error: cannot find include file 'defs.inc'
+
+## The banner, help and option errors.
+# RUN: llvm-armasm64 -help | FileCheck %s --check-prefix=HELP
+# HELP:      LLVM armasm64-compatible assembler
+# HELP-NEXT: Usage: llvm-armasm64 [options] sourcefile [objectfile]
+# RUN: not llvm-armasm64 -nologo -32 basic.asm 2>&1 | FileCheck %s --check-prefix=ARM32
+# ARM32: error: option '-32' is only supported by the 32-bit armasm
+# RUN: not llvm-armasm64 -nologo -bogus basic.asm 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+# UNKNOWN: error: unknown option '-bogus'
+# RUN: not llvm-armasm64 -nologo -machine x64 basic.asm 2>&1 | FileCheck %s --check-prefix=MACHINE
+# MACHINE: error: unsupported machine 'x64'; use ARM64 or ARM64EC
+# RUN: not llvm-armasm64 -nologo 2>&1 | FileCheck %s --check-prefix=NOINPUT
+# NOINPUT: error: no source file given
+# RUN: not llvm-armasm64 -nologo -g -gh:MD5 basic.asm 2>&1 | FileCheck %s --check-prefix=GH
+# GH: error: unsupported checksum algorithm in '-gh:MD5'; use -gh:SHA1 or -gh:SHA256
+
+## -sourcelink with -g: an S_SOURCELINK record that points to an
+## LF_STRING_ID with the file's text, without its final line break.
+# RUN: echo '{}' > sl.json
+# RUN: llvm-armasm64 -nologo -g -sourcelink:sl.json basic.asm -o sl.obj 2>&1 | count 0
+# RUN: llvm-readobj --codeview sl.obj | FileCheck %s --check-prefix=SL
+# SL:      StringId (0x1002) {
+# SL-NEXT:   TypeLeafKind: LF_STRING_ID (0x1605)
+# SL-NEXT:   Id: 0x0
+# SL-NEXT:   StringData: {}
+# SL:      UnknownSym {
+# SL-NEXT:   Kind: S_SOURCELINK (0x117E)
+# SL-NEXT:   Length: 8
+# RUN: not llvm-armasm64 -nologo -g -sourcelink:missing.json basic.asm 2>&1 | FileCheck %s --check-prefix=SLMISSING
+# SLMISSING: error: cannot read Source Link file 'missing.json'
+
+## File names in a -via file take their place in the command line.
+# RUN: echo '"via out.obj"' > files.via
+# RUN: llvm-armasm64 -nologo basic.asm -via files.via
+# RUN: llvm-readobj -h "via out.obj" | FileCheck %s --check-prefix=A64
+
+## -list takes any name that is not an option or a source or object file.
+# RUN: llvm-armasm64 -nologo -list mylist.txt basic.asm -o lst.obj
+# RUN: FileCheck %s --check-prefix=LISTNAME < mylist.txt
+# LISTNAME: basic.asm
+
+## Options of the 32-bit armasm are not -i with a directory glued on, and a
+## glued include directory that does not exist is reported.
+# RUN: not llvm-armasm64 -nologo -interwork basic.asm 2>&1 | FileCheck %s --check-prefix=INTERWORK
+# INTERWORK: error: option '-interwork' is only supported by the 32-bit armasm
+# RUN: llvm-armasm64 -nologo -inothere basic.asm -o i.obj 2>&1 | FileCheck %s --check-prefix=NODIR
+# NODIR: warning: include directory 'nothere' from '-inothere' does not exist
+## A glued list is checked one directory at a time.
+# RUN: mkdir -p incA incB
+# RUN: llvm-armasm64 -nologo "-iincA;incB" basic.asm -o i2.obj 2>&1 | count 0
+# RUN: llvm-armasm64 -nologo "-iincA;gone" basic.asm -o i3.obj 2>&1 | FileCheck %s --check-prefix=NODIR2
+# NODIR2: warning: include directory 'gone' from '-iincA;gone' does not exist
+# NODIR2-NOT: incA
+

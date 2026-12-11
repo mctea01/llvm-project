@@ -133,7 +133,7 @@ raw_ostream &llvm::pdb::operator<<(raw_ostream &OS,
     default:
       break;
     }
-  } else if (CpuReg.Cpu == llvm::codeview::CPUType::ARM64) {
+  } else if (llvm::codeview::isARM64CPUType(CpuReg.Cpu)) {
     switch (CpuReg.Reg) {
 #define CV_REGISTERS_ARM64
 #define CV_REGISTER(name, val)                                                 \

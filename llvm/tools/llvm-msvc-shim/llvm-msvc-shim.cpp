@@ -8,9 +8,9 @@
 //
 // Installed under the MSVC tool names (cl.exe, link.exe, lib.exe, ml.exe,
 // ml64.exe, rc.exe, cvtres.exe, mt.exe, undname.exe, nmake.exe, dumpbin.exe,
-// editbin.exe). Inside a Visual Studio developer environment (vcvars sets
-// VCToolsInstallDir) the real Microsoft tool of the same name is run;
-// otherwise the LLVM tool next to this program is run. The arguments, the
+// editbin.exe, armasm64.exe). Inside a Visual Studio developer environment
+// (vcvars sets VCToolsInstallDir) the real Microsoft tool of the same name is
+// run; otherwise the LLVM tool next to this program is run. The arguments, the
 // standard handles and the exit code pass through unchanged.
 //
 // LLVM_MSVC_TOOLS selects the behavior:
@@ -51,6 +51,7 @@ static const ToolEntry Tools[] = {
     {"cvtres", "llvm-cvtres"}, {"mt", "llvm-mt"},
     {"undname", "llvm-undname"}, {"nmake", "llvm-nmake"},
     {"dumpbin", "llvm-dumpbin"}, {"editbin", "llvm-editbin"},
+    {"armasm64", "llvm-armasm64"},
 };
 
 static std::string exe(StringRef Name) {
@@ -91,6 +92,10 @@ static std::string findMsvcTool(StringRef Name, StringRef Self, bool UsePath) {
       Host = hostArch();
     if (Tgt.empty())
       Tgt = Host;
+    // armasm64 only targets ARM64 and ships in the arm64 target directory
+    // of every host (Hostx64\arm64\armasm64.exe and so on).
+    if (Name == "armasm64")
+      Tgt = "arm64";
     std::string HostDir = "Host" + Host;
     SmallString<256> P(VCTools);
     sys::path::append(P, "bin", HostDir, Tgt, exe(Name));

@@ -1,0 +1,20 @@
+# UNSUPPORTED: system-windows
+## armasm64 maps to llvm-armasm64. The Microsoft armasm64 lives in the arm64
+## target directory of the host, whatever target vcvars selected.
+
+# RUN: rm -rf %t && mkdir -p %t/bin %t/vc/bin/Hostx64/arm64
+# RUN: cp llvm-msvc-shim %t/bin/armasm64
+# RUN: cp llvm-armasm64 %t/bin/llvm-armasm64
+# RUN: cp %S/Inputs/fake-tool.sh %t/vc/bin/Hostx64/arm64/armasm64
+# RUN: chmod +x %t/vc/bin/Hostx64/arm64/armasm64
+
+## Outside a developer environment the LLVM tool runs.
+# RUN: env -u VCToolsInstallDir LLVM_MSVC_SHIM_VERBOSE=1 %t/bin/armasm64 -nologo -help 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=LLVM
+# LLVM: armasm64 -> {{.*}}llvm-armasm64
+# LLVM: Usage: llvm-armasm64
+
+## Inside one the Microsoft tool is taken from Hostx64\arm64 even for x64.
+# RUN: env VCToolsInstallDir=%t/vc VSCMD_ARG_HOST_ARCH=x64 VSCMD_ARG_TGT_ARCH=x64 \
+# RUN:   not %t/bin/armasm64 -nologo a.asm | FileCheck %s --check-prefix=MSVC
+# MSVC: fake tool: -nologo|a.asm|
