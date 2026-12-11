@@ -3259,6 +3259,7 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
 
   MCRegister SegReg;
   bool Rel = false, Abs = false, NoSplit = false;
+  unsigned DispSize = 0;
   while (getTok().is(AsmToken::Identifier)) {
     std::string L = getTok().getIdentifier().lower();
     if (L == "rel" || L == "abs") {
@@ -3273,6 +3274,7 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
       continue;
     }
     if (unsigned DS = nasmSizeKeyword(L)) {
+      DispSize = DS;
       if (DS == 8)
         ForcedDispEncoding = DispEncoding_Disp8;
       else if (DS == 16 || DS == 32)
@@ -3393,6 +3395,20 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   // An A16/A32 prefix: an operand with registers gets the prefix from the
   // encoder; one without registers needs it emitted here.
   bool AddrPrefix = Parser.takeNasmAddressSizePrefix();
+  // "[dword addr]" in 16-bit code and "[word addr]" in 32-bit code give a
+  // register-free operand that address size, like an A32/A16 prefix.
+  if (!BaseReg && !IndexReg && !is64BitMode() &&
+      (DispSize == 16 || DispSize == 32) &&
+      DispSize != (is16BitMode() ? 16u : 32u))
+    AddrPrefix = true;
+  // "[dword addr]" in 64-bit code is a sign-extended 32-bit displacement.
+  if (!BaseReg && !IndexReg && is64BitMode() && DispSize == 32) {
+    int64_t V;
+    if (Disp->evaluateAsAbsolute(V) && !isInt<32>(V)) {
+      Warning(Start, "dword data exceeds bounds");
+      Disp = MCConstantExpr::create(int32_t(V), Ctx);
+    }
+  }
 
   // [REL ...] and DEFAULT REL make base-less, index-less references
   // RIP-relative in 64-bit mode. An FS or GS override cancels DEFAULT REL

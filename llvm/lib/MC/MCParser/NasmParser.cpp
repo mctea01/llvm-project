@@ -641,15 +641,30 @@ const MCExpr *NasmParser::foldBinary(StringRef Op, const MCExpr *L,
     return MCBinaryExpr::createDiv(L, R, C);
   if (Op == "%%")
     return MCBinaryExpr::createMod(L, R, C);
-  // MC divides signed. For "/" and "%" by a positive constant B, build the
+  // MC divides signed. For "/" and "%" by a constant B below 2^63, build the
   // unsigned quotient: Q = ((L >> 1) / B) << 1 is at most one short, and
   // the remainder L - Q * B tells whether to add one.
   int64_t Divisor;
-  if (!R->evaluateAsAbsolute(Divisor) || Divisor <= 0) {
+  if (!R->evaluateAsAbsolute(Divisor) || Divisor == 0) {
     Error(Loc, "unsigned `" + Op +
                    "' of a value known only after layout "
-                   "needs a positive constant divisor");
+                   "needs a nonzero constant divisor");
     return MCConstantExpr::create(0, C);
+  }
+  // Unsigned "L >= B", as a signed comparison with both sign bits flipped;
+  // it yields -1 when true.
+  const MCExpr *SignBit = MCConstantExpr::create(INT64_MIN, C);
+  auto UGE = [&](const MCExpr *A) {
+    return MCBinaryExpr::createGTE(
+        MCBinaryExpr::createXor(A, SignBit, C),
+        MCConstantExpr::create(Divisor ^ INT64_MIN, C), C);
+  };
+  if (Divisor < 0) {
+    // A divisor of 2^63 or more: the quotient is 0 or 1.
+    const MCExpr *Quot = MCUnaryExpr::createMinus(UGE(L), C);
+    if (Op == "/")
+      return Quot;
+    return MCBinaryExpr::createSub(L, MCBinaryExpr::createMul(Quot, R, C), C);
   }
   const MCExpr *Half =
       MCBinaryExpr::createLShr(L, MCConstantExpr::create(1, C), C);
@@ -657,8 +672,8 @@ const MCExpr *NasmParser::foldBinary(StringRef Op, const MCExpr *L,
                                             MCConstantExpr::create(1, C), C);
   const MCExpr *Rem =
       MCBinaryExpr::createSub(L, MCBinaryExpr::createMul(Q, R, C), C);
-  // The comparison yields -1 when true.
-  const MCExpr *Carry = MCBinaryExpr::createGTE(Rem, R, C);
+  // Rem is below 2 * B, which can exceed INT64_MAX, so compare unsigned.
+  const MCExpr *Carry = UGE(Rem);
   const MCExpr *Quot = MCBinaryExpr::createSub(Q, Carry, C);
   if (Op == "/")
     return Quot;
