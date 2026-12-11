@@ -68,6 +68,7 @@ class AsmLexer {
   bool LexMasmStrings = false;
   bool LexMotorolaIntegers = false;
   bool LexNasmSyntax = false;
+  bool NasmDollarHex = true;
   bool UseMasmDefaultRadix = false;
   unsigned DefaultRadix = 10;
   bool LexHLASMIntegers = false;
@@ -185,6 +186,9 @@ public:
   /// strings, identifiers and operators).
   void setLexNasmSyntax(bool V) { LexNasmSyntax = V; }
   bool isLexingNasmSyntax() const { return LexNasmSyntax; }
+  /// NASM [DOLLARHEX]: whether "$" followed by a digit is a hexadecimal
+  /// number (the default) or an escaped identifier.
+  void setNasmDollarHex(bool V) { NasmDollarHex = V; }
 
   /// Set whether to lex Motorola-style integer literals, such as $deadbeef or
   /// %01010110.

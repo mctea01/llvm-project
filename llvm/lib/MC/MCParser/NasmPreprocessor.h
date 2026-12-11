@@ -106,6 +106,9 @@ private:
   // %defalias aliases: alias name to target, exact and lower-case keyed.
   StringMap<std::string> Aliases, IAliases;
   bool AliasesEnabled = true;
+  // Assembler state mirrored for __?DEFAULT?__ and the "$" hex warning.
+  std::string DefRel = "abs", DefFS = "abs", DefGS = "abs", DefBnd = "nobnd";
+  bool DollarHex = true;
   SMLoc CurLoc;
   bool HadError = false;
   unsigned ExpansionDepth = 0;
@@ -153,6 +156,7 @@ private:
   bool parseDefine(std::vector<Token> Args, bool CaseInsensitive,
                    bool ExpandNow);
   void trackStandardMacros(const std::vector<Token> &Toks);
+  void trackDefault(const std::vector<Token> &Toks);
 };
 
 } // namespace llvm

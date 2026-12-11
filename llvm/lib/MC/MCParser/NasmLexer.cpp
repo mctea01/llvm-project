@@ -230,25 +230,51 @@ bool nasm::unquoteString(StringRef Quoted, std::string &Out, std::string &Err) {
     case 'e':
       Out += '\x1b';
       break;
-    case 'x': {
-      unsigned V = 0, N = 0;
-      while (N < 2 && I + 1 < Body.size() && digitValue(Body[I + 1]) < 16) {
-        V = V * 16 + digitValue(Body[++I]);
-        ++N;
-      }
-      Out += char(V);
-      break;
-    }
+    case 'x':
+    case 'o':
+    case 'd':
     case 'u':
     case 'U': {
-      unsigned Max = C == 'u' ? 4 : 8, V = 0, N = 0;
-      while (N < Max && I + 1 < Body.size() && digitValue(Body[I + 1]) < 16) {
-        V = V * 16 + digitValue(Body[++I]);
-        ++N;
+      // Numeric escapes; NASM 3.02 accepts "{digits}" of any length.
+      unsigned Base = C == 'o' ? 8 : C == 'd' ? 10 : 16;
+      unsigned Max = C == 'x' ? 2 : C == 'u' ? 4 : C == 'U' ? 8 : 3;
+      uint64_t V = 0;
+      unsigned N = 0;
+      if (I + 1 < Body.size() && Body[I + 1] == '{') {
+        size_t J = I + 2;
+        while (J < Body.size() && digitValue(Body[J]) < (int)Base)
+          V = V * Base + digitValue(Body[J++]);
+        if (J < Body.size() && Body[J] == '}') {
+          I = J;
+          N = 1;
+        }
       }
-      appendUTF8(Out, V);
+      if (!N)
+        while (N < Max && I + 1 < Body.size() &&
+               digitValue(Body[I + 1]) < (int)Base) {
+          V = V * Base + digitValue(Body[++I]);
+          ++N;
+        }
+      if (!N && C != 'x') {
+        // "\o8" is not an escape: keep the letter.
+        Out += C;
+        break;
+      }
+      if (C == 'u' || C == 'U')
+        appendUTF8(Out, V);
+      else
+        Out += char(V);
       break;
     }
+    case '^':
+      // "\^X" is the control character for X, and "\^?" is DEL.
+      if (I + 1 < Body.size()) {
+        char X = Body[++I];
+        Out += X == '?' ? char(0x7f) : char(X & 0x1f);
+      } else {
+        Out += C;
+      }
+      break;
     default:
       if (C >= '0' && C <= '7') {
         unsigned V = C - '0', N = 1;
@@ -358,16 +384,17 @@ AsmToken AsmLexer::LexNasmToken() {
     return Tok(AsmToken::String);
   }
   case '$':
-    if (isDecDigit(*CurPtr))
+    if (isDecDigit(*CurPtr) && NasmDollarHex)
       break; // Hexadecimal number, handled below.
     if (*CurPtr == '$') {
       ++CurPtr;
       return Tok(AsmToken::Dollar);
     }
-    if (nasm::isIdentStart(*CurPtr) || *CurPtr == '$') {
+    if (nasm::isIdentStart(*CurPtr) || *CurPtr == '$' || isDecDigit(*CurPtr)) {
       // "$name" is the identifier "name", even if "name" is a keyword or a
-      // register. Keep the "$" so that keyword and register matching fail;
-      // the parser drops it when it names the symbol.
+      // register; with [DOLLARHEX OFF], "$3" is the identifier "3". Keep the
+      // "$" so that keyword and register matching fail; the parser drops it
+      // when it names the symbol.
       while (nasm::isIdentChar(*CurPtr))
         ++CurPtr;
       return Tok(AsmToken::Identifier);

@@ -3524,9 +3524,12 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   // [REL ...] and DEFAULT REL make base-less, index-less references
   // RIP-relative in 64-bit mode. An FS or GS override cancels DEFAULT REL
   // but not an explicit REL, and an absolute constant stays absolute.
+  unsigned SegKind = SegReg == X86::FS ? 1 : SegReg == X86::GS ? 2 : 0;
+  if (is64BitMode() && !BaseReg && !IndexReg && !Abs && !Rel && !SegKind &&
+      !Parser.isNasmDefaultRel())
+    Parser.noteNasmImplicitAbs(Start);
   if (is64BitMode() && !BaseReg && !IndexReg && !Abs &&
-      (Rel ||
-       (Parser.isNasmDefaultRel() && SegReg != X86::FS && SegReg != X86::GS))) {
+      (Rel || Parser.isNasmDefaultRel(SegKind))) {
     int64_t V;
     if (Disp->evaluateAsAbsolute(V, getStreamer().getAssemblerPtr()))
       Warning(Start, "absolute address can not be RIP-relative");

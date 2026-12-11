@@ -1323,7 +1323,7 @@ bool NasmPreprocessor::isDirective(StringRef NameRef) const {
       "list",    "float",   "required", "db",       "dw",        "dd",
       "dq",      "dt",      "do",       "dy",       "dz",        "resb",
       "resw",    "resd",    "resq",     "rest",     "reso",      "resy",
-      "resz",    "incbin",  "equ"};
+      "resz",    "incbin",  "equ",      "dollarhex"};
   if (is_contained(Asm, N))
     return true;
   // ORG and MAP only exist in the flat binary format.
@@ -2339,6 +2339,12 @@ void NasmPreprocessor::trackStandardMacros(const std::vector<Token> &LineToks) {
     if (!Inner.empty() && Inner[0].Kind == TK_Ident &&
         StringRef(Inner[0].Text).equals_insensitive("bits"))
       define("__BITS__", StringRef(join(Inner, 1)).trim());
+    if (!Inner.empty() && Inner[0].Kind == TK_Ident &&
+        StringRef(Inner[0].Text).equals_insensitive("dollarhex"))
+      DollarHex = !StringRef(join(Inner, 1)).trim().equals_insensitive("off");
+    if (!Inner.empty() && Inner[0].Kind == TK_Ident &&
+        StringRef(Inner[0].Text).equals_insensitive("default"))
+      trackDefault(Inner);
     return;
   }
   if (Toks.empty() || Toks[0].Kind != TK_Ident)
@@ -2351,6 +2357,27 @@ void NasmPreprocessor::trackStandardMacros(const std::vector<Token> &LineToks) {
     define("__BITS__", Rest);
   else if (First == "use16" || First == "use32" || First == "use64")
     define("__BITS__", StringRef(First).drop_front(3));
+  else if (First == "default")
+    trackDefault(Toks);
+}
+
+void NasmPreprocessor::trackDefault(const std::vector<Token> &Toks) {
+  std::vector<std::string> Sig = significant(Toks);
+  for (size_t I = 1; I < Sig.size(); ++I) {
+    std::string W = StringRef(Sig[I]).lower();
+    std::string *Target = &DefRel;
+    if ((W == "fs" || W == "gs") && I + 2 < Sig.size() && Sig[I + 1] == ":") {
+      Target = W == "fs" ? &DefFS : &DefGS;
+      I += 2;
+      W = StringRef(Sig[I]).lower();
+    }
+    if (W == "rel" || W == "abs")
+      *Target = W;
+    else if (W == "bnd" || W == "nobnd")
+      DefBnd = W;
+  }
+  define("__DEFAULT__",
+         DefRel + ",fs:" + DefFS + ",gs:" + DefGS + "," + DefBnd);
 }
 
 bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
@@ -2397,6 +2424,10 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
     }
     trackStandardMacros(Toks);
     recordEqu(Toks);
+    if (DollarHex && any_of(Toks, [](const Token &T) {
+          return T.Kind == TK_Number && T.Text.size() > 1 && T.Text[0] == '$';
+        }))
+      warning("$ prefix for hexadecimal is deprecated");
     std::string Text = join(Toks);
     if (StringRef(Text).trim().empty())
       continue;

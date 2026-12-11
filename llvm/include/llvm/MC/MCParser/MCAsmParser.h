@@ -228,7 +228,12 @@ public:
 
   /// NASM: true after DEFAULT REL, so memory operands without a base or
   /// index register are RIP-relative in 64-bit mode.
-  virtual bool isNasmDefaultRel() const { return false; }
+  /// NASM DEFAULT REL: whether a register-free address is RIP-relative.
+  /// \p Seg is 0, or 1 and 2 for an FS or GS override, which have their own
+  /// defaults.
+  virtual bool isNasmDefaultRel(unsigned Seg = 0) const { return false; }
+  /// NASM: a register-free address used the implicit DEFAULT ABS.
+  virtual void noteNasmImplicitAbs(SMLoc Loc) {}
 
   /// NASM: returns true, and clears it, when an A16/A32 prefix is pending
   /// for the instruction being parsed. The target emits the prefix for a

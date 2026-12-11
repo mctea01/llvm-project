@@ -134,7 +134,8 @@ class NasmParser : public MCAsmParser {
   std::vector<SMLoc> LineMap;
   bool ParsingMSInlineAsm = false;
   bool PreprocessOnly = false;
-  bool DefaultRel = false;
+  bool DefaultRel = false, FSRel = false, GSRel = false;
+  bool DefaultSet = false, WarnedImplicitAbs = false;
   bool Bracketed = false;
   std::string LocalBase;
 
@@ -177,7 +178,15 @@ public:
   void setParsingMSInlineAsm(bool V) override { ParsingMSInlineAsm = V; }
   bool isParsingMSInlineAsm() override { return ParsingMSInlineAsm; }
   bool isParsingNasm() const override { return true; }
-  bool isNasmDefaultRel() const override { return DefaultRel; }
+  bool isNasmDefaultRel(unsigned Seg) const override {
+    return Seg == 1 ? FSRel : Seg == 2 ? GSRel : DefaultRel;
+  }
+  void noteNasmImplicitAbs(SMLoc Loc) override {
+    if (DefaultSet || WarnedImplicitAbs)
+      return;
+    WarnedImplicitAbs = true;
+    Warning(Loc, "implicit DEFAULT ABS is deprecated");
+  }
   const MCExpr *createNasmBinary(StringRef Op, const MCExpr *L, const MCExpr *R,
                                  SMLoc Loc) override {
     return foldBinary(Op, L, R, Loc);
@@ -1019,6 +1028,7 @@ void NasmParser::definePredefinedMacros() {
   PP.define("__LLVM_NASM__", "1");
   // %ifdirective, %ifusable, %ifusing and %ifdef on functions work.
   PP.define("__NASM_HAS_IFDIRECTIVE__", "1");
+  PP.define("__DEFAULT__", "abs,fs:abs,gs:abs,nobnd");
   for (const std::string &D : CommandLineDefines)
     PP.defineFromCommandLine(D);
   for (const std::string &U : CommandLineUndefines)
@@ -1283,6 +1293,17 @@ bool NasmParser::parseBracketDirective() {
   SMLoc Loc = getTok().getLoc();
   Lex();
   Bracketed = true;
+  if (L == "dollarhex") {
+    // Switch the lexer now, before the next line is read.
+    std::string V = getTok().is(AsmToken::Identifier)
+                        ? getTok().getIdentifier().lower()
+                        : std::string();
+    if (V != "on" && V != "off")
+      return TokError("expected `on' or `off'");
+    Lexer.setNasmDollarHex(V == "on");
+    Lex();
+    return endDirective();
+  }
   if (!isDirectiveName(L)) {
     // Unknown primitive directives are ignored, as NASM does for output
     // formats that do not understand them.
@@ -1318,12 +1339,25 @@ bool NasmParser::parseDirective(StringRef L, SMLoc Loc) {
       if (getTok().isNot(AsmToken::Identifier))
         return TokError("expected `rel' or `abs'");
       std::string Mode = getTok().getIdentifier().lower();
-      if (Mode == "rel")
-        DefaultRel = true;
-      else if (Mode == "abs")
-        DefaultRel = false;
-      else if (Mode != "bnd" && Mode != "nobnd")
+      // "fs:rel" and "gs:abs" set the defaults for those overrides.
+      bool *Target = &DefaultRel;
+      if ((Mode == "fs" || Mode == "gs") &&
+          Lexer.peekTok().is(AsmToken::Colon)) {
+        Target = Mode == "fs" ? &FSRel : &GSRel;
+        Lex();
+        Lex();
+        if (getTok().isNot(AsmToken::Identifier))
+          return TokError("expected `rel' or `abs'");
+        Mode = getTok().getIdentifier().lower();
+        if (Mode != "rel" && Mode != "abs")
+          return TokError("expected `rel' or `abs'");
+      }
+      if (Mode == "rel" || Mode == "abs") {
+        *Target = Mode == "rel";
+        DefaultSet |= Target == &DefaultRel;
+      } else if (Mode != "bnd" && Mode != "nobnd") {
         return TokError("unknown `default' mode `" + Mode + "'");
+      }
       Lex();
       if (getTok().is(AsmToken::Comma))
         Lex();
