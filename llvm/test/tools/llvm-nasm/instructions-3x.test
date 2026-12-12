@@ -33,6 +33,10 @@
 # RUN: od -An -tx1 -v %t/bndok.bin | FileCheck %s --check-prefix=BNDOK
 # BNDOK:      f2 74 fd f2 75 fa f2 e8 f4 ff ff ff f2 c3 f2 ff
 # BNDOK-NEXT: e0
+# RUN: not llvm-nasm -f bin %t/bnd32.asm -o %t/bnd32.bin 2>&1 | FileCheck %s --check-prefix=BND32
+# BND32:      bnd32.asm:3: error: bnd prefix is not allowed
+# BND32-NEXT: bnd32.asm:4: error: bnd prefix is not allowed
+# BND32-NEXT: bnd32.asm:5: error: bnd prefix is not allowed
 
 ## {vex2} is refused where the instruction needs the three-byte form.
 # RUN: not llvm-nasm -f bin %t/vex2.asm -o %t/vex2.bin 2>&1 | FileCheck %s --check-prefix=VEX2
@@ -43,6 +47,9 @@
 # RUN: od -An -tx1 -v %t/vexok.bin | FileCheck %s --check-prefix=VEXOK
 # VEXOK:      c5 f0 58 c2 c5 70 58 ca c4 e1 70 58 c2 c4 c1 70
 # VEXOK-NEXT: 58 c1
+# RUN: llvm-nasm -f bin %t/vex32.asm -o %t/vex32.bin
+# RUN: od -An -tx1 -v %t/vex32.bin | FileCheck %s --check-prefix=VEX32
+# VEX32: c5 f0 58 c2 26 c5 f0 58 00 c5 f4 58 3c c8
 
 ## NASM keeps "int 3" as CD 03; only INT3 is CC.
 # RUN: llvm-nasm -f bin %t/int.asm -o %t/int.bin
@@ -113,6 +120,12 @@ L:
   bnd call L
   bnd ret
   bnd jmp rax
+#--- bnd32.asm
+bits 32
+L:
+  bnd loope L
+  bnd jecxz L
+  bnd retf 8
 #--- vex2.asm
 bits 64
 {vex2} vaddps xmm0,xmm1,xmm9
@@ -124,6 +137,11 @@ bits 64
 {vex2} vaddps xmm9,xmm1,xmm2
 {vex3} vaddps xmm0,xmm1,xmm2
 {vex} vaddps xmm0,xmm1,xmm9
+#--- vex32.asm
+bits 32
+{vex2} vaddps xmm0,xmm1,xmm2
+{vex2} vaddps xmm0,xmm1,[es:eax]
+{vex2} vaddps ymm7,ymm1,[eax+ecx*8]
 #--- near.asm
 bits 64
   call near [rbx+0x38]

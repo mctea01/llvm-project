@@ -453,9 +453,9 @@ bool parseNasmArgs(ArrayRef<std::string> Args, Config &C, bool &Exit) {
       StringRef W = A.drop_front(2);
       // Applied in order, as NASM does. -w+error makes every class an error,
       // and a later -w-error=number-overflow takes that back for one class.
+      // NASM takes the -W spellings (no-, error=, a bare name) after -w too.
       auto Is = [&](StringRef Plus, StringRef Minus, StringRef Name) {
-        return W == (Plus + Name).str() ||
-               (Opt == 'W' && W == (Minus + Name).str());
+        return W == (Plus + Name).str() || W == (Minus + Name).str();
       };
       auto IsClass = [&](StringRef Plus, StringRef Minus) {
         return Is(Plus, Minus, "number-overflow") || Is(Plus, Minus, "number");
@@ -1242,8 +1242,10 @@ int main(int argc, char **argv) {
     // A full disk shows up only here, as a stream error.
     Out.os().flush();
     if (std::error_code WE = Out.os().error()) {
-      *Msg.OS << C.ProgName
-              << ": fatal: unable to write output: " << WE.message() << '\n';
+      // One message is enough if the writer has already failed.
+      if (OK)
+        *Msg.OS << C.ProgName
+                << ": fatal: unable to write output: " << WE.message() << '\n';
       Out.os().clear_error();
       OK = false;
     }

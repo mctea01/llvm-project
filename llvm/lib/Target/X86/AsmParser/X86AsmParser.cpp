@@ -3892,13 +3892,22 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
   }
   // A shift or bit count is an unsigned byte whatever the operand's width:
   // "shl eax, 0x100000000" is cut to a byte, not to a dword.
-  if (!Size && Mnemonic.isToken() &&
-      is_contained({"shl", "shr", "sal", "sar", "rol", "ror", "rcl", "rcr",
-                    "bt", "bts", "btr", "btc", "shld", "shrd"},
-                   Mnemonic.getToken().lower()))
+  std::string MnemonicName =
+      Mnemonic.isToken() ? Mnemonic.getToken().lower() : std::string();
+  bool IsShift = is_contained(
+      {"shl", "shr", "sal", "sar", "rol", "ror", "rcl", "rcr"}, MnemonicName);
+  bool IsCount =
+      Operands.size() >= 2 &&
+      (IsShift ||
+       is_contained({"bt", "bts", "btr", "btc", "shld", "shrd"}, MnemonicName));
+  if (!Size && IsCount)
     DestSize = 0;
   int64_t V;
   bool Known = Val->evaluateAsAbsolute(V);
+  // A count written with a size other than BYTE is refused, except a shift
+  // by 1, which has a form of its own: "shl eax, dword 1" is "shl eax, 1".
+  if (IsCount && Size && Size != 8 && Known && !(IsShift && V == 1))
+    return Error(Start, "invalid operand sizes for instruction");
   // As in NASM 3, DWORD on "mov r64, imm" is only a hint: a value that fits
   // in 32 bits, signed or unsigned, is assembled as if no size were given.
   bool MovHint = IsMov && RegDest && DestSize == 64 && Size == 32 && !Strict &&
@@ -5752,8 +5761,10 @@ bool X86AsmParser::needsVEX3(const MCInst &Inst) {
   E->encodeInstruction(Inst, Code, Fixups, getSTI());
   for (char C : Code) {
     uint8_t B = C;
+    // Skip any legacy prefix in front of the VEX prefix.
     if (B == 0x26 || B == 0x2E || B == 0x36 || B == 0x3E || B == 0x64 ||
-        B == 0x65 || B == 0x67)
+        B == 0x65 || B == 0x66 || B == 0x67 || B == 0xF0 || B == 0xF2 ||
+        B == 0xF3)
       continue;
     return B == 0xC4;
   }
