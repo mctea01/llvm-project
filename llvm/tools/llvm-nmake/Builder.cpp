@@ -159,7 +159,17 @@ void Builder::addCommands(Job &J, const std::vector<Command> &Cmds,
     }
 
     auto Emit = [&](const FileMacros &F) {
-      std::string Text = MF.expand(Rest, &F);
+      // In a command NMAKE turns %% into a single %, so a makefile can write
+      // "for %%V in (...)" for cmd.exe.
+      std::string Text;
+      {
+        std::string E = MF.expand(Rest, &F);
+        for (size_t I = 0; I < E.size(); ++I) {
+          Text += E[I];
+          if (E[I] == '%' && I + 1 < E.size() && E[I + 1] == '%')
+            ++I;
+        }
+      }
       std::vector<JobCommand::InlineOut> Inlines;
       size_t Pos = 0;
       for (const InlineFile &IF : C.Inlines) {
@@ -579,8 +589,12 @@ void Builder::runJob(Job &J) {
       // set /a and set /p have their own syntax; cmd.exe runs those.
       if (First.equals_insensitive("set") && Arg.contains('=') &&
           !Arg.starts_with("/")) {
-        if (Arg.size() >= 2 && Arg.front() == '"' && Arg.back() == '"')
-          Arg = Arg.drop_front().drop_back();
+        // set "NAME=value": cmd.exe takes the text between the first and the
+        // last quote and ignores anything after the last one.
+        if (Arg.front() == '"') {
+          size_t Last = Arg.rfind('"');
+          Arg = Last > 0 ? Arg.slice(1, Last) : Arg.drop_front();
+        }
         size_t Eq = Arg.find('=');
         std::string Name = Arg.substr(0, Eq).trim().str();
         std::string Val =

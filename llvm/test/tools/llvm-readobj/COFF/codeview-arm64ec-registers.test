@@ -1,0 +1,73 @@
+## ARM64EC and ARM64X code runs on the ARM64 register set, so register
+## numbers in their CodeView records name ARM64 registers.
+
+# RUN: yaml2obj %s -DMACHINE=IMAGE_FILE_MACHINE_ARM64 -DCPU=ARM64 -o %t.arm64.obj
+# RUN: llvm-readobj --codeview %t.arm64.obj | FileCheck %s --check-prefixes=CHECK,ARM64
+# RUN: yaml2obj %s -DMACHINE=IMAGE_FILE_MACHINE_ARM64EC -DCPU=ARM64EC -o %t.arm64ec.obj
+# RUN: llvm-readobj --codeview %t.arm64ec.obj | FileCheck %s --check-prefixes=CHECK,ARM64EC
+# RUN: yaml2obj %s -DMACHINE=IMAGE_FILE_MACHINE_ARM64X -DCPU=ARM64X -o %t.arm64x.obj
+# RUN: llvm-readobj --codeview %t.arm64x.obj | FileCheck %s --check-prefixes=CHECK,ARM64X
+
+# ARM64:   Machine: ARM64 (0xF6)
+# ARM64EC: Machine: ARM64EC (0xF8)
+# ARM64X:  Machine: ARM64X (0xF9)
+# CHECK:      RegRelativeSym {
+# CHECK:        Register: ARM64_SP (0x51)
+# CHECK:        VarName: local
+# CHECK:      DefRangeRegisterSym {
+# CHECK-NEXT:   Kind: S_DEFRANGE_REGISTER (0x1141)
+# CHECK-NEXT:   Register: ARM64_X19 (0x45)
+
+--- !COFF
+header:
+  Machine:         [[MACHINE]]
+  Characteristics: [  ]
+sections:
+  - Name:            .text
+    Characteristics: [ IMAGE_SCN_CNT_CODE, IMAGE_SCN_MEM_EXECUTE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    SectionData:     C0035FD6
+  - Name:            '.debug$S'
+    Characteristics: [ IMAGE_SCN_CNT_INITIALIZED_DATA, IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ ]
+    Alignment:       4
+    Subsections:
+      - !Symbols
+        Records:
+          - Kind:            S_COMPILE3
+            Compile3Sym:
+              Flags:           [  ]
+              Machine:         [[CPU]]
+              FrontendMajor:   1
+              FrontendMinor:   0
+              FrontendBuild:   0
+              FrontendQFE:     0
+              BackendMajor:    1
+              BackendMinor:    0
+              BackendBuild:    0
+              BackendQFE:      0
+              Version:         test
+      - !Symbols
+        Records:
+          - Kind:            S_REGREL32
+            RegRelativeSym:
+              Offset:          8
+              Type:            116
+              Register:        ARM64_SP
+              VarName:         local
+          - Kind:            S_LOCAL
+            LocalSym:
+              Type:            116
+              Flags:           [  ]
+              VarName:         reg
+          - Kind:            S_DEFRANGE_REGISTER
+            DefRangeRegisterSym:
+              Register:        69
+              MayHaveNoName:   0
+              Range:
+                OffsetStart:     0
+                ISectStart:      0
+                Range:           4
+              Gaps:            []
+      - !StringTable
+        Strings:         []
+symbols:

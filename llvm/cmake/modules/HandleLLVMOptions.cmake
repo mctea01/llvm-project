@@ -1242,6 +1242,14 @@ if (LLVM_BUILD_INSTRUMENTED)
       append("-fcs-profile-generate=\"${LLVM_CSPROFILE_DATA_DIR}\""
         CMAKE_EXE_LINKER_FLAGS
         CMAKE_SHARED_LINKER_FLAGS)
+    elseif(LLVM_ENABLE_LTO)
+      # With LTO the context-sensitive instrumentation runs in the linker's LTO
+      # backend. lld-link is invoked directly, so pass what the clang driver
+      # would pass to the linker.
+      append("/lto-cs-profile-generate /lto-cs-profile-file:\"${LLVM_CSPROFILE_FILE_PATTERN}\""
+        CMAKE_EXE_LINKER_FLAGS
+        CMAKE_SHARED_LINKER_FLAGS
+        CMAKE_MODULE_LINKER_FLAGS)
     endif()
   elseif(uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "CSSPGO")
     if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
@@ -1300,6 +1308,14 @@ if(LLVM_PROFDATA_FILE AND EXISTS ${LLVM_PROFDATA_FILE})
       append("-fprofile-instr-use=\"${LLVM_PROFDATA_FILE}\""
         CMAKE_EXE_LINKER_FLAGS
         CMAKE_SHARED_LINKER_FLAGS)
+    elseif(LLVM_ENABLE_LTO AND
+           NOT uppercase_LLVM_BUILD_INSTRUMENTED STREQUAL "CSIR")
+      # Context-sensitive profile records are applied in the LTO backend.
+      # Profiles without them are ignored there.
+      append("/lto-cs-profile-file:\"${LLVM_PROFDATA_FILE}\""
+        CMAKE_EXE_LINKER_FLAGS
+        CMAKE_SHARED_LINKER_FLAGS
+        CMAKE_MODULE_LINKER_FLAGS)
     endif()
   else()
     message(FATAL_ERROR "LLVM_PROFDATA_FILE can only be specified when compiling with clang")
@@ -1424,12 +1440,21 @@ endif()
 
 set(LLVM_THINLTO_CACHE_PATH "${PROJECT_BINARY_DIR}/lto.cache" CACHE STRING "Set ThinLTO cache path. This can be used when building LLVM from several different directiories.")
 
-if(LLVM_ENABLE_LTO AND WIN32 AND NOT LINKER_IS_LLD_LINK AND NOT MINGW)
-  message(FATAL_ERROR "When compiling for Windows, LLVM_ENABLE_LTO requires using lld as the linker (point CMAKE_LINKER at lld-link.exe)")
+# Fat LTO objects built by Clang also carry native code, so another linker
+# such as link.exe can still link them (without LTO).
+if(LLVM_ENABLE_LTO AND WIN32 AND NOT LINKER_IS_LLD_LINK AND NOT MINGW AND
+   NOT (LLVM_ENABLE_FATLTO AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"))
+  message(FATAL_ERROR "When compiling for Windows, LLVM_ENABLE_LTO requires using lld as the linker (point CMAKE_LINKER at lld-link.exe), or LLVM_ENABLE_FATLTO with Clang")
+endif()
+# With clang-cl, CMake runs the linker directly; it does not take -flto.
+if(NOT LINKER_IS_LLD_LINK AND NOT MSVC)
+  set(lto_linker_flags TRUE)
+else()
+  set(lto_linker_flags FALSE)
 endif()
 if(uppercase_LLVM_ENABLE_LTO STREQUAL "THIN")
   append("-flto=thin" CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
-  if(NOT LINKER_IS_LLD_LINK)
+  if(lto_linker_flags)
     append("-flto=thin" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
   endif()
   # If the linker supports it, enable the lto cache. This improves initial build
@@ -1454,12 +1479,12 @@ if(uppercase_LLVM_ENABLE_LTO STREQUAL "THIN")
   endif()
 elseif(uppercase_LLVM_ENABLE_LTO STREQUAL "FULL")
   append("-flto=full" CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
-  if(NOT LINKER_IS_LLD_LINK)
+  if(lto_linker_flags)
     append("-flto=full" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
   endif()
 elseif(LLVM_ENABLE_LTO)
   append("-flto" CMAKE_CXX_FLAGS CMAKE_C_FLAGS)
-  if(NOT LINKER_IS_LLD_LINK)
+  if(lto_linker_flags)
     append("-flto" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS)
   endif()
 endif()
@@ -1467,6 +1492,29 @@ endif()
 if(LLVM_ENABLE_FATLTO AND ((UNIX AND NOT APPLE) OR FUCHSIA))
   append("-ffat-lto-objects" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
   if(NOT LINKER_IS_LLD_LINK)
+    append("-ffat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+  endif()
+elseif(LLVM_ENABLE_FATLTO AND WIN32 AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  # COFF fat LTO objects. clang-cl only forwards the option through /clang:,
+  # and lld-link uses the embedded bitcode only with /fat-lto-objects.
+  if(MSVC)
+    append("/clang:-ffat-lto-objects" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+  else()
+    append("-ffat-lto-objects" CMAKE_C_FLAGS CMAKE_CXX_FLAGS)
+  endif()
+  if(LINKER_IS_LLD_LINK)
+    if(LLVM_ENABLE_LTO)
+      append("/fat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+    endif()
+  elseif(MSVC)
+    # CMake runs the linker (link.exe) directly, which does not know
+    # -ffat-lto-objects. /LTCG is its whole program optimization switch: it
+    # links the native code of the fat objects, and lld-link (if it is
+    # reached under another name) takes it as /fat-lto-objects.
+    if(LLVM_ENABLE_LTO)
+      append("/LTCG" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
+    endif()
+  else()
     append("-ffat-lto-objects" CMAKE_EXE_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS CMAKE_MODULE_LINKER_FLAGS)
   endif()
 endif()

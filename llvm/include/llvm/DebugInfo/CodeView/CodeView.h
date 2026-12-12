@@ -140,6 +140,14 @@ enum class CPUType : uint16_t {
   D3D11_Shader = 0x100,
 };
 
+/// True for the CPU types whose code runs on the ARM64 register set: ARM64
+/// and the ARM64EC and ARM64X hybrids. Their register numbers come from the
+/// ARM64 list. HybridX86ARM64 (CHPE) holds x86 code and is not one of them.
+inline bool isARM64CPUType(CPUType CPU) {
+  return CPU == CPUType::ARM64 || CPU == CPUType::ARM64EC ||
+         CPU == CPUType::ARM64X;
+}
+
 /// These values correspond to the CV_CFL_LANG enumeration in the Microsoft
 /// Debug Interface Access SDK, and are documented here:
 /// https://learn.microsoft.com/en-us/visualstudio/debugger/debug-interface-access/cv-cfl-lang

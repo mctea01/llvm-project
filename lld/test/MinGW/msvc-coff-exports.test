@@ -1,0 +1,142 @@
+# REQUIRES: x86
+## --msvc-coff DLL exports: --export-all-symbols with MSVC exclusions,
+## --exclude-libs, and --version-script turned into exports.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc main.s -o main.obj
+# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc lib.s -o lib.obj
+# RUN: llvm-mc -filetype=obj -triple=x86_64-pc-windows-msvc crt.s -o crt.obj
+# RUN: llvm-lib /out:mylib.lib lib.obj
+# RUN: llvm-lib /out:LIBCMT.lib crt.obj
+# RUN: llvm-mc -filetype=obj -triple=i686-pc-windows-msvc main32.s -o main32.obj
+
+## Nothing is exported automatically (unlike MinGW).
+# RUN: ld.lld -m i386pep --msvc-coff -shared -e DllMain -o none.dll main.obj
+# RUN: llvm-readobj --coff-exports none.dll | FileCheck --check-prefix=NONE %s
+# NONE-NOT: Name:
+
+## --export-all-symbols skips the CRT libraries, DllMain and MSVC COMDAT
+## constants; data is exported as DATA.
+# RUN: ld.lld -m i386pep --msvc-coff -shared -e DllMain --export-all-symbols \
+# RUN:   -o all.dll main.obj mylib.lib LIBCMT.lib -u libfunc -u crtfunc
+# RUN: llvm-readobj --coff-exports all.dll | FileCheck --check-prefix=ALL %s
+# ALL:      Name: ?baz@ns@@YAXXZ
+# ALL-NEXT: RVA:
+# ALL-NEXT: }
+# ALL:      Name: bar
+# ALL:      Name: foo
+# ALL:      Name: libfunc
+# ALL:      Name: var
+# ALL-NOT:  Name:
+# RUN: llvm-nm all.lib | FileCheck --check-prefix=IMPLIB %s
+# IMPLIB: T foo
+# IMPLIB: D __imp_var
+# IMPLIB-NOT: T var
+
+## --exclude-libs.
+# RUN: ld.lld -m i386pep --msvc-coff -shared -e DllMain --export-all-symbols \
+# RUN:   --exclude-libs=mylib.lib -o exlib.dll main.obj mylib.lib -u libfunc
+# RUN: llvm-readobj --coff-exports exlib.dll | FileCheck --check-prefix=EXLIB %s
+# RUN: ld.lld -m i386pep --msvc-coff -shared -e DllMain --export-all-symbols \
+# RUN:   --exclude-libs ALL -o exlib2.dll main.obj mylib.lib -u libfunc
+# RUN: llvm-readobj --coff-exports exlib2.dll | FileCheck --check-prefix=EXLIB %s
+# EXLIB: Name: foo
+# EXLIB-NOT: libfunc
+
+## Version script: global C and extern "C++" patterns are exported, the rest
+## is not.
+# RUN: ld.lld -m i386pep --msvc-coff -shared -e DllMain --version-script=v1.map \
+# RUN:   -o vs.dll main.obj
+# RUN: llvm-readobj --coff-exports vs.dll | FileCheck --check-prefix=VS %s
+# VS:      Name: ?baz@ns@@YAXXZ
+# VS:      Name: foo
+# VS-NOT:  Name:
+
+## local: names are kept out of --export-all-symbols.
+# RUN: ld.lld -m i386pep --msvc-coff -shared -e DllMain --export-all-symbols \
+# RUN:   --version-script=v2.map -o vs2.dll main.obj
+# RUN: llvm-readobj --coff-exports vs2.dll | FileCheck --check-prefix=VS2 %s
+# VS2: Name: foo
+# VS2-NOT: Name: bar
+
+## The options it generates for lld-link.
+# RUN: ld.lld -### -m i386pep --msvc-coff -shared --version-script=v1.map \
+# RUN:   main.obj 2>&1 | FileCheck --check-prefix=OPTS %s
+# OPTS: -exportglob:f* -exportglobcxx:ns::* -exportglob:quoted\*
+
+## i386: patterns match the C name without the leading underscore or the
+## stdcall suffix; stdcall exports keep their decoration, as with dllexport.
+# RUN: ld.lld -m i386pe --msvc-coff -shared -e _DllMain@12 -Xlink=-safeseh:no \
+# RUN:   --version-script=v3.map -o vs32.dll main32.obj
+# RUN: llvm-readobj --coff-exports vs32.dll | FileCheck --check-prefix=VS32 %s
+# VS32: Name: _sfun@4
+# VS32: Name: cfun
+# VS32-NOT: Name:
+
+## Without --msvc-coff, --version-script stays an error.
+# RUN: not ld.lld -m i386pep --version-script=v1.map main.obj 2>&1 \
+# RUN:   | FileCheck --check-prefix=MINGW %s
+# MINGW: error: unknown argument: --version-script=v1.map
+
+## lld-link accepts the glob options directly.
+# RUN: lld-link -dll -noentry -exportglob:b* -out:direct.dll main.obj
+# RUN: llvm-readobj --coff-exports direct.dll | FileCheck --check-prefix=DIRECT %s
+# DIRECT: Name: bar
+# DIRECT-NOT: Name: foo
+
+#--- main.s
+.text
+.globl foo
+foo: ret
+.globl bar
+bar: ret
+.globl "?baz@ns@@YAXXZ"
+"?baz@ns@@YAXXZ": ret
+.globl DllMain
+DllMain: movl $1, %eax
+  ret
+.data
+.globl var
+var: .long 1
+.section .rdata,"dr",discard,"??_C@_03ABC@abc?$AA@"
+.globl "??_C@_03ABC@abc?$AA@"
+"??_C@_03ABC@abc?$AA@": .asciz "abc"
+
+#--- lib.s
+.globl libfunc
+libfunc: ret
+
+#--- crt.s
+.globl crtfunc
+crtfunc: ret
+
+#--- main32.s
+.text
+.globl _cfun
+_cfun: ret
+.globl _sfun@4
+_sfun@4: ret $4
+.globl _other
+_other: ret
+.globl _DllMain@12
+_DllMain@12: movl $1, %eax
+  ret $12
+
+#--- v1.map
+# comment
+VERS_1.0 {
+  global:
+    f*;
+    extern "C++" {
+      ns::*;
+    };
+    "quoted*";
+  local:
+    *;
+};
+
+#--- v2.map
+{ local: bar; };
+
+#--- v3.map
+{ global: cfun; sfun; local: *; };

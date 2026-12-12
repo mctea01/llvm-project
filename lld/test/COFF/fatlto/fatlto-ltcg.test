@@ -1,0 +1,28 @@
+;; /ltcg (link.exe's whole program optimization switch) makes lld-link use the
+;; bitcode of fat LTO objects; an explicit /fat-lto-objects:no still wins.
+; REQUIRES: x86
+
+; RUN: rm -rf %t && split-file %s %t && cd %t
+; RUN: llc a.ll --filetype=obj -o a-fat.o
+; RUN: opt < a.ll --module-summary -o a.bc
+; RUN: llvm-objcopy --add-section=.llvm.lto=a.bc --set-section-flags=.llvm.lto=exclude a-fat.o
+; RUN: llc a.ll --filetype=obj -o a.o
+
+; RUN: lld-link /timestamp:0 /out:lto.exe /entry:main a.bc
+; RUN: lld-link /timestamp:0 /out:ltcg.exe /entry:main a-fat.o /ltcg
+; RUN: cmp ltcg.exe lto.exe
+; RUN: lld-link /timestamp:0 /out:ltcg-pgo.exe /entry:main a-fat.o -LTCG:PGOptimize
+; RUN: cmp ltcg-pgo.exe lto.exe
+
+; RUN: lld-link /timestamp:0 /out:native.exe /entry:main a.o
+; RUN: lld-link /timestamp:0 /out:ltcg-no.exe /entry:main a-fat.o /ltcg /fat-lto-objects:no
+; RUN: cmp ltcg-no.exe native.exe
+
+;--- a.ll
+target datalayout = "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-pc-windows-msvc"
+
+define dso_local i32 @main() {
+entry:
+  ret i32 0
+}

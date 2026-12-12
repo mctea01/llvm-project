@@ -19,6 +19,7 @@
 #include "llvm/DebugInfo/CodeView/RecordSerialization.h"
 #include "llvm/DebugInfo/CodeView/TypeIndex.h"
 #include "llvm/DebugInfo/CodeView/TypeRecord.h"
+#include "llvm/DebugInfo/CodeView/TypeRecordHelpers.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MD5.h"
 #include "llvm/Support/ScopedPrinter.h"
@@ -409,7 +410,38 @@ Error TypeRecordMapping::visitKnownRecord(CVType &CVR, ArrayRecord &Record) {
   return Error::success();
 }
 
+// LF_CLASS2 and friends: a 32-bit property field, the type indices, then the
+// member count and the size as numeric leaves. The upper half of the property
+// field is not modeled and reads back as zero.
+static Error mapUdtRecord2Prefix(CodeViewRecordIO &IO, ClassOptions &Options) {
+  std::string PropertiesNames = getFlagNames(
+      IO, static_cast<uint16_t>(Options), getClassOptionNames());
+  uint32_t Props = static_cast<uint16_t>(Options);
+  error(IO.mapInteger(Props, "Properties" + PropertiesNames));
+  Options = static_cast<ClassOptions>(Props & 0xffff);
+  return Error::success();
+}
+
+static Error mapUdtRecord2Count(CodeViewRecordIO &IO, uint16_t &MemberCount) {
+  uint64_t Count = MemberCount;
+  error(IO.mapEncodedInteger(Count, "MemberCount"));
+  MemberCount = static_cast<uint16_t>(std::min<uint64_t>(Count, UINT16_MAX));
+  return Error::success();
+}
+
 Error TypeRecordMapping::visitKnownRecord(CVType &CVR, ClassRecord &Record) {
+  if (isUdtRecord2(CVR.kind())) {
+    error(mapUdtRecord2Prefix(IO, Record.Options));
+    error(IO.mapInteger(Record.FieldList, "FieldList"));
+    error(IO.mapInteger(Record.DerivationList, "DerivedFrom"));
+    error(IO.mapInteger(Record.VTableShape, "VShape"));
+    error(mapUdtRecord2Count(IO, Record.MemberCount));
+    error(IO.mapEncodedInteger(Record.Size, "SizeOf"));
+    error(mapNameAndUniqueName(IO, Record.Name, Record.UniqueName,
+                               Record.hasUniqueName()));
+    return Error::success();
+  }
+
   assert((CVR.kind() == TypeLeafKind::LF_STRUCTURE) ||
          (CVR.kind() == TypeLeafKind::LF_CLASS) ||
          (CVR.kind() == TypeLeafKind::LF_INTERFACE));
@@ -429,6 +461,16 @@ Error TypeRecordMapping::visitKnownRecord(CVType &CVR, ClassRecord &Record) {
 }
 
 Error TypeRecordMapping::visitKnownRecord(CVType &CVR, UnionRecord &Record) {
+  if (isUdtRecord2(CVR.kind())) {
+    error(mapUdtRecord2Prefix(IO, Record.Options));
+    error(IO.mapInteger(Record.FieldList, "FieldList"));
+    error(mapUdtRecord2Count(IO, Record.MemberCount));
+    error(IO.mapEncodedInteger(Record.Size, "SizeOf"));
+    error(mapNameAndUniqueName(IO, Record.Name, Record.UniqueName,
+                               Record.hasUniqueName()));
+    return Error::success();
+  }
+
   std::string PropertiesNames = getFlagNames(
       IO, static_cast<uint16_t>(Record.Options), getClassOptionNames());
   error(IO.mapInteger(Record.MemberCount, "MemberCount"));

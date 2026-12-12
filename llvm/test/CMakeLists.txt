@@ -79,6 +79,7 @@ set(LLVM_TEST_DEPENDS
   llubi
   llvm-addr2line
   llvm-ar
+  llvm-armasm64
   llvm-as
   llvm-bcanalyzer
   llvm-bitcode-strip

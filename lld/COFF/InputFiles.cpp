@@ -26,6 +26,7 @@
 #include "llvm/DebugInfo/PDB/Native/PDBFile.h"
 #include "llvm/IR/Mangler.h"
 #include "llvm/LTO/LTO.h"
+#include "llvm/MC/TargetRegistry.h"
 #include "llvm/Object/Binary.h"
 #include "llvm/Object/COFF.h"
 #include "llvm/Object/COFFImportFile.h"
@@ -1368,9 +1369,10 @@ BitcodeFile::BitcodeFile(SymbolTable &symtab, MemoryBufferRef mb,
   obj.swap(o);
 }
 
-BitcodeFile *BitcodeFile::create(COFFLinkerContext &ctx, MemoryBufferRef mb,
-                                 StringRef archiveName,
-                                 uint64_t offsetInArchive, bool lazy) {
+static MemoryBufferRef bitcodeBufferRef(COFFLinkerContext &ctx,
+                                        MemoryBufferRef mb,
+                                        StringRef archiveName,
+                                        uint64_t offsetInArchive) {
   std::string path = mb.getBufferIdentifier().str();
   if (ctx.config.thinLTOIndexOnly)
     path = replaceThinLTOSuffix(mb.getBufferIdentifier(),
@@ -1389,8 +1391,37 @@ BitcodeFile *BitcodeFile::create(COFFLinkerContext &ctx, MemoryBufferRef mb,
                                          : archiveName +
                                                sys::path::filename(path) +
                                                utostr(offsetInArchive)));
+  return mbref;
+}
 
+BitcodeFile *BitcodeFile::create(COFFLinkerContext &ctx, MemoryBufferRef mb,
+                                 StringRef archiveName,
+                                 uint64_t offsetInArchive, bool lazy) {
+  MemoryBufferRef mbref =
+      bitcodeBufferRef(ctx, mb, archiveName, offsetInArchive);
   std::unique_ptr<lto::InputFile> obj = check(lto::InputFile::create(mbref));
+  obj->setArchivePathAndName(archiveName, mb.getBufferIdentifier());
+  return make<BitcodeFile>(ctx.getSymtab(getMachineType(obj.get())), mb, obj,
+                           lazy);
+}
+
+Expected<BitcodeFile *> BitcodeFile::tryCreate(COFFLinkerContext &ctx,
+                                               MemoryBufferRef mb,
+                                               StringRef archiveName,
+                                               uint64_t offsetInArchive,
+                                               bool lazy) {
+  MemoryBufferRef mbref =
+      bitcodeBufferRef(ctx, mb, archiveName, offsetInArchive);
+  Expected<std::unique_ptr<lto::InputFile>> objOrErr =
+      lto::InputFile::create(mbref);
+  if (!objOrErr)
+    return objOrErr.takeError();
+  std::unique_ptr<lto::InputFile> obj = std::move(*objOrErr);
+  // Bitcode for a target that is not built into this linker would only fail
+  // later, in LTO code generation.
+  std::string err;
+  if (!TargetRegistry::lookupTarget(Triple(obj->getTargetTriple()), err))
+    return createStringError(inconvertibleErrorCode(), err);
   obj->setArchivePathAndName(archiveName, mb.getBufferIdentifier());
   return make<BitcodeFile>(ctx.getSymtab(getMachineType(obj.get())), mb, obj,
                            lazy);

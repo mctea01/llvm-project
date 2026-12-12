@@ -7,6 +7,7 @@ BASE-NOT: -auto-import
 BASE-NOT: -runtime-pseudo-reloc
 BASE-NOT: -debug:dwarf
 BASE-NOT: -build-id
+BASE-NOT: -fat-lto-objects
 BASE:     -out:a.exe
 BASE-SAME: -machine:x64
 BASE-SAME: foo.obj
@@ -51,10 +52,26 @@ LIB3: {{[/\\]}}a{{[/\\]}}libfoo.a {{.*}}{{[/\\]}}c{{[/\\]}}libbar.a
 RUN: ld.lld -### -m i386pep --msvc-coff -lkernel32 -lws2_32.lib 2>&1 | FileCheck -check-prefix=LIB4 %s
 LIB4: kernel32.lib ws2_32.lib
 
-GNU options without a PE/COFF meaning are ignored with a warning.
-RUN: ld.lld -### -m i386pep --msvc-coff --version-script=foo.map -soname foo.dll foo.obj 2>&1 \
+GNU options without a PE/COFF meaning are ignored with a warning;
+--version-script controls exports (see msvc-coff-exports.test).
+RUN: ld.lld -### -m i386pep --msvc-coff -soname foo.dll foo.obj 2>&1 \
 RUN:   | FileCheck -check-prefix=IGN %s
-IGN: warning: parameter --version-script=foo.map has no effect on PE/COFF targets
+IGN: warning: parameter -soname foo.dll has no effect on PE/COFF targets
+RUN: not ld.lld -### -m i386pep --msvc-coff --version-script=missing.map foo.obj 2>&1 \
+RUN:   | FileCheck -check-prefix=NOMAP %s
+NOMAP: error: cannot open missing.map
 RUN: not ld.lld -### -m i386pep --version-script=foo.map foo.obj 2>&1 \
 RUN:   | FileCheck -check-prefix=IGN-MINGW %s
 IGN-MINGW: error: unknown argument: --version-script=foo.map
+
+Fat LTO objects: the COFF linker default applies unless asked explicitly.
+RUN: ld.lld -### -m i386pep --msvc-coff --fat-lto-objects foo.obj 2>&1 | FileCheck -check-prefix=FAT %s
+FAT: -fat-lto-objects{{ }}
+RUN: ld.lld -### -m i386pep --msvc-coff --no-fat-lto-objects foo.obj 2>&1 | FileCheck -check-prefix=NOFAT %s
+NOFAT: -fat-lto-objects:no
+
+--sysroot selects the MSVC sysroot.
+RUN: ld.lld -### -m i386pep --msvc-coff --sysroot=/xwin foo.obj 2>&1 | FileCheck -check-prefix=SYSROOT %s
+SYSROOT: -winsysroot:/xwin
+RUN: ld.lld -### -m i386pep --sysroot=/xwin foo.obj 2>&1 | FileCheck -check-prefix=SYSROOT-MINGW %s
+SYSROOT-MINGW-NOT: -winsysroot

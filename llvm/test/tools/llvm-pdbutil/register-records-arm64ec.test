@@ -1,0 +1,10 @@
+; ARM64EC code runs on the ARM64 register set, so a module compiled for
+; ARM64EC names its registers from the ARM64 list.
+
+; RUN: llvm-pdbutil yaml2pdb %p/Inputs/register-records-arm64ec.yaml --pdb=%t.pdb
+; RUN: llvm-pdbutil dump --symbols %t.pdb | FileCheck %s
+
+; CHECK: S_COMPILE3
+; CHECK: machine = arm64ec
+; CHECK: S_REGREL32 [size = {{[0-9]+}}] `local`
+; CHECK-NEXT: type = 0x0074 (int), register = ARM64_SP, offset = 56

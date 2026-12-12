@@ -255,6 +255,7 @@ tools.extend(
         "lli-child-target",
         "llubi",
         "llvm-ar",
+        "llvm-armasm64",
         "llvm-as",
         "llvm-addr2line",
         "llvm-bcanalyzer",

@@ -71,7 +71,7 @@ std::string LVCodeViewReader::formatRegisterId(RegisterId Register,
     default:
       break;
     }
-  } else if (CPU == CPUType::ARM64) {
+  } else if (isARM64CPUType(CPU)) {
     switch (Register) {
 #define CV_REGISTERS_ARM64
 #define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)

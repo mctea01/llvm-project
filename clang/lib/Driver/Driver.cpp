@@ -530,6 +530,18 @@ DerivedArgList *Driver::TranslateInputArgs(const InputArgList &Args) const {
   if (IsDXCMode() && !Args.hasArg(options::OPT_dxc_Fo))
     DAL->AddFlagArg(nullptr, Opts.getOption(options::OPT_S));
 
+  // clang-cl /GL (whole program optimization) produces ThinLTO objects. They
+  // are fat by default, so link.exe and lld-link without LTO still link their
+  // native code. An explicit -flto=, -fno-lto or -fno-fat-lto-objects wins.
+  if (IsCLMode() &&
+      Args.hasFlag(options::OPT__SLASH_GL, options::OPT__SLASH_GL_, false) &&
+      !Args.hasArgNoClaim(options::OPT_flto_EQ, options::OPT_fno_lto)) {
+    DAL->AddJoinedArg(nullptr, Opts.getOption(options::OPT_flto_EQ), "thin");
+    if (!Args.hasArgNoClaim(options::OPT_ffat_lto_objects,
+                            options::OPT_fno_fat_lto_objects))
+      DAL->AddFlagArg(nullptr, Opts.getOption(options::OPT_ffat_lto_objects));
+  }
+
   // Enforce -static if -miamcu is present.
   if (Args.hasFlag(options::OPT_miamcu, options::OPT_mno_iamcu, false))
     DAL->AddFlagArg(nullptr, Opts.getOption(options::OPT_static));
@@ -620,7 +632,9 @@ static llvm::Triple computeTargetTriple(const Driver &D, StringRef TargetTriple,
                                         const ArgList &Args,
                                         StringRef ArchName = "") {
   // FIXME: Already done in Compilation *Driver::BuildCompilation
-  if (const Arg *A = Args.getLastArg(options::OPT_target))
+  // (which may also have replaced an MSVC target by MinGW).
+  if (const Arg *A = Args.getLastArg(options::OPT_target);
+      A && !D.ImplicitMinGW)
     TargetTriple = A->getValue();
 
   llvm::Triple Target(llvm::Triple::normalize(TargetTriple));
@@ -1441,6 +1455,83 @@ bool Driver::loadDefaultConfigFiles(llvm::cl::ExpansionContext &ExpCtx) {
   return false;
 }
 
+void Driver::applyWindowsSysrootFallback(const ArgList &Args) {
+  // -fuse-ld=bfd selects another toolchain; lld-link, link and ld.lld are
+  // the MSVC toolchain's own linker styles (ld.lld means --msvc-coff).
+  StringRef UseLd = Args.getLastArgValue(options::OPT_fuse_ld_EQ);
+  if (IsCLMode() || IsDXCMode() || !SysRoot.empty() ||
+      Args.hasArg(options::OPT__SLASH_winsysroot,
+                  options::OPT__SLASH_vctoolsdir,
+                  options::OPT__SLASH_winsdkdir) ||
+      UseLd.starts_with_insensitive("bfd") ||
+      UseLd.equals_insensitive("lld-link") || UseLd.equals_insensitive("link") ||
+      UseLd.equals_insensitive("ld.lld"))
+    return;
+  // An explicit --target only takes part when it leaves the environment out
+  // (e.g. x86_64-pc-windows); x86_64-pc-windows-msvc keeps MSVC.
+  // Look at every component, since shorthands such as x86_64-windows-msvc
+  // are not in canonical order.
+  if (const Arg *A = Args.getLastArg(options::OPT_target)) {
+    SmallVector<StringRef, 4> Parts;
+    StringRef(A->getValue()).split(Parts, '-');
+    for (StringRef P : Parts)
+      if (llvm::Triple(("unknown-unknown-unknown-" + P).str())
+              .getEnvironment() != llvm::Triple::UnknownEnvironment)
+        return;
+  }
+  llvm::Triple T(llvm::Triple::normalize(TargetTriple));
+  if (T.getOS() != llvm::Triple::Win32 || !T.isWindowsMSVCEnvironment())
+    return;
+
+  // 1. <prefix>/sysroot/msvc, 2. Visual Studio (environment, setup API,
+  // registry): keep MSVC.
+  if (toolchains::MSVCToolChain::hasMSVCInstallation(*this))
+    return;
+
+  llvm::Triple GNU(T);
+  GNU.setVendorName("w64");
+  GNU.setEnvironment(llvm::Triple::GNU);
+  // Probe with the architecture that -m32/-m64 will select.
+  if (const Arg *A = Args.getLastArg(options::OPT_m32, options::OPT_m64)) {
+    llvm::Triple V = A->getOption().matches(options::OPT_m32)
+                         ? T.get32BitArchVariant()
+                         : T.get64BitArchVariant();
+    if (V.getArch() != llvm::Triple::UnknownArch && V.getArch() != T.getArch())
+      GNU.setArch(V.getArch());
+  }
+
+  // 3. <prefix>/sysroot/mingw, 4. a system mingw-w64 installation.
+  std::string MinGWRoot, ArchName;
+  toolchains::MinGW::FallbackSysroot Found =
+      toolchains::MinGW::findFallbackSysroot(*this, GNU, MinGWRoot, ArchName);
+  if (Found == toolchains::MinGW::FallbackSysroot::None)
+    return;
+
+  std::string MSVCRoot;
+  if (toolchains::MSVCToolChain::getPortableSysroot(*this, MSVCRoot) ==
+      toolchains::MSVCToolChain::PortableSysrootState::Incomplete)
+    Diag(diag::warn_drv_portable_msvc_sysroot_incomplete) << MSVCRoot;
+
+  // Use the spelling found on disk (e.g. i686, not i386), already adjusted
+  // for -m32/-m64, so that the MinGW toolchain finds the same directories.
+  // An arm64ec target sharing an aarch64 sysroot stays arm64ec.
+  llvm::Triple OnDisk(GNU);
+  OnDisk.setArchName(ArchName);
+  // ARM and Thumb share a sysroot (Windows on ARM is Thumb-2 only).
+  auto Family = [](const llvm::Triple &X) {
+    return X.getArch() == llvm::Triple::thumb ? llvm::Triple::arm
+                                              : X.getArch();
+  };
+  if (Family(OnDisk) == Family(GNU) &&
+      (OnDisk.getSubArch() == GNU.getSubArch() ||
+       GNU.getSubArch() == llvm::Triple::NoSubArch))
+    GNU = OnDisk;
+  TargetTriple = GNU.str();
+  if (Found == toolchains::MinGW::FallbackSysroot::Portable)
+    SysRoot = MinGWRoot;
+  ImplicitMinGW = true;
+}
+
 Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
   llvm::PrettyStackTraceString CrashInfo("Compilation construction");
 
@@ -1615,6 +1706,7 @@ Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
   }
   if (const Arg *A = Args.getLastArg(options::OPT__sysroot_EQ))
     SysRoot = A->getValue();
+  applyWindowsSysrootFallback(Args);
   if (const Arg *A = Args.getLastArg(options::OPT__dyld_prefix_EQ))
     DyldPrefix = A->getValue();
 
@@ -3247,7 +3339,18 @@ void Driver::BuildInputs(const ToolChain &TC, DerivedArgList &Args,
           Args.hasArgNoClaim(options::OPT_hipstdpar))
         Ty = types::TY_HIP;
 
-      if (DiagnoseInputExistence(Value, Ty, /*TypoCorrect=*/true))
+      // MSVC targets: a bare "name.obj" or "name.lib" that is not in the
+      // current directory is left to the linker, which searches its library
+      // paths like link.exe (e.g. setargv.obj or ole32.lib from the CRT and
+      // SDK). clang-cl already does this in DiagnoseInputExistence.
+      if (Ty == types::TY_Object && !IsCLMode() &&
+          TC.getTriple().isWindowsMSVCEnvironment() &&
+          llvm::sys::path::filename(Value) == Value &&
+          (StringRef(Value).ends_with_insensitive(".obj") ||
+           StringRef(Value).ends_with_insensitive(".lib")) &&
+          !getVFS().exists(Value))
+        Inputs.push_back(std::make_pair(Ty, A));
+      else if (DiagnoseInputExistence(Value, Ty, /*TypoCorrect=*/true))
         Inputs.push_back(std::make_pair(Ty, A));
 
     } else if (A->getOption().matches(options::OPT__SLASH_Tc)) {
@@ -4366,9 +4469,12 @@ void Driver::handleArguments(Compilation &C, DerivedArgList &Args,
       const ToolChain &TC = C.getDefaultToolChain();
       bool Portable = UseLinker.empty() && TC.getTriple().isOSBinFormatCOFF() &&
                       static_cast<const toolchains::MSVCToolChain &>(TC)
-                          .usingPortableSysroot();
+                          .defaultsToLLDLink();
+      // Fat LTO objects carry native code that any COFF linker can use.
+      bool FatLTO = Args.hasFlag(options::OPT_ffat_lto_objects,
+                                 options::OPT_fno_fat_lto_objects, false);
       if (!UseLinker.starts_with_insensitive("lld") &&
-          !UseLinker.equals_insensitive("ld.lld") && !Portable)
+          !UseLinker.equals_insensitive("ld.lld") && !Portable && !FatLTO)
         Diag(clang::diag::err_drv_lto_without_lld);
     }
 
@@ -5574,6 +5680,18 @@ void Driver::BuildJobs(Compilation &C) const {
       J.InProcess = false;
 
   markOffloadDeviceCC1JobsForParallelExecution(C);
+
+  // clang-cl /MP[N] is honored by Compilation::ExecuteJobs.
+  if (IsCLMode()) {
+    if (const Arg *A = C.getArgs().getLastArg(options::OPT__SLASH_MP)) {
+      unsigned N;
+      StringRef V = A->getValue();
+      if (!V.empty() && V.getAsInteger(10, N))
+        Diag(diag::err_drv_invalid_int_value) << A->getAsString(C.getArgs())
+                                              << V;
+      C.getArgs().ClaimAllArgs(options::OPT__SLASH_MP);
+    }
+  }
 
   if (CCPrintProcessStats) {
     C.setPostCallback([=](const Command &Cmd, int Res) {

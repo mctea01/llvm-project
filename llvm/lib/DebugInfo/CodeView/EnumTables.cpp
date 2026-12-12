@@ -75,7 +75,7 @@ EnumStrings<uint16_t> getRegisterNames(CPUType Cpu) {
 
   if (Cpu == CPUType::ARMNT) {
     return RegisterNames_ARM;
-  } else if (Cpu == CPUType::ARM64) {
+  } else if (isARM64CPUType(Cpu)) {
     return RegisterNames_ARM64;
   }
   return RegisterNames_X86;

@@ -178,6 +178,10 @@ static void translateToGNULinkArg(const ArgList &Args, StringRef A,
     Out.push_back("--pdb=");
   } else if (A.equals_insensitive("-nologo")) {
     // Not needed by the GNU front end.
+  } else if (A.equals_insensitive("-fat-lto-objects")) {
+    Out.push_back("--fat-lto-objects");
+  } else if (A.equals_insensitive("-fat-lto-objects:no")) {
+    Out.push_back("--no-fat-lto-objects");
   } else if (A.starts_with("-") || isMSVCSlashOption(A)) {
     Out.push_back(Args.MakeArgString("-Xlink=" + A));
   } else {
@@ -396,9 +400,17 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     CmdArgs.push_back(Args.MakeArgString("-debug"));
     CmdArgs.push_back(Args.MakeArgString("-incremental:no"));
     CmdArgs.push_back(TC.getCompilerRTArgString(Args, "asan_dynamic"));
+    // Pick the thunk for the CRT the objects were compiled with: the last of
+    // /MD, /MDd, /MT, /MTd, overridden by -fms-runtime-lib= as in
+    // Clang::AddClangCLArgs, or an explicit -D_DLL.
+    bool DynamicCRT = false;
+    if (const Arg *A = Args.getLastArg(options::OPT__SLASH_M_Group))
+      DynamicCRT = A->getOption().matches(options::OPT__SLASH_MD) ||
+                   A->getOption().matches(options::OPT__SLASH_MDd);
+    if (const Arg *A = Args.getLastArg(options::OPT_fms_runtime_lib_EQ))
+      DynamicCRT = StringRef(A->getValue()).starts_with("dll");
     auto defines = Args.getAllArgValues(options::OPT_D);
-    if (Args.hasArg(options::OPT__SLASH_MD, options::OPT__SLASH_MDd) ||
-        llvm::is_contained(defines, "_DLL")) {
+    if (DynamicCRT || llvm::is_contained(defines, "_DLL")) {
       // Make sure the dynamic runtime thunk is not optimized out at link time
       // to ensure proper SEH handling.
       CmdArgs.push_back(Args.MakeArgString(
@@ -482,7 +494,7 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (Linker.equals_insensitive("ld.lld")) {
     GNUStyle = true;
   } else if (Linker.equals_insensitive("lld") ||
-             (Linker.empty() && TC.usingPortableSysroot())) {
+             (Linker.empty() && TC.defaultsToLLDLink())) {
     GNUStyle = !C.getDriver().IsCLMode() && hasGNULinkerFlags(Args);
     Linker = "lld-link";
   }
@@ -507,9 +519,23 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     Linker = "lld-link";
 
   if (Linker == "lld-link" || GNUStyle) {
-    // Portable toolchain: never fall back to %LIB% from a host environment.
+    // Portable toolchain: the sysroot was chosen because INCLUDE/LIB are not
+    // set; keep lld-link on the library paths passed here.
     if (TC.usingPortableSysroot())
       CmdArgs.push_back("-lldignoreenv");
+    // The driver passes the library directories it chose itself, so keep
+    // lld-link from adding <prefix>/sysroot/msvc on its own (which would also
+    // defeat an explicit /winsysroot, /vctoolsdir or /winsdkdir).
+    if (TC.hasPortableSysrootDir())
+      CmdArgs.push_back("-portablesysroot:no");
+    // Use (or ignore) the bitcode in fat LTO objects as requested; without
+    // either flag the linker default applies.
+    if (const Arg *FatArg = Args.getLastArg(options::OPT_ffat_lto_objects,
+                                            options::OPT_fno_fat_lto_objects))
+      CmdArgs.push_back(
+          FatArg->getOption().matches(options::OPT_ffat_lto_objects)
+              ? "-fat-lto-objects"
+              : "-fat-lto-objects:no");
     for (Arg *A : Args.filtered(options::OPT_vfsoverlay))
       CmdArgs.push_back(
           Args.MakeArgString(std::string("/vfsoverlay:") + A->getValue()));
@@ -733,19 +759,27 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
     WinSysRoot = A->getValue();
 
   // Portable toolchain: use <driver dir>/../sysroot/msvc as an implicit
-  // /winsysroot unless the user selected a sysroot or SDK explicitly.
+  // /winsysroot unless the user selected a sysroot or SDK explicitly, or set
+  // INCLUDE/LIB (e.g. a vcvars environment). In that case those variables are
+  // used alone, as upstream, so headers and libraries from two different
+  // CRT/SDK installations are never mixed.
   if (!VCToolsDir && !WinSdkDir && !WinSysRoot &&
       !Args.hasArg(options::OPT__sysroot_EQ)) {
-    SmallString<128> Root(getPortablePrefix());
-    llvm::sys::path::append(Root, "sysroot", "msvc");
-    SmallString<128> VCDir(Root), SDKDir(Root);
-    llvm::sys::path::append(VCDir, "VC", "Tools", "MSVC");
-    llvm::sys::path::append(SDKDir, "Windows Kits");
-    if (getVFS().exists(VCDir) && getVFS().exists(SDKDir)) {
-      PortableSysRoot = std::string(Root);
+    std::string Root;
+    switch (getPortableSysroot(D, Root)) {
+    case PortableSysrootState::Complete:
+      if (hasMSVCEnvironmentPaths()) {
+        PortableSysrootSkippedForEnv = true;
+        break;
+      }
+      PortableSysRoot = std::move(Root);
       WinSysRoot = StringRef(*PortableSysRoot);
-    } else if (getVFS().exists(Root)) {
+      break;
+    case PortableSysrootState::Incomplete:
       D.Diag(diag::warn_drv_portable_msvc_sysroot_incomplete) << Root;
+      break;
+    case PortableSysrootState::Missing:
+      break;
     }
   }
 
@@ -764,11 +798,64 @@ MSVCToolChain::MSVCToolChain(const Driver &D, const llvm::Triple &Triple,
   loadMultilibsFromYAML(Args, D);
 }
 
+bool MSVCToolChain::hasPortableSysrootDir() const {
+  SmallString<128> Root(getPortablePrefix());
+  llvm::sys::path::append(Root, "sysroot", "msvc");
+  return getVFS().exists(Root);
+}
+
 std::string MSVCToolChain::getPortablePrefix() const {
   SmallString<128> P(getDriver().Dir);
   llvm::sys::path::append(P, "..");
   llvm::sys::path::remove_dots(P, /*remove_dot_dot=*/true);
   return std::string(P);
+}
+
+static std::string portablePrefix(const Driver &D) {
+  SmallString<128> P(D.Dir);
+  llvm::sys::path::append(P, "..");
+  llvm::sys::path::remove_dots(P, /*remove_dot_dot=*/true);
+  return std::string(P);
+}
+
+MSVCToolChain::PortableSysrootState
+MSVCToolChain::getPortableSysroot(const Driver &D, std::string &Root) {
+  SmallString<128> P(portablePrefix(D));
+  llvm::sys::path::append(P, "sysroot", "msvc");
+  Root = std::string(P);
+  SmallString<128> VCDir(P), SDKDir(P);
+  llvm::sys::path::append(VCDir, "VC", "Tools", "MSVC");
+  llvm::sys::path::append(SDKDir, "Windows Kits");
+  if (D.getVFS().exists(VCDir) && D.getVFS().exists(SDKDir))
+    return PortableSysrootState::Complete;
+  if (D.getVFS().exists(P))
+    return PortableSysrootState::Incomplete;
+  return PortableSysrootState::Missing;
+}
+
+bool MSVCToolChain::hasMSVCEnvironmentPaths() {
+  for (const char *Var : {"INCLUDE", "EXTERNAL_INCLUDE", "LIB"})
+    if (std::optional<std::string> V = llvm::sys::Process::GetEnv(Var))
+      if (!StringRef(*V).trim().empty())
+        return true;
+  return false;
+}
+
+bool MSVCToolChain::hasMSVCInstallation(const Driver &D) {
+  // INCLUDE/LIB set by the user (e.g. a vcvars environment) select MSVC
+  // without probing for an installation.
+  if (hasMSVCEnvironmentPaths())
+    return true;
+  std::string Root;
+  if (getPortableSysroot(D, Root) == PortableSysrootState::Complete)
+    return true;
+  std::string VCToolChainPath;
+  llvm::ToolsetLayout Layout;
+  return llvm::findVCToolChainViaEnvironment(D.getVFS(), VCToolChainPath,
+                                             Layout) ||
+         llvm::findVCToolChainViaSetupConfig(D.getVFS(), std::nullopt,
+                                             VCToolChainPath, Layout) ||
+         llvm::findVCToolChainViaRegistry(VCToolChainPath, Layout);
 }
 
 Tool *MSVCToolChain::getTool(Action::ActionClass AC) const {
@@ -1051,9 +1138,9 @@ void MSVCToolChain::AddClangSystemIncludeArgs(const ArgList &DriverArgs,
 
   // Honor %INCLUDE% and %EXTERNAL_INCLUDE%. It should have essential search
   // paths set by vcvarsall.bat. Skip if the user expressly set any of the
-  // Windows SDK or VC Tools options.
-  if (!usingPortableSysroot() &&
-      !DriverArgs.hasArg(
+  // Windows SDK or VC Tools options. (The portable sysroot is not used when
+  // they are set.)
+  if (!DriverArgs.hasArg(
           options::OPT__SLASH_vctoolsdir, options::OPT__SLASH_vctoolsversion,
           options::OPT__SLASH_winsysroot, options::OPT__SLASH_winsdkdir,
           options::OPT__SLASH_winsdkversion)) {

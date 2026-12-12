@@ -139,13 +139,37 @@ public:
 
   /// True when the MSVC CRT and Windows SDK come from the portable sysroot
   /// located at <driver dir>/../sysroot/msvc (an `xwin splat
-  /// --use-winsysroot-style` layout). In that mode the INCLUDE/LIB
-  /// environment variables are ignored and the global <prefix>/include and
-  /// <prefix>/lib directories are added to the search paths.
+  /// --use-winsysroot-style` layout). It is not used when INCLUDE,
+  /// EXTERNAL_INCLUDE or LIB are set. In that mode the global <prefix>/include
+  /// and <prefix>/lib directories are added to the search paths.
   bool usingPortableSysroot() const { return PortableSysRoot.has_value(); }
+
+  /// The portable toolchain links with lld-link by default, also when the
+  /// sysroot is skipped because INCLUDE/LIB are set.
+  bool defaultsToLLDLink() const {
+    return usingPortableSysroot() || PortableSysrootSkippedForEnv;
+  }
 
   /// Returns <driver dir>/.. (the toolchain install prefix).
   std::string getPortablePrefix() const;
+  // <prefix>/sysroot/msvc exists, whether or not it is used for this
+  // compilation.
+  bool hasPortableSysrootDir() const;
+
+  enum class PortableSysrootState { Missing, Incomplete, Complete };
+
+  /// Checks <driver dir>/../sysroot/msvc and stores its path in Root.
+  static PortableSysrootState getPortableSysroot(const Driver &D,
+                                                 std::string &Root);
+
+  /// True if INCLUDE, EXTERNAL_INCLUDE or LIB is set to a non-empty value.
+  static bool hasMSVCEnvironmentPaths();
+
+  /// True if an MSVC CRT can be used without explicit options: INCLUDE/LIB
+  /// are set (no installation is probed then), a complete portable sysroot,
+  /// or Visual Studio found through the environment, the Setup Configuration
+  /// API or the registry.
+  static bool hasMSVCInstallation(const Driver &D);
 
   void
   addClangTargetOptions(const llvm::opt::ArgList &DriverArgs,
@@ -167,6 +191,7 @@ protected:
 private:
   std::optional<llvm::StringRef> WinSdkDir, WinSdkVersion, WinSysRoot;
   std::optional<std::string> PortableSysRoot;
+  bool PortableSysrootSkippedForEnv = false;
   std::string VCToolChainPath;
   llvm::ToolsetLayout VSLayout = llvm::ToolsetLayout::OlderVS;
   LazyDetector<CudaInstallationDetector> CudaInstallation;

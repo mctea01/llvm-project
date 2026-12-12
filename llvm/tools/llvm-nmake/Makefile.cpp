@@ -139,8 +139,10 @@ static std::string stripComment(StringRef S) {
 }
 
 // True when the line ends with an unescaped continuation backslash or caret.
+// As in Microsoft NMAKE the character must be the very last one: "\ " with
+// trailing blanks is a literal backslash (TARGET_DIR = .\output\ ).
 static bool continues(StringRef S) {
-  S = S.rtrim(" \t\r");
+  S = S.rtrim("\r");
   if (S.empty())
     return false;
   char Last = S.back();
@@ -347,8 +349,14 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
   std::string Stem = sys::path::stem(Name).str();
   const InferenceRule *Best = nullptr;
   int BestRank = 0;
+  bool BestHasPath = false;
   std::string BestSource;
-  for (const InferenceRule &R : Rules) {
+  // Later definitions come first, so a makefile rule beats a predefined or
+  // TOOLS.INI one for the same suffixes, and a rule with {paths} beats one
+  // without at the same suffix priority.
+  for (auto It = Rules.rbegin(); It != Rules.rend(); ++It) {
+    const InferenceRule &R = *It;
+    bool HasPath = !R.FromPath.empty() || !R.ToPath.empty();
     if (!StringRef(R.ToExt).equals_insensitive(Ext))
       continue;
     if (!R.ToPath.empty() && !equalsPath(Dir, R.ToPath))
@@ -358,7 +366,8 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
     // dependent may have a higher priority than it.
     if (Rank < 0 || Rank > MaxRank)
       continue;
-    if (Best && Rank >= BestRank)
+    if (Best &&
+        (Rank > BestRank || (Rank == BestRank && (BestHasPath || !HasPath))))
       continue;
     std::string Src =
         joinPath(R.FromPath.empty() ? (R.ToPath.empty() ? Dir : std::string())
@@ -369,6 +378,7 @@ const InferenceRule *Makefile::findRule(StringRef TargetName,
       continue;
     Best = &R;
     BestRank = Rank;
+    BestHasPath = HasPath;
     BestSource = Src;
   }
   if (Best && Source)
@@ -730,20 +740,19 @@ bool Makefile::inferenceRuleLine(StringRef Left, bool Batch, StringRef Cmd,
   if (R.ToPath == ".")
     R.ToPath.clear();
   R.Batch = Batch;
-  int Index = -1;
+  // A redefinition replaces the old rule and, like any later definition,
+  // takes precedence over rules defined before it, so it moves to the end.
   for (size_t I = 0; I < Rules.size(); ++I) {
     InferenceRule &O = Rules[I];
     if (StringRef(O.FromExt).equals_insensitive(R.FromExt) &&
         StringRef(O.ToExt).equals_insensitive(R.ToExt) &&
-        equalsPath(O.FromPath, R.FromPath) && equalsPath(O.ToPath, R.ToPath))
-      Index = (int)I;
+        equalsPath(O.FromPath, R.FromPath) && equalsPath(O.ToPath, R.ToPath)) {
+      Rules.erase(Rules.begin() + I);
+      break;
+    }
   }
-  if (Index >= 0)
-    Rules[Index] = std::move(R);
-  else {
-    Index = (int)Rules.size();
-    Rules.push_back(std::move(R));
-  }
+  int Index = (int)Rules.size();
+  Rules.push_back(std::move(R));
   CurRule = Index;
   if (!Cmd.trim().empty())
     addCommand(Cmd.trim(), {}, Where);
@@ -1279,7 +1288,8 @@ private:
       Pos = E;
       return make(MF.getMacro(parenArg()) != nullptr);
     }
-    if (Word == "EXIST") {
+    // Microsoft NMAKE also accepts EXISTS, which SQLite's Makefile.msc uses.
+    if (Word == "EXIST" || Word == "EXISTS") {
       Pos = E;
       return make(fileExists(unquote(parenArg())));
     }

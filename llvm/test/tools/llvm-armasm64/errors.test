@@ -1,0 +1,30 @@
+## Diagnostics name the original file and line, from the translator and from
+## the assembler, and no object file is left behind on errors.
+
+# RUN: rm -rf %t && mkdir %t && cd %t
+# RUN: not llvm-armasm64 -nologo %S/Inputs/errors.asm -o errors.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=MC -DFILE=%S/Inputs/errors.asm
+# RUN: not ls errors.obj
+# MC:      [[FILE]](3) : error: unrecognized instruction mnemonic
+# MC-NEXT:  bogus x0
+## Errors inside a macro point at the line of the macro body.
+# MC-NEXT: [[FILE]](7) : error: expected compatible register or logical immediate
+# MC-NEXT:  mov x0, #99999999
+# MC-NEXT: [[FILE]](4) : error: directional label undefined
+# MC-NEXT:  b %F7
+
+# RUN: not llvm-armasm64 -nologo %S/Inputs/unsupported.asm -o u.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=XLATE -DFILE=%S/Inputs/unsupported.asm
+# XLATE:      [[FILE]](1) : error: AREA attribute THUMB is not supported by armasm64
+# XLATE:      [[FILE]](2) : error: THUMB is not supported by armasm64
+# XLATE:      [[FILE]](3) : warning: PRESERVE8 is not supported by armasm64 and is ignored
+# XLATE:      [[FILE]](4) : error: assertion failed: 1 = 2
+# XLATE:      [[FILE]](5) : note: just a note
+# XLATE:      [[FILE]](6) : error: stop here
+# XLATE:      [[FILE]](7) : error: IF without ENDIF
+
+## -nowarn drops warnings but keeps errors.
+# RUN: not llvm-armasm64 -nologo -nowarn %S/Inputs/unsupported.asm -o u.obj 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=NOWARN
+# NOWARN-NOT: warning:
+# NOWARN:     error: stop here

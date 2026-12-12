@@ -252,7 +252,6 @@ public:
     return ProcStat;
   }
 
-protected:
   /// Optionally print the filenames to be compiled
   void PrintFileNames() const;
 };

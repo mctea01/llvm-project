@@ -66,6 +66,26 @@ public:
   static void fixTripleArch(const Driver &D, llvm::Triple &Triple,
                             const llvm::opt::ArgList &Args);
 
+  enum class FallbackSysroot { None, Portable, System };
+
+  /// Used when no MSVC CRT is found for the default target. Checks
+  /// <driver dir>/../sysroot/mingw (an llvm-mingw or mingw-w64 tree, stored
+  /// in PortableRoot), then the regular MinGW detection (a sysroot next to
+  /// clang or a mingw-w64 gcc in PATH). ArchName receives the architecture
+  /// spelling that matched (e.g. i686 for x86).
+  static FallbackSysroot findFallbackSysroot(const Driver &D,
+                                             const llvm::Triple &T,
+                                             std::string &PortableRoot,
+                                             std::string &ArchName);
+
+  RuntimeLibType
+  GetRuntimeLibType(const llvm::opt::ArgList &Args) const override;
+  CXXStdlibType GetCXXStdlibType(const llvm::opt::ArgList &Args) const override;
+  UnwindLibType GetUnwindLibType(const llvm::opt::ArgList &Args) const override;
+  std::string getCompilerRT(const llvm::opt::ArgList &Args, StringRef Component,
+                            FileType Type = ToolChain::FT_Static,
+                            bool IsFortran = false) const override;
+
   bool HasNativeLLVMSupport() const override;
 
   UnwindTableLevel

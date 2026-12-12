@@ -406,6 +406,11 @@ public:
   static BitcodeFile *create(COFFLinkerContext &ctx, MemoryBufferRef mb,
                              StringRef archiveName, uint64_t offsetInArchive,
                              bool lazy);
+  // Like create(), but returns an error instead of failing the link when the
+  // bitcode cannot be read or its target is not supported by this linker.
+  static llvm::Expected<BitcodeFile *>
+  tryCreate(COFFLinkerContext &ctx, MemoryBufferRef mb, StringRef archiveName,
+            uint64_t offsetInArchive, bool lazy);
   static bool classof(const InputFile *f) { return f->kind() == BitcodeKind; }
   ArrayRef<Symbol *> getSymbols() { return symbols; }
   MachineTypes getMachineType() const override {

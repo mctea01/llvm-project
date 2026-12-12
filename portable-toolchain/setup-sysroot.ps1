@@ -7,6 +7,7 @@ param(
     [string[]]$Arch = @(),
     [string]$Xwin = "xwin",
     [string]$Variant = "desktop",
+    [string]$ManifestVersion = "17",
     [switch]$AcceptLicense,
     [switch]$DebugLibs = $true,
     [ValidateSet("x64", "x86", "arm64", "arm")]
@@ -77,7 +78,7 @@ Write-Host ("Architectures: " + ($archList -join ", "))
 if ($ReuseSysroot) {
     Write-Host "Reusing existing xwin sysroot: $out"
 } else {
-    $xargs = @("--accept-license", "--manifest-version", "17", "--cache-dir", $cache, "--arch", ($archList -join ","), "--variant", $Variant)
+    $xargs = @("--accept-license", "--manifest-version", $ManifestVersion, "--cache-dir", $cache, "--arch", ($archList -join ","), "--variant", $Variant)
     if ($ATL) { $xargs += '--include-atl' }
     if ($DebugRuntime) { $xargs += '--include-debug-runtime' }
     # clang /winsysroot expects MS arch names (x64, arm64); Windows needs no case-fix symlinks.
@@ -107,7 +108,7 @@ if ($ATL -and -not (Test-Path -LiteralPath (Join-Path $crt.FullName 'include/atl
 
 # Use the catalog selected by this xwin run, never an arbitrary older .vsman.
 $dl = Join-Path $cache 'dl'
-$channelPath = Join-Path $dl 'manifest_17.json'
+$channelPath = Join-Path $dl "manifest_$ManifestVersion.json"
 if (![IO.File]::Exists($channelPath)) { throw "Missing $channelPath. Run setup without -ReuseSysroot." }
 $channel = Get-Content -Raw -Encoding UTF8 -LiteralPath $channelPath | ConvertFrom-Json
 $item = $channel.channelItems | Where-Object { $_.type -eq 'Manifest' -and $_.payloads } | Select-Object -First 1
@@ -117,17 +118,15 @@ $catalogId = ([string]$payload.sha256).ToLowerInvariant()
 if ($catalogId -notmatch '^[0-9a-f]{64}$') { throw "Invalid catalog ID in $channelPath" }
 $catalog = Join-Path $dl "pkg_manifest_$catalogId.vsman"
 
-# xwin 0.10.0 src/manifest.rs uses the channel hash as a cache key. The
-# published .vsman may differ. Pin the actual Microsoft 17.14.37906.3 file
-# verified from its HTTPS URL, and recheck unrecognized versions against the CDN.
-$known = @{
-    'da49c304df0fff4e75c20849171840a06840e845ce814104d709dfb5cd461668' = 'd1d8109899558618035724949673f69f8c1b5704f542a2e76f31d87e425d5710'
-}
+# xwin caches the catalog under the hash listed in the channel manifest, but
+# the published .vsman can differ from that hash. A catalog that matches
+# neither that hash nor an earlier verified download is fetched again from
+# the HTTPS URL in the channel and checked against its build version.
 $catalogHash = ''
 if ([IO.File]::Exists($catalog)) { $catalogHash = (Get-FileHash -LiteralPath $catalog -Algorithm SHA256).Hash.ToLowerInvariant() }
 $checked = "$catalog.checked.sha256"
 $previous = if ([IO.File]::Exists($checked)) { [IO.File]::ReadAllText($checked).Trim() } else { '' }
-$trusted = $catalogHash -and ($catalogHash -eq $catalogId -or $catalogHash -eq $known[$catalogId] -or $catalogHash -eq $previous)
+$trusted = $catalogHash -and ($catalogHash -eq $catalogId -or $catalogHash -eq $previous)
 $source = $catalog
 try {
     if (!$trusted) {

@@ -650,3 +650,44 @@ function(add_security_warnings out_flags macosx_sdk_version)
 
   set(${out_flags} "${flags}" PARENT_SCOPE)
 endfunction()
+
+# Returns in out_cflags the flags that decide how compiler-rt libraries are
+# compiled with respect to LTO, and in out_ldflags the matching link flags.
+# By default the libraries are built with -fno-lto so that non-LTO links can
+# use them. When LLVM_ENABLE_LTO and LLVM_ENABLE_FATLTO are both set and the
+# compiler is Clang targeting ELF or COFF, the libraries are built as fat LTO
+# objects instead: they carry native code for non-LTO links next to the bitcode
+# used by LTO links. GPU builds always produce bitcode and get no flags here.
+function(get_compiler_rt_lto_flags out_cflags out_ldflags)
+  set(cflags "")
+  set(ldflags "")
+  if(COMPILER_RT_GPU_BUILD)
+    # Nothing to do: the GPU libraries are distributed as LLVM IR.
+  elseif(LLVM_ENABLE_LTO AND LLVM_ENABLE_FATLTO AND NOT APPLE AND
+         CMAKE_C_COMPILER_ID MATCHES "Clang")
+    string(TOUPPER "${LLVM_ENABLE_LTO}" mode)
+    if(mode STREQUAL "THIN")
+      set(mode thin)
+    else()
+      set(mode full)
+    endif()
+    if(MSVC)
+      # clang-cl only forwards -ffat-lto-objects through /clang:.
+      set(cflags -flto=${mode} /clang:-ffat-lto-objects)
+      # lld-link uses the bitcode with /fat-lto-objects; another linker such
+      # as link.exe gets /LTCG and links the native code of the fat objects.
+      if(CMAKE_LINKER MATCHES "lld-link")
+        set(ldflags /fat-lto-objects)
+      else()
+        set(ldflags /LTCG)
+      endif()
+    else()
+      set(cflags -flto=${mode} -ffat-lto-objects)
+      set(ldflags -flto=${mode} -ffat-lto-objects)
+    endif()
+  elseif(COMPILER_RT_HAS_FNO_LTO_FLAG)
+    set(cflags -fno-lto)
+  endif()
+  set(${out_cflags} ${cflags} PARENT_SCOPE)
+  set(${out_ldflags} ${ldflags} PARENT_SCOPE)
+endfunction()

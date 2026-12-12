@@ -1,0 +1,48 @@
+# UNSUPPORTED: system-windows
+## Patterns from real makefiles: a {path} rule beats the predefined .c.obj,
+## also with macros and trailing slashes in the paths (LAME's Makefile.MSVC), a later rule for the same suffixes beats an
+## earlier one, and EXISTS() is accepted like EXIST() (SQLite's Makefile.msc).
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-nmake /nologo /n /f r.mak CC=cc | FileCheck %s
+# CHECK: path rule src/a.obj
+# CHECK: lame rule lib/c.obj from ./lib/c.c
+# CHECK: later rule b.obj
+# CHECK: redefined a rule out/x.obj from a/x.c
+# CHECK: found=yes
+
+#--- r.mak
+.c.obj:
+    echo first rule $@
+
+.c.obj:
+    echo later rule $@
+
+{src}.c{src}.obj:
+    echo path rule $@
+
+srcdir = .
+{$(srcdir)/lib/}.c{lib/}.obj:
+    echo lame rule $@ from $<
+
+{a}.c{out}.obj:
+    echo first a rule $@
+
+{b}.c{out}.obj:
+    echo b rule $@
+
+{a}.c{out}.obj:
+    echo redefined a rule $@ from $<
+
+!IF EXISTS("r.mak")
+FOUND = yes
+!ENDIF
+
+all: src/a.obj lib/c.obj b.obj out/x.obj
+    echo found=$(FOUND)
+
+#--- src/a.c
+#--- b.c
+#--- lib/c.c
+#--- a/x.c
+#--- b/x.c

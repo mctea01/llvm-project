@@ -312,7 +312,7 @@ static std::string formatRegisterId(RegisterId Id, CPUType Cpu) {
     default:
       break;
     }
-  } else if (Cpu == CPUType::ARM64) {
+  } else if (isARM64CPUType(Cpu)) {
     switch (Id) {
 #define CV_REGISTERS_ARM64
 #define CV_REGISTER(name, val) RETURN_CASE(RegisterId, name, #name)

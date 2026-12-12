@@ -6,14 +6,34 @@
 
 | 範圍 | 檔案 | 行為 |
 |---|---|---|
-| 可攜 sysroot | `clang/lib/Driver/ToolChains/MSVC.cpp` | `<prefix>/sysroot/msvc` 存在且為 xwin winsysroot 版面時，視同隱含的 `/winsysroot`；忽略 `INCLUDE`/`LIB`；自動加入 `<prefix>/include` 與 `<prefix>/lib`；預設連結器為 `lld-link`。`--sysroot`、`/winsysroot`、`/vctoolsdir`、`/winsdkdir`、`-nostdinc`、`-nostdlib`、`-fuse-ld=` 皆優先 |
+| 可攜 sysroot | `clang/lib/Driver/ToolChains/MSVC.cpp` | `<prefix>/sysroot/msvc` 存在且為 xwin winsysroot 版面時，視同隱含的 `/winsysroot`；`INCLUDE`/`EXTERNAL_INCLUDE`/`LIB` 任一有設定（非空）時只用這些環境變數、不使用 sysroot，避免混用兩套 CRT/SDK（預設連結器仍是 `lld-link`）；自動加入 `<prefix>/include` 與 `<prefix>/lib`；預設連結器為 `lld-link`。`--sysroot`、`/winsysroot`、`/vctoolsdir`、`/winsdkdir`、`-nostdinc`、`-nostdlib`、`-fuse-ld=` 皆優先 |
+| sysroot 備援 | `clang/lib/Driver/Driver.cpp`、`ToolChains/MSVC.cpp`、`ToolChains/MinGW.cpp` | 隱含的 MSVC 目標（預設 triple，或未寫環境的 `--target`，例如 `x86_64-pc-windows`）若有設定 `INCLUDE`/`EXTERNAL_INCLUDE`/`LIB`，直接維持 MSVC，不做任何安裝偵測；否則依序嘗試：1. `<prefix>/sysroot/msvc`；2. 系統 MSVC（vcvars 環境、VS 安裝程式、登錄檔）；3. `<prefix>/sysroot/mingw`（llvm-mingw 或 mingw-w64 目錄，視同 `--sysroot`）；4. 系統 MinGW（clang 旁的 `<arch>-w64-mingw32`，或 PATH 上的 `<arch>-w64-mingw32-gcc`）。3、4 會把目標改成 `<arch>-w64-windows-gnu`；有 gcc 時預設 libgcc/libstdc++，否則 compiler-rt/libc++/libunwind，compiler-rt 找不到時改用 sysroot 內 `lib/clang/<版本>/lib/windows` 的版本。都找不到時維持 MSVC。寫明 `-msvc` 的 `--target`、clang-cl、`as` 模式、`--sysroot`、`/winsysroot`、`/vctoolsdir`、`/winsdkdir`、`-fuse-ld=lld-link`/`link`/`ld.lld`/`bfd` 不套用備援 |
 | 連結器風格 | 同上 | `-fuse-ld=ld.lld` 強制 GNU；`-fuse-ld=lld-link` 強制 MSVC；`-fuse-ld=lld` 或未指定時，`-Wl`/`-Xlinker`/`-z` 含 GNU ld 選項就改呼叫 `ld.lld -m <emu> --msvc-coff`，否則 `lld-link`。clang-cl 不會自動切換 |
 | `as` 模式 | `clang/tools/driver/driver.cpp`、`clang/lib/Driver/ToolChain.cpp` | 以 `as` 或 `<triple>-as` 名稱執行 clang 時，行為同 GNU as（預設讀 stdin、輸出 a.out，轉換 `--64`、`--defsym`、`--gdwarf-N` 等） |
 | COFF 組譯器 | `llvm/lib/MC/MCParser/COFFAsmParser.cpp` | 接受 `.type sym,@function`、`.size`、`.ident`、`.version`；MSVC 環境另接受 `.hidden` 等，`.rodata*` 對應 `.rdata[$x]`，`.text.x`/`.data.x`/`.bss.x` 對應 `$` 分組，ELF 旗標語法，忽略 `.note.GNU-stack`。MinGW 行為不變 |
 | llvm-rc | `llvm/tools/llvm-rc/llvm-rc.cpp` | 偵測到 `-O`、`-J`、`-F`、`-o`、`--xxx` 等 GNU windres 專屬旗標時自動切換 windres 模式；預設目標為 MSVC 的工具鏈中，windres 預設改用 MSVC triple |
 | llvm-ml | `llvm/lib/MC/MCParser/MasmParser.cpp`、`llvm/lib/Target/X86/AsmParser/X86AsmParser.cpp` | HLL 指令 `.IF`/`.ELSEIF`/`.ELSE`/`.ENDIF`、`.WHILE`/`.ENDW`、`.REPEAT`/`.UNTIL`/`.UNTILCXZ`、`.BREAK`/`.CONTINUE [.IF]`（支援 `&&`、`\|\|`、`!`、括號、`CARRY?` 等旗標；有 SBYTE/SWORD/SDWORD/SQWORD 型別時用有號比較）；字串函式 `@SubStr`/`@InStr`/`@SizeStr` 與 `CATSTR`/`SUBSTR`/`INSTR`/`SIZESTR`；`ASSUME reg:ptr type` 讓 `[reg].field` 解析欄位並推導 `[reg]` 寬度 |
-| LLD | `lld/MinGW/Driver.cpp`、`lld/MinGW/Options.td` | 新增 `--msvc-coff`：不傳 `-lldmingw`（無 auto-import、pseudo relocation、全符號匯出）、`-shared` 自動產生同名 `.lib`、`-lfoo` 依序找 `foo.lib`、`libfoo.lib`、`libfoo.a`，找不到交給 lld-link 的 libpath；`--version-script`、`-soname` 警告後忽略 |
+| LLD | `lld/MinGW/Driver.cpp`、`lld/MinGW/Options.td` | 新增 `--msvc-coff`：不傳 `-lldmingw`（無 auto-import、pseudo relocation、全符號匯出）、`-shared` 自動產生同名 `.lib`、`-lfoo` 依序找 `foo.lib`、`libfoo.lib`、`libfoo.a`，找不到交給 lld-link 的 libpath；`-soname` 警告後忽略；DLL 匯出見下方「DLL 匯出」；未給 `-m` 時依第一個輸入物件推導機器類型（也不再需要 `-m` 才進 PE 模式）；`--sysroot=<dir>` 轉為 `/winsysroot:<dir>` |
+| lld-link 可攜 sysroot | `lld/COFF/Driver.cpp` | 直接執行 lld-link（含 `link` 別名、`ld.lld --msvc-coff`）時，`<安裝目錄>/sysroot/msvc` 視同隱含的 `/winsysroot`，依物件的機器類型選 `lib/<架構>`；有設定 `LIB` 時只用 `LIB`、不加 sysroot（與上游相同）；`/lldignoreenv` 不讀 `LIB`，此時仍用 sysroot；另搜尋 `lib/clang/<ver>/lib/<triple>` 與 `lib/<triple>`。`/winsysroot`、`/vctoolsdir`、`/winsdkdir`、`/portablesysroot:no` 優先；MinGW 模式不受影響。clang 會自行傳入路徑並加 `-portablesysroot:no` |
+| Fat LTO | `lld/CMakeLists.txt`、`lld/COFF/Driver.cpp`、`lld/MinGW/Driver.cpp`、`clang/lib/Driver/ToolChains/MSVC.cpp` | 建置選項 `LLD_DEFAULT_FAT_LTO_OBJECTS=ON`（本設定已開啟）讓 lld-link 與 `ld.lld --msvc-coff` 預設使用 fat LTO 物件中的 bitcode；單次關閉用 `/fat-lto-objects:no`、`--no-fat-lto-objects` 或 clang 連結時的 `-fno-fat-lto-objects`。lld-link 收到 `/LTCG`（`/LTCG:OFF` 除外）也會使用 bitcode。未明確指定 `/fat-lto-objects` 時，bitcode 無法使用（例如其他 LLVM 版本產生、或目標不受支援）的物件會發出警告並改用其原生碼；明確指定時維持錯誤。clang 連結時的 `-ffat-lto-objects`/`-fno-fat-lto-objects` 會轉送給連結器。MinGW 模式維持上游預設（關閉） |
+| MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
+| ASan CRT | `clang/lib/Driver/ToolChains/MSVC.cpp`、`clang/lib/Driver/SanitizerArgs.cpp` | ASan thunk 依最後一個 `/MD`/`/MT`（含 d）選擇，`-fms-runtime-lib=` 優先；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`/`/MDd` 一樣報錯 |
+| PGO 建置 | `llvm/cmake/modules/HandleLLVMOptions.cmake` | 以 clang-cl + lld-link 且開啟 LTO 建置時，`LLVM_BUILD_INSTRUMENTED=CSIR` 會把 `/lto-cs-profile-generate /lto-cs-profile-file:` 傳給 lld-link，`LLVM_PROFDATA_FILE` 會加上 `/lto-cs-profile-file:`（clang 驅動程式在 ELF 上本來就會傳，直接呼叫 lld-link 時缺少，導致 CS-PGO 的插樁與使用都不會發生）。不含情境敏感資料的設定檔在 LTO 後端會被略過 |
+
+## DLL 匯出（`ld.lld --msvc-coff`）
+
+MSVC 模式預設與 link.exe 相同，只匯出 `__declspec(dllexport)`、`.def` 與 `/export` 指定的符號，不會像 MinGW 自動匯出全部。需要時可用以下選項，全部由連結器處理，不依賴 MinGW 執行期：
+
+| 選項 | 效果 |
+|---|---|
+| `--export-all-symbols` | 匯出所有已定義的外部符號。排除 CRT、C++ 標準庫、compiler-rt 等靜態庫（libcmt、msvcrt、libvcruntime、libucrt、libcpmt、clang_rt.* 等），也排除 `DllMain`、MSVC 的常數 COMDAT（`??_C@`、`__real@`、`__xmm@`）與 RTTI/EH 資料。資料符號自動標成 DATA |
+| `--exclude-libs=a.lib,b.lib` 或 `ALL` | 指定靜態庫中的符號不自動匯出 |
+| `--exclude-symbols=a,b` | 指定符號不自動匯出 |
+| `--version-script=file` | `global:` 的名稱與萬用字元轉為匯出，`extern "C++"` 內的樣式比對去除回傳型別的反修飾名稱（如 `ns::*`、`ns::f(int)`）。`local:` 的確切名稱排除於 `--export-all-symbols` 之外。版本標籤沒有 PE 對應，會忽略 |
+| `--out-def=file` | 輸出實際匯出的 `.def` |
+
+i386 的樣式比對不含前置底線與 stdcall 的 `@N`，實際匯出名稱則與 dllexport 相同。直接使用 lld-link 時可用對應的 `-export-all-symbols`、`-exclude-libs:`、`-exportglob:`、`-exportglobcxx:`。LTO（bitcode）輸入同樣適用。
 
 ## MSVC 命令列工具
 
@@ -23,6 +43,7 @@
 | `nmake` | `llvm-nmake`（新） | NMAKE 相容：巨集與取代、檔名巨集與 D/F/B/R 修飾、推論規則與搜尋路徑、批次規則 `::`、`!IF`/`!INCLUDE` 等前置處理與運算式、行內檔案 `<<`、`@ - -n !` 修飾字、`cd`/`set` 在同一描述區塊內生效、TOOLS.INI、MAKEFLAGS、`/A /B /C /D /E /F /G /I /K /N /P /Q /R /S /T /U /X /Y`；額外的 `/J [N]` 平行建置，每個目標的輸出整段印出，批次規則依工作數拆分 |
 | `dumpbin` | `llvm-dumpbin`（新） | `/HEADERS /EXPORTS /IMPORTS[:dll] /DEPENDENTS /SYMBOLS /RELOCATIONS /RAWDATA /DISASM /DIRECTIVES /SECTION /LINKERMEMBER /ARCHIVEMEMBERS /LOADCONFIG /TLS /CLRHEADER /PDBPATH /ALL /OUT /SUMMARY`，輸出版面比照原版 |
 | `editbin` | `llvm-editbin`（新） | `/SUBSYSTEM /STACK /HEAP /LARGEADDRESSAWARE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /TSAWARE /APPCONTAINER /INTEGRITYCHECK /GUARD /ALLOWBIND /ALLOWISOLATION /OSVERSION /VERSION /SWAPRUN /SECTION /RELEASE`；`/BIND`、`/REBASE` 不支援 |
+| `armasm64` | `llvm-armasm64`（新） | ARM64 / ARM64EC 組譯器，把 armasm 語法轉成 GNU 語法後交給 MC：`AREA`、`EXPORT`/`IMPORT`（含 `WEAK` 別名）、`PROC`/`ENDP`、`DCB`/`DCW`/`DCD`/`DCQ`、`SPACE`/`FILL`/`ALIGN`、`EQU`、`IF`/`ELIF`/`ELSE`、`WHILE`、`MACRO`（含 `$label`）、`GBL`/`LCL`/`SET`、`GET`/`INCLUDE`/`INCBIN`、`MAP`/`FIELD`、`%F`/`%B` 區域標籤；LLVM 擴充：`RN`/`DN`/`QN`/`SN` 暫存器別名、`DCI`、巨集參數預設值；選項 `-o -i -predefine -via -errors -machine -g -list -sourcelink -guard:ehcont -nologo -nowarn -noesc`；用到卻沒定義、也沒用 `IMPORT`/`EXTERN` 宣告的符號預設警告，加 `-undefined:error`（LLVM 擴充）改成錯誤。支援 Windows SDK 的 `kxarm64.h`/`kxarm64unw.h`（`NESTED_ENTRY`、`PROLOG_*`/`EPILOG_*`、`ARM64EC_ENTRY_THUNK` 等），會產生正確的 `.pdata`/`.xdata`；這兩個標頭含 C 前置處理指令，要先跑 `clang -E -P -x assembler-with-cpp`（ARM64EC 加 `-D_M_ARM64EC`）。也支援 `RELOC`、COMDAT 與 `ASSOC=` 區段、帶偏移的 `ALIGN`、`:RCONST:`。`-g` 產生和 armasm64 相同的 CodeView（`S_OBJNAME`、`S_COMPILE3`、行號表與檔案雜湊、`PROC` 的程序記錄、標籤與資料記錄，`-gh:SHA1`/`-gh:SHA256` 選演算法，`-gdwarf` 改寫 DWARF），`-sourcelink` 把 Source Link JSON 寫進物件檔，`-list` 寫清單檔。所有架構擴充（LSE、CRC32、AES、SHA、dot product、FP16、RCPC、SVE 等）都可以用。不需要 ARM 裝置，x64 主機即可交叉組譯；只編這個工具、手動測試和與 Microsoft `armasm64` 比對的方法見 [`tests/armasm64-compare`](tests/armasm64-compare/README.md) |
 
 post-install 會在 `bin` 以 hardlink 建立上述 MSVC 名稱，全部指向 `llvm-msvc-shim`。轉接程式依自己的名稱決定要執行哪個工具：
 
@@ -167,6 +188,39 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
 & D:\Toolchain\bin\llvm-pdbutil.exe pretty -compilands .\test.pdb
 ```
 
+### 4. 可選：PGO 建置
+
+預設關閉。PGO 以實際執行 clang 與 lld 收集的設定檔最佳化工具鏈本身（clang、lld 與它們共用的 LLVM 程式碼），不影響產出程式的行為。BOLT 只支援 ELF，無法用於 Windows 的 PE 執行檔，所以這裡只用 PGO。
+
+```cmd
+set PATH=D:\Tools\LLVM\bin;D:\Toolchain\bin;%PATH%
+pwsh -NoProfile -File .\llvm-project\portable-toolchain\build-pgo.ps1 -Prefix D:\Toolchain
+cmake -S llvm-project/llvm -B build -G Ninja -DPORTABLE_PGO_PROFILE=D:/source/build-pgo/ir.profdata -C llvm-project/portable-toolchain/build_llvm_full.cmake
+cmake --build build --target install
+```
+
+`build-pgo.ps1` 依序執行：
+
+1. 在 `build-pgo\ir-build` 以 `-DPORTABLE_PGO=IR` 建置插樁版 clang 與 lld（不用 LTO、不建 runtimes、其餘設定與正式建置相同），安裝到 `build-pgo\ir-install`，並建立指向 `<Prefix>\sysroot` 的 junction，讓插樁版和安裝後的工具鏈一樣使用可攜 sysroot。
+2. 訓練：以 clang、clang++、clang-cl 編譯連結小程式（含 `-flto -ffat-lto-objects`、除錯資訊、i686 與 arm64 編譯），再用插樁版 clang-cl + lld-link 以 Full LTO 與 fat LTO 物件建置部分 LLVM（`-TrainingTargets`，預設 `llvm-tblgen;llvm-as;llvm-dis;LLVMAnalysis;LLVMX86CodeGen`）。
+3. 以 `llvm-profdata merge` 合併成 `build-pgo\ir.profdata`。
+
+| 參數 | 預設 | 效果 |
+|---|---|---|
+| `-ContextSensitive` | 關 | 再做一輪 CS-PGO：以 `ir.profdata` 加 `-DPORTABLE_PGO=CSIR` 建置第二個插樁版（保留 Full LTO，插樁在 lld-link 的 LTO 後端），重新訓練後合併成 `cs.profdata`。效果較好，但插樁版也要 Full LTO 連結，時間約多一次完整建置 |
+| `-TrainingLTO` | `Full` | 訓練用 LLVM 建置的 LTO 模式（`Full`、`Thin`、`OFF`），非 `OFF` 時同時產生 fat LTO 物件 |
+| `-TrainingSource` | 無 | 額外的 CMake 專案目錄（可多個），以插樁版 clang-cl 與 lld-link 建置，用來加入你自己常編譯的程式 |
+| `-TrainingTargets` | 見上 | 訓練用 LLVM 建置的 ninja 目標 |
+| `-InstrumentTargets` | 與正式建置相同（all） | 插樁建置的 `LLVM_TARGETS_TO_BUILD`，例如 `X86;AArch64` 可縮短時間，未訓練的後端本來就沒有資料 |
+| `-Stage` | `All` | `Build` 只建插樁版；`Train` 沿用插樁版重新訓練（會清除舊的 .profraw）；`Merge` 只合併 |
+| `-WorkDir` | `.\build-pgo` | 工作目錄 |
+| `-Jobs` | ninja 預設 | 平行工作數 |
+
+- 插樁版連結需要 `clang_rt.profile.lib`，CMake 從 PATH 上的宿主 clang-cl 的 compiler-rt 目錄找；官方 LLVM Windows 版與本工具鏈都有。
+- 用 `-ContextSensitive` 時把正式建置的 `PORTABLE_PGO_PROFILE` 改成 `cs.profdata`。
+- 手動方式：`-DPORTABLE_PGO=IR`（或 `CSIR` 加 `-DPORTABLE_PGO_PROFILE=<IR 設定檔>`）寫在 `-C` 之前即為插樁建置，會強制只建 clang、lld 並略過 runtimes，請用獨立的 build 目錄。
+- 正式建置的 `-DPORTABLE_PGO_PROFILE=` 設為空字串即可關閉，會一併清掉先前設定的 `LLVM_PROFDATA_FILE`。原始碼變更後舊設定檔仍可使用，變動的函式只是沒有設定檔資料（可能出現 profile hash mismatch 警告），變動多時建議重新產生。
+
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
 
 | 目標 | 內容 |
@@ -183,7 +237,40 @@ pwsh -File "$pt\verify-runtimes.ps1" -Prefix D:\Toolchain
 - 可用 `-DPORTABLE_MSVC_TARGETS=...`、`-DPORTABLE_GPU_TARGETS=...`（空字串為關閉）、`-DPORTABLE_GPU_FLANG_RT=OFF`、`-DPORTABLE_MSVC_SYSROOT=<dir>` 調整。這些 `-D` 必須寫在 `-C build_llvm_full.cmake` **之前**，cmake 依序處理參數，寫在後面時快取腳本已用預設值算完。
 - 安裝配置一律分目標目錄（`LLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON`）：
   - compiler-rt：`lib\clang\<ver>\lib\<triple>\clang_rt.*.lib`（含 ASan DLL）。clang 依 `--target` 的完整 triple 找這個目錄，指定其他架構時請寫成 `--target=aarch64-pc-windows-msvc` 這種含 `pc` 的形式；`-rtlib=compiler-rt` 會連結 `clang_rt.builtins.lib`。
-  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。
+  - libc++、OpenMP 的 import library 與 GPU 程式庫：`lib\<triple>`；`-fopenmp` 與 `-l` 會自動搜尋。/MD 用的靜態 libc++ 也在 `lib\<triple>`，/MT 用的在 `lib\<triple>\mt`（見下方 CRT 相容性）。
   - DLL：x86_64 的 `libomp.dll`、`c++.dll` 在 `bin`，其他架構在 `bin\<triple>`。
   - libc++ 標頭：`include\c++\v1` 與各目標的 `include\<triple>\c++\v1`（`__config_site`）。MSVC 與直接編譯 GPU 目標時，clang 不會自動加入，需自行寫 `-nostdinc++ -isystem <prefix>\include\<triple>\c++\v1 -isystem <prefix>\include\c++\v1`。GPU 的 LLVM libc 標頭在 `include\<triple>`，會自動加入。
 - GPU 目標的子建置以 `CMAKE_SYSTEM_NAME=Linux` 設定，產出與上游相同的 `.a`/`.o` 檔名。NVPTX 連結成可執行檔需要 CUDA 的 `nvlink`/`ptxas`（`sysroot\cuda`），編譯成 bitcode 則不需要。上游 offload 在 Windows 只有 Level Zero 外掛，沒有 CUDA/AMDGPU 外掛，因此 Windows 主機上無法直接執行 OpenMP offload 程式；裝置端程式庫仍可用於 HIP/CUDA 與交叉編譯。
+- Windows 主機上 GPU 子建置的編譯器辨識：CMake 先以 `-c --target=<triple>` 編譯辨識檔，NVPTX 的 `-c` 需要 `-march` 與 `ptxas`，這一步一定失敗，CMake 便退回 clang 的預設目標（`*-windows-msvc`），把 clang 誤認為 MSVC 相容，導致編譯指令缺 `--target`、libc++ 使用 `/std:c++latest`、C++ 標準功能清單為空。`runtimes_targets.cmake` 在 Windows 主機為 GPU 子建置設定 `CMAKE_<LANG>_COMPILER_ARG1=--target=x86_64-unknown-linux-gnu`，只影響這個退回步驟，實際的編譯與連結指令仍會在其後加上 `--target=<triple>`。
+- 連結 LLVM libc 的 `libc.bc`/`libm.bc` 時物件很多，clang 會改用回應檔呼叫 `clang-nvlink-wrapper`。原本 clang 以 NVIDIA 工具的 `--options-file` 形式傳遞（且缺 `=`），wrapper 看不懂而失去 `--lto-emit-llvm` 等參數，出現「must pass in an explicit nvptx64 gpu architecture to 'nvlink'」。已移植上游修正（llvm/llvm-project#220249）：wrapper 改用 `@file`，ptxas/fatbinary 改用 `--options-file=`。
+
+### CRT（/MT、/MD、/MTd、/MDd）相容性
+
+`clang` 與 clang-cl 在 MSVC 目標預設都是 /MT（`clang` 可用 `-fms-runtime-lib=static|static_dbg|dll|dll_dbg` 選擇）。各 runtime 的建置方式與可搭配的 CRT：
+
+| Runtime | 建置方式 | /MT | /MTd | /MD | /MDd |
+|---|---|---|---|---|---|
+| builtins（`clang_rt.builtins.lib`） | `/Zl`，不綁 CRT | 可 | 可 | 可 | 可 |
+| OpenMP（`libomp.dll`） | /MD DLL，只有 C API | 可 | 可 | 可 | 可 |
+| flang-rt | 上游四種 CRT 各一份，driver 自動選 | 可 | 可 | 可 | 可 |
+| libc++ `c++.dll`（`lib\<triple>\c++.lib`） | /MD DLL | 不建議 | 否 | 可 | 不建議 |
+| libc++ 靜態（`lib\<triple>\libc++.lib`） | /MD 靜態 | 否 | 否 | 可 | 不建議 |
+| libc++ 靜態（`lib\<triple>\mt\libc++.lib`） | /MT 靜態，`mt` multilib | 可 | 不建議 | 否 | 否 |
+| ASan（`clang_rt.asan_dynamic.dll` + thunk） | /MT、`/Zl`，依 CRT 選 thunk | 可 | 否（上游限制，會報錯） | 可 | 否（會報錯） |
+| UBSan standalone | `/Zl` | 可 | 可 | 可 | 可 |
+| profile、fuzzer | 上游強制 /MT，未加 `/Zl` | 可 | 不建議 | 不建議 | 不建議 |
+
+- 「不建議」：可以連結，但會把兩套 CRT 一起連進來（lld-link 不會像 MSVC link 一樣發出 LNK4098），或 exe 與 DLL 各用一個 heap，跨邊界釋放記憶體會出錯。
+- libc++ 共三份：/MD 程式連結 `c++.lib` 並附上 `c++.dll`；/MD 程式要靜態連結時連結 `lib\<triple>\libc++.lib`，並加 `-D_LIBCPP_DISABLE_VISIBILITY_ANNOTATIONS`（標頭預設為 DLL 的 dllimport，主建置同時有 DLL 與靜態庫，`__config_site` 只能有一種預設）；/MT 程式加 `-fmultilib-flag=mt`（clang-cl 寫 `/clang:-fmultilib-flag=mt`）或 `/libpath:<prefix>\lib\<triple>\mt`，連結 `libc++.lib`，標頭的 `__config_site` 用 `include\<triple>\mt\c++\v1`（該份已預設關閉 dllimport，不必加巨集）。兩份靜態 `libc++.lib` 檔名相同、CRT 不同：`lib\<triple>\libc++.lib` 以 `_DLL` 編譯、帶 `/DEFAULTLIB:msvcrt`，不可用在 /MT 程式，否則會混用兩套 CRT（fat LTO 的 bitcode 也記錄同樣的 dependent-lib）。
+- ASan：thunk 依最後一個 `/MD`、`/MDd`、`/MT`、`/MTd` 決定，`-fms-runtime-lib=` 優先，與編譯時的 CRT 一致；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`、`/MDd` 一樣會報錯。
+- `verify-runtimes.ps1` 會分別以 /MD 與 /MT 連結 libc++、OpenMP 與 ASan。
+
+### LTO 與 fat LTO 物件
+
+MSVC 目標的 builtins 與所有 runtimes 預設以 Full LTO 建置並產生 fat LTO 物件（原生碼 + `.llvm.lto` bitcode）：
+
+- 由 `PORTABLE_RUNTIMES_LTO`（`Full`、`Thin`、`OFF`，預設 `Full`）與 `PORTABLE_RUNTIMES_FAT_LTO`（預設 `ON`）控制，傳給各目標子建置的 `LLVM_ENABLE_LTO` 與 `LLVM_ENABLE_FATLTO`。
+- `HandleLLVMOptions.cmake` 的 `LLVM_ENABLE_FATLTO` 現在也支援 Windows 上的 Clang：clang-cl 以 `/clang:-ffat-lto-objects` 編譯，lld-link 連結 DLL（`c++.dll`、`libomp.dll`、ASan DLL 等）時加上 `/fat-lto-objects`，讓 DLL 本身也走 LTO；連結器不是 lld-link（例如 link.exe）時改加 `/LTCG`，link.exe 使用 fat 物件中的原生碼。開啟 fat LTO 時 `LLVM_ENABLE_LTO` 也可以搭配 link.exe。
+- compiler-rt（含 builtins）與 flang-rt 原本強制 `-fno-lto`，以便不用 LTO 的程式也能連結。開啟 fat LTO 時改為 `-flto=<mode>` 加 fat LTO 物件，兩種連結都能使用。
+- 安裝的靜態庫（`clang_rt.builtins.lib`、`libc++.lib` 等）因此可直接用於一般連結；連結器帶 `/fat-lto-objects`（lld-link）或 `--fat-lto-objects`（ld.lld）時則使用其中的 bitcode 參與 LTO。
+- GPU 目標的程式庫本身就是 bitcode（各 runtime 自行加 `-flto`），NVPTX 無法產生原生物件（需要 `ptxas`），所以 GPU 目標不套用 fat LTO。
