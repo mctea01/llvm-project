@@ -22,6 +22,18 @@
 # RUN: llvm-nasm -f bin --limit-macro-tokens=1030 -Dn=9 %t/double.asm -o %t/t.bin
 # RUN: not llvm-nasm -f bin -Dn=39 %t/double.asm -o %t/t.bin 2>&1 | FileCheck %s --check-prefix=MT
 
+## Each copy of a macro argument counts too, so nesting macros that use
+## their parameter several times stops at the limit. (NASM 3.02 runs out of
+## memory on eight levels of this.)
+# RUN: not llvm-nasm -f bin %t/copy.asm -o %t/t.bin 2>&1 | FileCheck %s --check-prefix=COPY --implicit-check-not=error:
+# COPY: copy.asm:7: error: interminable macro recursion
+## As in NASM, a macro is in use while its arguments are expanded, so the
+## inner F of F(F(1)) stays as written.
+# RUN: llvm-nasm -E %t/self.asm | FileCheck %s --check-prefix=SELF
+# SELF: dd F(1)+F(1)
+## A limit of 0 is the default limit.
+# RUN: llvm-nasm -f bin %t/zero.asm -o %t/t.bin
+
 # RUN: %python -c "print('db ' + '(' * 8191 + '1' + ')' * 8191)" > %t/p8191.asm
 # RUN: llvm-nasm -f bin %t/p8191.asm -o %t/p.bin
 # RUN: %python -c "print('db ' + '(' * 8192 + '1' + ')' * 8192)" > %t/p8192.asm
@@ -107,3 +119,18 @@ dd a9
 %define a38 (a37+a37)
 %define a39 (a38+a38)
 dd a%[n]
+#--- copy.asm
+%pragma limit macro-tokens 100
+%define F1(x) x+x+x+x
+%define F2(x) x+x+x+x
+%define F3(x) x+x+x+x
+%define F4(x) x+x+x+x
+dd F1(F2(1))
+dd F1(F2(F3(F4(1))))
+#--- self.asm
+%define F(x) x+x
+dd F(F(1))
+#--- zero.asm
+%pragma limit macro-tokens 0
+%define A 1
+dd A+A

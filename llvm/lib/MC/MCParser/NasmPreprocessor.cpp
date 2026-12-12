@@ -787,7 +787,12 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
         if (!M && Args.empty() && (M = findMacro(T.Text, 1, Active)))
           Args.emplace_back();
         if (M) {
-          if (substituteArgs(*M, Args, Active)) {
+          // As in NASM, the macro is already in use while its arguments
+          // are expanded: "F(F(1))" leaves the inner F as written.
+          Active.push_back(M);
+          bool ArgErr = substituteArgs(*M, Args, Active);
+          Active.pop_back();
+          if (ArgErr) {
             --ExpansionDepth;
             return true;
           }
@@ -797,6 +802,15 @@ bool NasmPreprocessor::expand(const std::vector<Token> &In,
                 B.Kind == TK_Ident ? find(M->Params, B.Text) : M->Params.end();
             if (PIt != M->Params.end()) {
               const auto &A = Args[PIt - M->Params.begin()];
+              // Count the copies of an argument too: NASM finds their
+              // names again when it rescans the expansion, and a parameter
+              // used many times would otherwise grow the line unchecked.
+              MacroTokens += A.size();
+              if (MacroTokens >= MacroTokenLimit) {
+                error("interminable macro recursion");
+                --ExpansionDepth;
+                return true;
+              }
               Body.insert(Body.end(), A.begin(), A.end());
             } else {
               Body.push_back(B);
@@ -2826,7 +2840,8 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
                StringRef(Expr[0].Text).equals_insensitive("unlimited"))
         *Limit = (uint64_t(1) << 62) - 1;
       else if (!expandLine(Expr) && !evaluate(Expr, N) && N >= 0)
-        *Limit = N;
+        // As in NASM, 0 puts the limit back to its default.
+        *Limit = N ? uint64_t(N) : Limit == &RepLimit ? 1000000 : 10000000;
     }
     if (isActive()) {
       Out += "[pragma " + StringRef(join(Toks, 1)).trim().str() + "]\n";

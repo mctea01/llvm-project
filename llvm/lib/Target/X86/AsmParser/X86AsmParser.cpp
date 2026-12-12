@@ -141,6 +141,11 @@ class X86AsmParser : public MCTargetAsmParser {
   std::optional<int64_t> NasmByteImm;
   SMLoc NasmByteImmLoc;
   unsigned NasmByteImmWidth = 0;
+  // A negative unsized value just inside a 16- or 32-bit operand's bounds
+  // that is a signed byte once cut to that width ("and eax, -0xffffffff"):
+  // NASM takes the sign-extended imm8 form for it and warns.
+  SMLoc NasmWideSByteLoc;
+  unsigned NasmWideSByteWidth = 0;
   // NASM "mov r64, strict qword imm": keep the 10-byte MOV64ri form.
   bool NasmStrictQword = false;
   // NASM O16/O32/O64, or the size of a sized mnemonic such as RETW: the
@@ -1410,6 +1415,8 @@ private:
   bool emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
                         SmallVectorImpl<uint8_t> &Pre, unsigned OpSize);
   std::unique_ptr<MCCodeEmitter> FPEmitter;
+  MCCodeEmitter *getEmitter();
+  bool needsVEX3(const MCInst &Inst);
 
   bool matchAndEmitInstruction(SMLoc IDLoc, unsigned &Opcode,
                                OperandVector &Operands, MCStreamer &Out,
@@ -3883,6 +3890,13 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
         DestSize = 64;
     }
   }
+  // A shift or bit count is an unsigned byte whatever the operand's width:
+  // "shl eax, 0x100000000" is cut to a byte, not to a dword.
+  if (!Size && Mnemonic.isToken() &&
+      is_contained({"shl", "shr", "sal", "sar", "rol", "ror", "rcl", "rcr",
+                    "bt", "bts", "btr", "btc", "shld", "shrd"},
+                   Mnemonic.getToken().lower()))
+    DestSize = 0;
   int64_t V;
   bool Known = Val->evaluateAsAbsolute(V);
   // As in NASM 3, DWORD on "mov r64, imm" is only a hint: a value that fits
@@ -3936,6 +3950,14 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
       Warning(Start, Twine(Width == 16 ? "word" : "dword") + " exceeds bounds");
       V = Width == 16 ? int64_t(int16_t(V)) : int64_t(int32_t(V));
       Val = MCConstantExpr::create(V, getContext());
+    } else if (int64_t T =
+                   Width == 16 ? int64_t(int16_t(V)) : int64_t(int32_t(V));
+               V < 0 && T != V && isInt<8>(T)) {
+      // The cut value is the same at the operand's width; only the form
+      // and NASM's warning change.
+      NasmWideSByteLoc = Start;
+      NasmWideSByteWidth = Width;
+      Val = MCConstantExpr::create(T, getContext());
     }
   }
   // "push word 0xffff": the value is taken as a 16-bit one.
@@ -4408,6 +4430,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   NasmFarSize = -1;
   NasmDwordImm = false;
   NasmByteImm.reset();
+  NasmWideSByteWidth = 0;
   NasmStrictQword = false;
   NasmOpSize = Parser.takeNasmOpSize();
   NasmSizedMnemonic = false;
@@ -5707,6 +5730,36 @@ void X86AsmParser::applyLVILoadHardeningMitigation(MCInst &Inst,
   }
 }
 
+MCCodeEmitter *X86AsmParser::getEmitter() {
+  if (!FPEmitter) {
+    std::string Err;
+    const Target *T =
+        TargetRegistry::lookupTarget(getSTI().getTargetTriple(), Err);
+    if (!T)
+      return nullptr;
+    FPEmitter.reset(T->createMCCodeEmitter(MII, getContext()));
+  }
+  return FPEmitter.get();
+}
+
+// Whether the encoder gives a VEX instruction the three-byte (C4) form.
+bool X86AsmParser::needsVEX3(const MCInst &Inst) {
+  MCCodeEmitter *E = getEmitter();
+  if (!E)
+    return false;
+  SmallVector<char, 16> Code;
+  SmallVector<MCFixup, 4> Fixups;
+  E->encodeInstruction(Inst, Code, Fixups, getSTI());
+  for (char C : Code) {
+    uint8_t B = C;
+    if (B == 0x26 || B == 0x2E || B == 0x36 || B == 0x3E || B == 0x64 ||
+        B == 0x65 || B == 0x67)
+      continue;
+    return B == 0xC4;
+  }
+  return false;
+}
+
 void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                    MCStreamer &Out) {
   if (LVIInlineAsmHardening &&
@@ -5741,6 +5794,11 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     // signed byte written at the operand's width.
     std::optional<int64_t> ByteImm = NasmByteImm;
     NasmByteImm.reset();
+    if (NasmWideSByteWidth && SExt8)
+      Warning(NasmWideSByteLoc,
+              Twine(NasmWideSByteWidth == 16 ? "word" : "dword") +
+                  " exceeds bounds");
+    NasmWideSByteWidth = 0;
     // BYTE goes with an imm8 form only: "test eax, byte 1" has none.
     if (ByteImm && Inst.getOpcode() != X86::ENTER &&
         (ImmT == X86II::Imm16 || ImmT == X86II::Imm32 ||
@@ -5770,6 +5828,13 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       CheckImm(0, X86II::getSizeOfImm(TS));
       CheckImm(1, 2);
       break;
+    case X86::AAD8i8:
+    case X86::AAM8i8:
+      // The base is an unsigned byte: "aad -1" and "aam 300" warn.
+      if (!ByteImm && Inst.getOperand(0).isImm() &&
+          !isUInt<8>(Inst.getOperand(0).getImm()))
+        Warning(Inst.getLoc(), "unsigned byte exceeds bounds");
+      break;
     case X86::ENTER:
       CheckImm(0, 2);
       if (!ByteImm && Inst.getOperand(1).isImm() &&
@@ -5785,12 +5850,53 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     }
     }
     SmallVector<uint8_t, 4> Pre;
-    // BND goes with a near branch, call or return only.
+    // BND goes with a near branch, call or return only: not with LOOP,
+    // JCXZ or a far transfer.
     const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+    auto NoBnd = [](unsigned Opc) {
+      switch (Opc) {
+      case X86::LOOP:
+      case X86::LOOPE:
+      case X86::LOOPNE:
+      case X86::JCXZ:
+      case X86::JECXZ:
+      case X86::JRCXZ:
+      case X86::FARJMP16i:
+      case X86::FARJMP32i:
+      case X86::FARJMP16m:
+      case X86::FARJMP32m:
+      case X86::FARJMP64m:
+      case X86::FARCALL16i:
+      case X86::FARCALL32i:
+      case X86::FARCALL16m:
+      case X86::FARCALL32m:
+      case X86::FARCALL64m:
+      case X86::LRET16:
+      case X86::LRET32:
+      case X86::LRET64:
+      case X86::LRETI16:
+      case X86::LRETI32:
+      case X86::LRETI64:
+      case X86::IRET16:
+      case X86::IRET32:
+      case X86::IRET64:
+        return true;
+      }
+      return false;
+    };
     if (getParser().hasNasmBndPrefix() &&
-        !(Desc.isBranch() || Desc.isCall() || Desc.isReturn())) {
+        (!(Desc.isBranch() || Desc.isCall() || Desc.isReturn()) ||
+         NoBnd(Inst.getOpcode()))) {
       getParser().takeNasmPrefixBytes(Pre);
       Error(Inst.getLoc(), "bnd prefix is not allowed");
+      return;
+    }
+    // {vex2} is a demand in NASM: an instruction that needs the three-byte
+    // form is an error, not quietly given it.
+    if (ForcedOpcodePrefix == OpcodePrefix_VEX2 &&
+        (Desc.TSFlags & X86II::EncodingMask) == X86II::VEX && needsVEX3(Inst)) {
+      getParser().takeNasmPrefixBytes(Pre);
+      Error(Inst.getLoc(), "instruction not encodable with {vex2} prefix");
       return;
     }
     getParser().takeNasmPrefixBytes(Pre);
@@ -6067,14 +6173,8 @@ bool X86AsmParser::emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out) {
     return true;
   }
   // Every one-byte opcode D8-DF is an x87 escape, so look at the encoding.
-  if (!FPEmitter) {
-    std::string Err;
-    const Target *T =
-        TargetRegistry::lookupTarget(getSTI().getTargetTriple(), Err);
-    if (!T)
-      return false;
-    FPEmitter.reset(T->createMCCodeEmitter(MII, Ctx));
-  }
+  if (!getEmitter())
+    return false;
   SmallVector<char, 16> Code;
   SmallVector<MCFixup, 4> Fixups;
   FPEmitter->encodeInstruction(Inst, Code, Fixups, getSTI());

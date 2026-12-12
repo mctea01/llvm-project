@@ -19,6 +19,30 @@
 # ERR:      err.asm:2: error: bnd prefix is not allowed
 # ERR-NEXT: err.asm:3: error: bnd prefix is not allowed
 # ERR-NEXT: err.asm:4: error: bnd prefix is not allowed
+## Nor on LOOP, JrCXZ or a far transfer; a short conditional jump takes it.
+## (NASM 3.02 assembles "bnd jmp far [rax]" as a near jump; this refuses it.)
+# RUN: not llvm-nasm -f bin %t/bnd.asm -o %t/bnd.bin 2>&1 | FileCheck %s --check-prefix=BND
+# BND:      bnd.asm:3: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:4: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:5: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:6: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:7: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:8: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:9: error: bnd prefix is not allowed
+# RUN: llvm-nasm -f bin %t/bndok.asm -o %t/bndok.bin
+# RUN: od -An -tx1 -v %t/bndok.bin | FileCheck %s --check-prefix=BNDOK
+# BNDOK:      f2 74 fd f2 75 fa f2 e8 f4 ff ff ff f2 c3 f2 ff
+# BNDOK-NEXT: e0
+
+## {vex2} is refused where the instruction needs the three-byte form.
+# RUN: not llvm-nasm -f bin %t/vex2.asm -o %t/vex2.bin 2>&1 | FileCheck %s --check-prefix=VEX2
+# VEX2:      vex2.asm:2: error: instruction not encodable with {vex2} prefix
+# VEX2-NEXT: vex2.asm:3: error: instruction not encodable with {vex2} prefix
+# VEX2-NEXT: vex2.asm:4: error: instruction not encodable with {vex2} prefix
+# RUN: llvm-nasm -f bin %t/vexok.asm -o %t/vexok.bin
+# RUN: od -An -tx1 -v %t/vexok.bin | FileCheck %s --check-prefix=VEXOK
+# VEXOK:      c5 f0 58 c2 c5 70 58 ca c4 e1 70 58 c2 c4 c1 70
+# VEXOK-NEXT: 58 c1
 
 ## NASM keeps "int 3" as CD 03; only INT3 is CC.
 # RUN: llvm-nasm -f bin %t/int.asm -o %t/int.bin
@@ -71,6 +95,35 @@ L:
   bnd
   nop
 
+#--- bnd.asm
+bits 64
+L:
+  bnd loop L
+  bnd jrcxz L
+  bnd loopne L
+  bnd retf
+  bnd iretq
+  bnd call far [rax]
+  bnd jmp far [rax]
+#--- bndok.asm
+bits 64
+L:
+  bnd je short L
+  bnd jne L
+  bnd call L
+  bnd ret
+  bnd jmp rax
+#--- vex2.asm
+bits 64
+{vex2} vaddps xmm0,xmm1,xmm9
+{vex2} vaddps xmm0,xmm1,[r8]
+{vex2} vpermq ymm0,ymm1,1
+#--- vexok.asm
+bits 64
+{vex2} vaddps xmm0,xmm1,xmm2
+{vex2} vaddps xmm9,xmm1,xmm2
+{vex3} vaddps xmm0,xmm1,xmm2
+{vex} vaddps xmm0,xmm1,xmm9
 #--- near.asm
 bits 64
   call near [rbx+0x38]

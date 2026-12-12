@@ -79,8 +79,10 @@ struct Config {
   std::optional<std::string> DepTarget;
   // Messages.
   bool VCStyle = false, NoWarnings = false, Werror = false;
-  // NASM's number-overflow warning class: 0 off, 1 warning, 2 error.
-  int NumberOverflow = 1;
+  // NASM's number-overflow warning class. As in NASM, whether it is on and
+  // whether it is an error are kept apart: -w+error=number-overflow does not
+  // turn on a class that -w-number-overflow turned off.
+  bool NumberOverflowOn = true, NumberOverflowError = false;
   bool MsgStdout = false;
   std::string MsgFile;
   bool HadOptionError = false;
@@ -102,14 +104,13 @@ struct Messages {
     if (K == SourceMgr::DK_Warning && !C->Yasm &&
         D.getMessage().ends_with("exceeds bounds")) {
       Class = "number-overflow";
-      if (C->NumberOverflow == 0)
+      if (!C->NumberOverflowOn)
         return;
     }
-    bool ClassError = !Class.empty() && C->NumberOverflow == 2;
     if (K == SourceMgr::DK_Warning) {
       if (C->NoWarnings)
         return;
-      if (C->Werror || ClassError)
+      if (Class.empty() ? C->Werror : C->NumberOverflowError)
         K = SourceMgr::DK_Error;
     }
     if (K == SourceMgr::DK_Error)
@@ -450,24 +451,34 @@ bool parseNasmArgs(ArrayRef<std::string> Args, Config &C, bool &Exit) {
     case 'w':
     case 'W': {
       StringRef W = A.drop_front(2);
-      if (W == "error" || W == "+error" || (Opt == 'W' && W == "error"))
+      // Applied in order, as NASM does. -w+error makes every class an error,
+      // and a later -w-error=number-overflow takes that back for one class.
+      auto Is = [&](StringRef Plus, StringRef Minus, StringRef Name) {
+        return W == (Plus + Name).str() ||
+               (Opt == 'W' && W == (Minus + Name).str());
+      };
+      auto IsClass = [&](StringRef Plus, StringRef Minus) {
+        return Is(Plus, Minus, "number-overflow") || Is(Plus, Minus, "number");
+      };
+      if (W == "+error" || W == "error") {
         C.Werror = true;
-      else if (W == "-error" || W == "no-error")
+        C.NumberOverflowError = true;
+      } else if (W == "-error" || W == "no-error") {
         C.Werror = false;
-      // The number-overflow class (or the "number" group it is in).
-      else if (W == "-number-overflow" || W == "no-number-overflow" ||
-               W == "-number" || W == "no-number")
-        C.NumberOverflow = 0;
-      else if (W == "+number-overflow" || W == "+number" ||
-               (Opt == 'W' && (W == "number-overflow" || W == "number")))
-        C.NumberOverflow = 1;
-      else if (W == "+error=number-overflow" || W == "error=number-overflow" ||
-               W == "+error=number" || W == "error=number")
-        C.NumberOverflow = 2;
-      else if (W == "-error=number-overflow" ||
-               W == "no-error=number-overflow" || W == "-error=number" ||
-               W == "no-error=number")
-        C.NumberOverflow = 1;
+        C.NumberOverflowError = false;
+      } else if (W == "+all" || W == "all") {
+        C.NumberOverflowOn = true;
+      } else if (W == "-all" || W == "no-all") {
+        C.NumberOverflowOn = false;
+      } else if (IsClass("+", "")) {
+        C.NumberOverflowOn = true;
+      } else if (IsClass("-", "no-")) {
+        C.NumberOverflowOn = false;
+      } else if (IsClass("+error=", "error=")) {
+        C.NumberOverflowError = true;
+      } else if (IsClass("-error=", "no-error=")) {
+        C.NumberOverflowError = false;
+      }
       break;
     }
     case 'v':
@@ -1227,6 +1238,14 @@ int main(int argc, char **argv) {
       OK = nasm::writeFlatBinary(A.Object, FO, Out.os(), *Msg.OS);
     } else if (!F->Flat) {
       Out.os() << A.Object;
+    }
+    // A full disk shows up only here, as a stream error.
+    Out.os().flush();
+    if (std::error_code WE = Out.os().error()) {
+      *Msg.OS << C.ProgName
+              << ": fatal: unable to write output: " << WE.message() << '\n';
+      Out.os().clear_error();
+      OK = false;
     }
     if (OK || C.KeepAll)
       Out.keep();
