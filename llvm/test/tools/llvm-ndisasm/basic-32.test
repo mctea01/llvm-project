@@ -1,0 +1,87 @@
+## 32-bit code: operand and immediate keywords, effective addresses, branches,
+## x87 and prefixes, as NDISASM prints them.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# RUN: llvm-ndisasm -b 32 %t.bin | FileCheck %s --match-full-lines --strict-whitespace
+
+# HEX:B80100000066B8010001548B108D360F0BC5F4588078563412C78078563412F0
+# HEX:DEBC9AEBFEE8FB0000006A1290D6F00100F3A4660F6F00D9C1CCCD80C3CBEA78
+# HEX:56000034128B0D34120000A1341200008B0C9D341200008B88785634128B8888
+# HEX:A9CBED8B088B8810000000678B48108B0D34120000678B0E34122666678B4DFE
+# HEX:0F84FA0F0000E9FB0F0000E2FEE3FED8C1DCC1DEC1D9C0D9C99BDBE39BDFE0A6
+# HEX:F3A6F2AEF3C3F390687856341266683412666A05609C9899CFCA04002E74008B
+# HEX:0572563412678B050900000048A13412000000000000A0341200000000000067
+# HEX:8B03
+
+# CHECK:00000000  B801000000        mov eax,0x1
+# CHECK-NEXT:00000005  66B80100          mov ax,0x1
+# CHECK-NEXT:00000009  01548B10          add [ebx+ecx*4+0x10],edx
+# CHECK-NEXT:0000000D  8D36              lea esi,[esi]
+# CHECK-NEXT:0000000F  0F0B              ud2
+# CHECK-NEXT:00000011  C5F4588078563412  vaddps ymm0,ymm1,yword [eax+0x12345678]
+# CHECK-NEXT:00000019  C78078563412F0DE  mov dword [eax+0x12345678],0x9abcdef0
+# CHECK-NEXT:         -BC9A
+# CHECK-NEXT:00000023  EBFE              jmp short 0x23
+# CHECK-NEXT:00000025  E8FB000000        call 0x125
+# CHECK-NEXT:0000002A  6A12              push byte +0x12
+# CHECK-NEXT:0000002C  90                nop
+# CHECK-NEXT:0000002D  D6                salc
+# CHECK-NEXT:0000002E  F00100            lock add [eax],eax
+# CHECK-NEXT:00000031  F3A4              rep movsb
+# CHECK-NEXT:00000033  660F6F00          movdqa xmm0,oword [eax]
+# CHECK-NEXT:00000037  D9C1              fld st1
+# CHECK-NEXT:00000039  CC                int3
+# CHECK-NEXT:0000003A  CD80              int 0x80
+# CHECK-NEXT:0000003C  C3                ret
+# CHECK-NEXT:0000003D  CB                retf
+# CHECK-NEXT:0000003E  EA785600003412    jmp 0x1234:0x5678
+# CHECK-NEXT:00000045  8B0D34120000      mov ecx,[dword 0x1234]
+# CHECK-NEXT:0000004B  A134120000        mov eax,[0x1234]
+# CHECK-NEXT:00000050  8B0C9D34120000    mov ecx,[ebx*4+0x1234]
+# CHECK-NEXT:00000057  8B8878563412      mov ecx,[eax+0x12345678]
+# CHECK-NEXT:0000005D  8B8888A9CBED      mov ecx,[eax-0x12345678]
+# CHECK-NEXT:00000063  8B08              mov ecx,[eax]
+# CHECK-NEXT:00000065  8B8810000000      mov ecx,[eax+0x10]
+# CHECK-NEXT:0000006B  678B4810          mov ecx,[bx+si+0x10]
+# CHECK-NEXT:0000006F  8B0D34120000      mov ecx,[dword 0x1234]
+# CHECK-NEXT:00000075  678B0E3412        mov ecx,[word 0x1234]
+# CHECK-NEXT:0000007A  2666678B4DFE      mov cx,[es:di-0x2]
+# CHECK-NEXT:00000080  0F84FA0F0000      jz near 0x1080
+# CHECK-NEXT:00000086  E9FB0F0000        jmp 0x1086
+# CHECK-NEXT:0000008B  E2FE              loop 0x8b
+# CHECK-NEXT:0000008D  E3FE              jecxz 0x8d
+# CHECK-NEXT:0000008F  D8C1              fadd st1
+# CHECK-NEXT:00000091  DCC1              fadd to st1
+# CHECK-NEXT:00000093  DEC1              faddp st1
+# CHECK-NEXT:00000095  D9C0              fld st0
+# CHECK-NEXT:00000097  D9C9              fxch st1
+# CHECK-NEXT:00000099  9BDBE3            finit
+# CHECK-NEXT:0000009C  9BDFE0            fstsw ax
+# CHECK-NEXT:0000009F  A6                cmpsb
+# CHECK-NEXT:000000A0  F3A6              repe cmpsb
+# CHECK-NEXT:000000A2  F2AE              repne scasb
+# CHECK-NEXT:000000A4  F3C3              rep ret
+# CHECK-NEXT:000000A6  F390              pause
+# CHECK-NEXT:000000A8  6878563412        push dword 0x12345678
+# CHECK-NEXT:000000AD  66683412          push word 0x1234
+# CHECK-NEXT:000000B1  666A05            o16 push byte +0x5
+# CHECK-NEXT:000000B4  60                pusha
+# CHECK-NEXT:000000B5  9C                pushf
+# CHECK-NEXT:000000B6  98                cwde
+# CHECK-NEXT:000000B7  99                cdq
+# CHECK-NEXT:000000B8  CF                iret
+# CHECK-NEXT:000000B9  CA0400            retf 0x4
+# CHECK-NEXT:000000BC  2E7400            cs jz 0xbf
+# CHECK-NEXT:000000BF  8B0572563412      mov eax,[dword 0x12345672]
+# CHECK-NEXT:000000C5  678B05            mov eax,[di]
+# CHECK-NEXT:000000C8  0900              or [eax],eax
+# CHECK-NEXT:000000CA  0000              add [eax],al
+# CHECK-NEXT:000000CC  48                dec eax
+# CHECK-NEXT:000000CD  A134120000        mov eax,[0x1234]
+# CHECK-NEXT:000000D2  0000              add [eax],al
+# CHECK-NEXT:000000D4  0000              add [eax],al
+# CHECK-NEXT:000000D6  A034120000        mov al,[0x1234]
+# CHECK-NEXT:000000DB  0000              add [eax],al
+# CHECK-NEXT:000000DD  0000              add [eax],al
+# CHECK-NEXT:000000DF  678B03            mov eax,[bp+di]
+# CHECK-NOT:{{.}}

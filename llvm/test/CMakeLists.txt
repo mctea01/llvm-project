@@ -192,6 +192,14 @@ if (TARGET llvm-mt)
   list(APPEND LLVM_TEST_DEPENDS llvm-mt)
 endif ()
 
+if (TARGET llvm-ndisasm)
+  list(APPEND LLVM_TEST_DEPENDS llvm-ndisasm)
+endif ()
+
+if (TARGET llvm-nasm)
+  list(APPEND LLVM_TEST_DEPENDS llvm-nasm)
+endif ()
+
 if(LLVM_INCLUDE_EXAMPLES)
   list(APPEND LLVM_TEST_DEPENDS
     Kaleidoscope-Ch3

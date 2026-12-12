@@ -200,6 +200,38 @@ static cl::opt<std::string> MainFileName(
     cl::desc("Specifies the name we should consider the input file"),
     cl::cat(MCCategory));
 
+static cl::opt<bool>
+    NasmSyntax("nasm", cl::desc("Parse the input as NASM-syntax assembly"),
+               cl::cat(MCCategory));
+
+static cl::list<std::string> NasmDefines(
+    "nasm-define",
+    cl::desc("With --nasm, define a preprocessor macro (NAME or NAME=VALUE)"),
+    cl::cat(MCCategory));
+
+static cl::list<std::string>
+    NasmUndefines("nasm-undefine",
+                  cl::desc("With --nasm, undefine a preprocessor macro"),
+                  cl::cat(MCCategory));
+
+static cl::opt<std::string> NasmYasm(
+    "nasm-yasm", cl::ValueOptional, cl::value_desc("objfmt"),
+    cl::desc("With --nasm, accept YASM's dialect: YASM's predefined macros "
+             "and Win64 SEH directives. The value is the yasm -f name"),
+    cl::cat(MCCategory));
+
+static cl::opt<std::string> NasmFormat(
+    "nasm-format", cl::value_desc("format"),
+    cl::desc("With --nasm, the nasm -f name for __OUTPUT_FORMAT__; bin, ith "
+             "and srec need an x86_64 ELF triple and describe the flat "
+             "binary sections for llvm-nasm in a .nasm.bin section"),
+    cl::cat(MCCategory));
+
+static cl::opt<bool> NasmPreprocessOnly(
+    "nasm-preprocess-only",
+    cl::desc("With --nasm, print the preprocessed source and stop"),
+    cl::cat(MCCategory));
+
 static cl::opt<bool> LexMasmIntegers(
     "masm-integers",
     cl::desc("Enable binary and hex masm integers (0b110 and 0ABCh)"),
@@ -354,7 +386,8 @@ static int AssembleInput(const char *ProgName, const Target *TheTarget,
                          MCAsmInfo &MAI, MCSubtargetInfo &STI,
                          MCInstrInfo &MCII, MCTargetOptions const &MCOptions) {
   std::unique_ptr<MCAsmParser> Parser(
-      createMCAsmParser(SrcMgr, Ctx, Str, MAI));
+      NasmSyntax ? createMCNasmParser(SrcMgr, Ctx, Str, MAI)
+                 : createMCAsmParser(SrcMgr, Ctx, Str, MAI));
   std::unique_ptr<MCTargetAsmParser> TAP(
       TheTarget->createMCAsmParser(STI, *Parser, MCII));
 
@@ -372,6 +405,23 @@ static int AssembleInput(const char *ProgName, const Target *TheTarget,
   Parser->getLexer().setLexMasmIntegers(LexMasmIntegers);
   Parser->getLexer().setLexMasmHexFloats(LexMasmHexFloats);
   Parser->getLexer().setLexMotorolaIntegers(LexMotorolaIntegers);
+  if (NasmSyntax) {
+    for (const std::string &D : NasmDefines)
+      Parser->addCommandLineOption("-D" + D);
+    for (const std::string &U : NasmUndefines)
+      Parser->addCommandLineOption("-U" + U);
+    if (NasmPreprocessOnly)
+      Parser->addCommandLineOption("-E");
+    if (!NasmFormat.empty() &&
+        Parser->addCommandLineOption("--format=" + NasmFormat)) {
+      WithColor::error(errs(), ProgName) << "output format '" << NasmFormat
+                                         << "' needs an x86_64 ELF target\n";
+      return 1;
+    }
+    if (NasmYasm.getNumOccurrences())
+      Parser->addCommandLineOption(NasmYasm.empty() ? "--yasm"
+                                                    : "--yasm=" + NasmYasm);
+  }
 
   int Res = Parser->Run(NoInitialTextSection);
 
@@ -413,6 +463,9 @@ int main(int argc, char **argv) {
   MCOptions.MCNoExecStack = NoExecStack;
   MCOptions.MCUseDwarfDirectory = MCTargetOptions::EnableDwarfDirectory;
   MCOptions.InstPrinterOptions = InstPrinterOptions;
+  // NASM emits plain R_X86_64_GOTPCREL / R_386_GOT32 for GOT references.
+  if (NasmSyntax)
+    MCOptions.X86RelaxRelocations = false;
   if (OutputAsmVariant.getNumOccurrences())
     MCOptions.OutputAsmVariant = OutputAsmVariant;
 

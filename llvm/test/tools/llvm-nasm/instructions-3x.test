@@ -1,0 +1,165 @@
+## Instructions and prefixes that the LLVM tables lack: BND, UD0, INT1/ICEBP
+## and HINT_NOPn, IMUL with a byte immediate on a memory operand, and FCMOVcc
+## with ST0 left out. The
+## bytes and messages match NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/instr.asm -o %t/instr.bin
+# RUN: od -An -tx1 -v %t/instr.bin | FileCheck %s
+# CHECK:      f2 e9 fc ff f2 e8 f8 ff f2 0f 86 f3 ff f2 c3 f2
+# CHECK-NEXT: ff 27 f2 eb eb f2 74 e8 0f ff 0f ff 07 f1 f1 0f
+# CHECK-NEXT: 1e f8 0f 18 07 66 0f 18 f8 6b 00 fd 6b 03 05 69
+# CHECK-NEXT: 03 e8 03 00 00 f2 e9 fa ff ff ff 45 0f ff 4a 08
+# CHECK-NEXT: 49 0f 19 e1 48 0f 1d 00 48 6b 03 07 da c4 da c9
+# CHECK-NEXT: db ce db df db df
+
+## NASM 3 keeps BND JMP near and refuses BND on JMP SHORT, on an instruction
+## that is not a branch, call or return, and alone on its line.
+# RUN: not llvm-nasm -f bin %t/err.asm -o %t/err.bin 2>&1 | FileCheck %s --check-prefix=ERR
+# ERR:      err.asm:2: error: bnd prefix is not allowed
+# ERR-NEXT: err.asm:3: error: bnd prefix is not allowed
+# ERR-NEXT: err.asm:4: error: bnd prefix is not allowed
+## Nor on LOOP, JrCXZ or a far transfer; a short conditional jump takes it.
+## (NASM 3.02 assembles "bnd jmp far [rax]" as a near jump; this refuses it.)
+# RUN: not llvm-nasm -f bin %t/bnd.asm -o %t/bnd.bin 2>&1 | FileCheck %s --check-prefix=BND
+# BND:      bnd.asm:3: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:4: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:5: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:6: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:7: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:8: error: bnd prefix is not allowed
+# BND-NEXT: bnd.asm:9: error: bnd prefix is not allowed
+# RUN: llvm-nasm -f bin %t/bndok.asm -o %t/bndok.bin
+# RUN: od -An -tx1 -v %t/bndok.bin | FileCheck %s --check-prefix=BNDOK
+# BNDOK:      f2 74 fd f2 75 fa f2 e8 f4 ff ff ff f2 c3 f2 ff
+# BNDOK-NEXT: e0
+# RUN: not llvm-nasm -f bin %t/bnd32.asm -o %t/bnd32.bin 2>&1 | FileCheck %s --check-prefix=BND32
+# BND32:      bnd32.asm:3: error: bnd prefix is not allowed
+# BND32-NEXT: bnd32.asm:4: error: bnd prefix is not allowed
+# BND32-NEXT: bnd32.asm:5: error: bnd prefix is not allowed
+
+## {vex2} is refused where the instruction needs the three-byte form.
+# RUN: not llvm-nasm -f bin %t/vex2.asm -o %t/vex2.bin 2>&1 | FileCheck %s --check-prefix=VEX2
+# VEX2:      vex2.asm:2: error: instruction not encodable with {vex2} prefix
+# VEX2-NEXT: vex2.asm:3: error: instruction not encodable with {vex2} prefix
+# VEX2-NEXT: vex2.asm:4: error: instruction not encodable with {vex2} prefix
+# RUN: llvm-nasm -f bin %t/vexok.asm -o %t/vexok.bin
+# RUN: od -An -tx1 -v %t/vexok.bin | FileCheck %s --check-prefix=VEXOK
+# VEXOK:      c5 f0 58 c2 c5 70 58 ca c4 e1 70 58 c2 c4 c1 70
+# VEXOK-NEXT: 58 c1
+# RUN: llvm-nasm -f bin %t/vex32.asm -o %t/vex32.bin
+# RUN: od -An -tx1 -v %t/vex32.bin | FileCheck %s --check-prefix=VEX32
+# VEX32: c5 f0 58 c2 26 c5 f0 58 00 c5 f4 58 3c c8
+
+## NASM keeps "int 3" as CD 03; only INT3 is CC.
+# RUN: llvm-nasm -f bin %t/int.asm -o %t/int.bin
+# RUN: od -An -tx1 -v %t/int.bin | FileCheck %s --check-prefix=INT
+# INT: cc cd 03 cd 03 cc cd 03 cd 03 cc cd 03 cd 03
+
+## NEAR on a memory operand only names the jump kind; the displacement keeps
+## its short form.
+# RUN: llvm-nasm -f bin %t/near.asm -o %t/near.bin
+# RUN: od -An -tx1 -v %t/near.bin | FileCheck %s --check-prefix=NEAR
+# NEAR: ff 53 38 ff 60 08 e9 00 00 00 00 e8 fb ff ff ff
+
+#--- instr.asm
+bits 16
+L16:
+  bnd jmp L16
+  bnd call L16
+  bnd jna near L16
+  bnd ret
+  bnd jmp [bx]
+  repne jmp L16
+  bnd jz L16
+  ud0
+  ud0 ax,[bx]
+  int1
+  icebp
+  hint_nop55 ax
+  hint_nop0 word [bx]
+  hint_nop7 eax
+  imul ax,[bx+si],-3
+bits 32
+  imul eax,[ebx],5
+  imul eax,[ebx],1000
+bits 64
+L64:
+  bnd jmp L64
+  ud0 r9d,[r10+8]
+  hint_nop12 r9
+  hint_nop40 qword [rax]
+  imul rax,[rbx],7
+  fcmovb st4
+  fcmove st1
+  fcmovne st6
+  fcmovnu st7
+  fcmovnu st0,st7
+#--- err.asm
+L:
+  bnd jmp short L
+  bnd mov eax,1
+  bnd
+  nop
+
+#--- bnd.asm
+bits 64
+L:
+  bnd loop L
+  bnd jrcxz L
+  bnd loopne L
+  bnd retf
+  bnd iretq
+  bnd call far [rax]
+  bnd jmp far [rax]
+#--- bndok.asm
+bits 64
+L:
+  bnd je short L
+  bnd jne L
+  bnd call L
+  bnd ret
+  bnd jmp rax
+#--- bnd32.asm
+bits 32
+L:
+  bnd loope L
+  bnd jecxz L
+  bnd retf 8
+#--- vex2.asm
+bits 64
+{vex2} vaddps xmm0,xmm1,xmm9
+{vex2} vaddps xmm0,xmm1,[r8]
+{vex2} vpermq ymm0,ymm1,1
+#--- vexok.asm
+bits 64
+{vex2} vaddps xmm0,xmm1,xmm2
+{vex2} vaddps xmm9,xmm1,xmm2
+{vex3} vaddps xmm0,xmm1,xmm2
+{vex} vaddps xmm0,xmm1,xmm9
+#--- vex32.asm
+bits 32
+{vex2} vaddps xmm0,xmm1,xmm2
+{vex2} vaddps xmm0,xmm1,[es:eax]
+{vex2} vaddps ymm7,ymm1,[eax+ecx*8]
+#--- near.asm
+bits 64
+  call near [rbx+0x38]
+  jmp near [rax+8]
+  jmp near L
+L:
+  call near L
+
+#--- int.asm
+bits 16
+  int3
+  int 3
+  int byte 3
+bits 32
+  int3
+  int 3
+  int byte 3
+bits 64
+  int3
+  int 3
+  int byte 3

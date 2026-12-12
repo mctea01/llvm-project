@@ -1,0 +1,15 @@
+## RET and RETF with an operand-size prefix in 32-bit code.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# RUN: llvm-ndisasm -b 32 %t.bin | FileCheck %s --match-full-lines --strict-whitespace
+
+# HEX:66C366CB66C2040048CBC3CB
+
+# CHECK:00000000  66C3              retw
+# CHECK-NEXT:00000002  66CB              retfw
+# CHECK-NEXT:00000004  66C20400          retnw 0x4
+# CHECK-NEXT:00000008  48                dec eax
+# CHECK-NEXT:00000009  CB                retf
+# CHECK-NEXT:0000000A  C3                ret
+# CHECK-NEXT:0000000B  CB                retf
+# CHECK-NOT:{{.}}

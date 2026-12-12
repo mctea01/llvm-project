@@ -1,0 +1,143 @@
+## NASM 3.02's limits: a %rep count over the limit (1000000, or as set by
+## --limit-rep or "%pragma limit rep"), the names one line's macro expansion
+## looks up (10000000, or --limit-macro-tokens or "%pragma limit
+## macro-tokens"), and 8192 operators and parentheses in one expression.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: not llvm-nasm -f bin %t/rep.asm -o %t/rep.bin 2>&1 | FileCheck %s --check-prefix=REP
+# REP: rep.asm:1: error: `%rep' count 2000000 exceeds limit (currently 1000000)
+# RUN: not llvm-nasm -f bin --limit-rep 5 %t/small.asm -o %t/small.bin 2>&1 | FileCheck %s --check-prefix=OPT
+# RUN: not llvm-nasm -f bin --limit-rep=5 %t/small.asm -o %t/small.bin 2>&1 | FileCheck %s --check-prefix=OPT
+# OPT: small.asm:1: error: `%rep' count 6 exceeds limit (currently 5)
+# RUN: llvm-nasm -f bin --limit-rep 6 %t/small.asm -o %t/small.bin
+# RUN: not llvm-nasm -f bin %t/pragma.asm -o %t/pragma.bin 2>&1 | FileCheck %s --check-prefix=PRAGMA
+# PRAGMA: pragma.asm:3: error: `%rep' count 4 exceeds limit (currently 3)
+
+## a9 looks up 1024 names; a definition that doubles 40 times stops at the
+## limit instead of using up the memory.
+# RUN: not llvm-nasm -f bin %t/tokens.asm -o %t/t.bin 2>&1 | FileCheck %s --check-prefix=TOKENS
+# TOKENS: tokens.asm:13: error: interminable macro recursion
+# RUN: not llvm-nasm -f bin --limit-macro-tokens 1024 -Dn=9 %t/double.asm -o %t/t.bin 2>&1 | FileCheck %s --check-prefix=MT
+# MT: double.asm:41: error: interminable macro recursion
+# RUN: llvm-nasm -f bin --limit-macro-tokens=1030 -Dn=9 %t/double.asm -o %t/t.bin
+# RUN: not llvm-nasm -f bin -Dn=39 %t/double.asm -o %t/t.bin 2>&1 | FileCheck %s --check-prefix=MT
+
+## Each copy of a macro argument counts too, so nesting macros that use
+## their parameter several times stops at the limit. (NASM 3.02 runs out of
+## memory on eight levels of this.)
+# RUN: not llvm-nasm -f bin %t/copy.asm -o %t/t.bin 2>&1 | FileCheck %s --check-prefix=COPY --implicit-check-not=error:
+# COPY: copy.asm:7: error: interminable macro recursion
+## As in NASM, a macro is in use while its arguments are expanded, so the
+## inner F of F(F(1)) stays as written.
+# RUN: llvm-nasm -E %t/self.asm | FileCheck %s --check-prefix=SELF
+# SELF: dd F(1)+F(1)
+## A limit of 0 is the default limit.
+# RUN: llvm-nasm -f bin %t/zero.asm -o %t/t.bin
+# RUN: llvm-nasm -f bin %t/rep0.asm -o %t/t.bin
+# RUN: llvm-nasm -f bin --limit-rep 0 %t/small.asm -o %t/t.bin
+
+# RUN: %python -c "print('db ' + '(' * 8191 + '1' + ')' * 8191)" > %t/p8191.asm
+# RUN: llvm-nasm -f bin %t/p8191.asm -o %t/p.bin
+# RUN: %python -c "print('db ' + '(' * 8192 + '1' + ')' * 8192)" > %t/p8192.asm
+# RUN: not llvm-nasm -f bin %t/p8192.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=p8192.asm
+# RUN: %python -c "print('db ' + '(' * 200000 + '1' + ')' * 200000)" > %t/deep.asm
+# RUN: not llvm-nasm -f bin %t/deep.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=deep.asm
+# RUN: %python -c "print('db ' + '-' * 200000 + '1')" > %t/unary.asm
+# RUN: not llvm-nasm -f bin %t/unary.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=unary.asm
+# RUN: %python -c "print('db 0' + '+0' * 8192)" > %t/flat.asm
+# RUN: not llvm-nasm -f bin %t/flat.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=flat.asm
+# RUN: %python -c "print('%%if ' + '(' * 200000 + '1' + ')' * 200000); print('db 1'); print('%%endif')" > %t/if.asm
+# RUN: not llvm-nasm -f bin %t/if.asm -o %t/p.bin 2>&1 | FileCheck %s --check-prefix=LONG -DFILE=if.asm
+# LONG: [[FILE]]:1: error: expression too long
+
+#--- rep.asm
+%rep 2000000
+nop
+%endrep
+#--- small.asm
+%rep 6
+nop
+%endrep
+#--- pragma.asm
+%pragma limit rep 3
+%rep 3
+%rep 4
+nop
+%endrep
+%endrep
+#--- tokens.asm
+%pragma limit macro-tokens 1024
+%define a0 1
+%define a1 (a0+a0)
+%define a2 (a1+a1)
+%define a3 (a2+a2)
+%define a4 (a3+a3)
+%define a5 (a4+a4)
+%define a6 (a5+a5)
+%define a7 (a6+a6)
+%define a8 (a7+a7)
+%define a9 (a8+a8)
+%define a10 (a9+a9)
+dd a9
+#--- double.asm
+%define a0 1
+%define a1 (a0+a0)
+%define a2 (a1+a1)
+%define a3 (a2+a2)
+%define a4 (a3+a3)
+%define a5 (a4+a4)
+%define a6 (a5+a5)
+%define a7 (a6+a6)
+%define a8 (a7+a7)
+%define a9 (a8+a8)
+%define a10 (a9+a9)
+%define a11 (a10+a10)
+%define a12 (a11+a11)
+%define a13 (a12+a12)
+%define a14 (a13+a13)
+%define a15 (a14+a14)
+%define a16 (a15+a15)
+%define a17 (a16+a16)
+%define a18 (a17+a17)
+%define a19 (a18+a18)
+%define a20 (a19+a19)
+%define a21 (a20+a20)
+%define a22 (a21+a21)
+%define a23 (a22+a22)
+%define a24 (a23+a23)
+%define a25 (a24+a24)
+%define a26 (a25+a25)
+%define a27 (a26+a26)
+%define a28 (a27+a27)
+%define a29 (a28+a28)
+%define a30 (a29+a29)
+%define a31 (a30+a30)
+%define a32 (a31+a31)
+%define a33 (a32+a32)
+%define a34 (a33+a33)
+%define a35 (a34+a34)
+%define a36 (a35+a35)
+%define a37 (a36+a36)
+%define a38 (a37+a37)
+%define a39 (a38+a38)
+dd a%[n]
+#--- copy.asm
+%pragma limit macro-tokens 100
+%define F1(x) x+x+x+x
+%define F2(x) x+x+x+x
+%define F3(x) x+x+x+x
+%define F4(x) x+x+x+x
+dd F1(F2(1))
+dd F1(F2(F3(F4(1))))
+#--- self.asm
+%define F(x) x+x
+dd F(F(1))
+#--- zero.asm
+%pragma limit macro-tokens 0
+%define A 1
+dd A+A
+#--- rep0.asm
+%pragma limit rep 0
+%rep 2000
+nop
+%endrep

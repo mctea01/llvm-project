@@ -1,0 +1,65 @@
+## -f bin, -f ith and -f srec: the section layout (org, align=, start=,
+## vstart=, follows=, vfollows=, valign=), section.NAME.start/vstart and the
+## map file. The expected output is that of NASM 3.02.
+
+# RUN: rm -rf %t && mkdir -p %t && cd %t
+# RUN: llvm-nasm -f bin %S/Inputs/layout.asm -o out.bin
+# RUN: od -An -tx1 -v out.bin | FileCheck %s --check-prefix=BIN
+# RUN: llvm-nasm -f ith %S/Inputs/layout.asm -o out.ith
+# RUN: FileCheck %s --check-prefix=ITH --match-full-lines < out.ith
+# RUN: llvm-nasm -f srec %S/Inputs/layout.asm -o out.srec
+# RUN: FileCheck %s --check-prefix=SREC --match-full-lines < out.srec
+
+# BIN:      b8 10 10 bb 00 11 b9 00 80 e8 f4 6f 28 10 00 00
+# BIN-NEXT: 01 00 02 00 03 00 00 00 00 00 00 00 00 00 00 00
+# BIN-COUNT-14: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+# BIN-NEXT: c3 00 80 00 00 10 10 00 00 00 00 00 01 20 10 00
+# BIN-NEXT: 80
+# BIN-NOT: {{.}}
+
+# ITH:      :0E100000B81010BB0011B90080E8F46F281082
+# ITH-NEXT: :06101000010002000300D4
+# ITH-NEXT: :09110000C3008000001010000083
+# ITH-NEXT: :05110C0001201000802D
+# ITH-NEXT: :00000001FF
+
+# SREC:      S0030000FC
+# SREC-NEXT: S1111000B81010BB0011B90080E8F46F28107E
+# SREC-NEXT: S1091010010002000300D0
+# SREC-NEXT: S10C1100C300800000101000007F
+# SREC-NEXT: S108110C012010008029
+# SREC-NEXT: S9030000FC
+
+## The map file, from [map] given with --before.
+# RUN: llvm-nasm -f bin --before "[map all out.map]" %S/Inputs/layout.asm -o out.bin
+# RUN: FileCheck %s --check-prefix=MAP < out.map
+
+# MAP:      - NASM Map file ---------------------------------------------------------------
+# MAP:      Source file:  {{.*}}layout.asm
+# MAP-NEXT: Output file:  out.bin
+# MAP:      -- Program origin -------------------------------------------------------------
+# MAP-EMPTY:
+# MAP-NEXT: 00001000
+# MAP:      -- Sections (summary) ---------------------------------------------------------
+# MAP-EMPTY:
+# MAP-NEXT: Vstart            Start             Stop              Length    Class     Name
+# MAP-NEXT:             1000              1000              100E  0000000E  progbits  .text
+# MAP-NEXT:             1010              1010              1016  00000006  progbits  .data
+# MAP-NEXT:             8000              1100              1109  00000009  progbits  sec2
+# MAP-NEXT:             1020              110C              1111  00000005  progbits  sec3
+# MAP-NEXT:             1028              1028              1038  00000010  nobits    .bss
+# MAP:      ---- Section sec3 -------------------------------------------------------------
+# MAP-EMPTY:
+# MAP-NEXT: class:     progbits
+# MAP-NEXT: length:                   5
+# MAP-NEXT: start:                 110C
+# MAP-NEXT: align:                    4
+# MAP-NEXT: follows:   sec2
+# MAP-NEXT: vstart:                1020
+# MAP-NEXT: valign:                  20
+# MAP-NEXT: vfollows:  .data
+# MAP:      -- Symbols --------------------------------------------------------------------
+# MAP:      ---- Section sec2 -------------------------------------------------------------
+# MAP-EMPTY:
+# MAP-NEXT: Real              Virtual           Name
+# MAP-NEXT:             1100              8000  far2

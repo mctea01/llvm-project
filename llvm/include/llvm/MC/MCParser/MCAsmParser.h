@@ -223,6 +223,46 @@ public:
 
   virtual bool isParsingMasm() const { return false; }
 
+  /// True when parsing NASM syntax (see createMCNasmParser).
+  virtual bool isParsingNasm() const { return false; }
+
+  /// NASM: true after DEFAULT REL, so memory operands without a base or
+  /// index register are RIP-relative in 64-bit mode.
+  /// NASM DEFAULT REL: whether a register-free address is RIP-relative.
+  /// \p Seg is 0, or 1 and 2 for an FS or GS override, which have their own
+  /// defaults.
+  virtual bool isNasmDefaultRel(unsigned Seg = 0) const { return false; }
+  /// NASM: a register-free address used the implicit DEFAULT ABS.
+  virtual void noteNasmImplicitAbs(SMLoc Loc) {}
+
+  /// NASM: returns true, and clears it, when an A16/A32 prefix is pending
+  /// for the instruction being parsed. The target emits the prefix for a
+  /// memory operand without registers; other operands get it from the
+  /// encoder.
+  virtual bool takeNasmAddressSizePrefix() { return false; }
+
+  /// NASM: returns, and clears, the operand size (16, 32 or 64) set by an
+  /// O16/O32/O64 prefix for the instruction being parsed, or 0. The target
+  /// adds or removes the operand-size prefix and REX.W to match.
+  virtual unsigned takeNasmOpSize() { return 0; }
+
+  /// NASM: moves the prefix bytes written before the instruction (LOCK, REP,
+  /// segment overrides and an unused A16/A32) into \p Bytes, so the target
+  /// can merge them with the instruction's own prefixes.
+  virtual void takeNasmPrefixBytes(SmallVectorImpl<uint8_t> &Bytes) {}
+
+  /// NASM: whether a BND prefix was written before the instruction being
+  /// parsed. NASM keeps a BND JMP in its near form.
+  virtual bool hasNasmBndPrefix() const { return false; }
+
+  /// NASM: build "L Op R" with NASM operator semantics for an operand whose
+  /// value is known only after layout (for example the unsigned "/" and "%").
+  /// Returns null if this is not a NASM parser.
+  virtual const MCExpr *createNasmBinary(StringRef Op, const MCExpr *L,
+                                         const MCExpr *R, SMLoc Loc) {
+    return nullptr;
+  }
+
   virtual bool defineMacro(StringRef Name, StringRef Value) { return true; }
 
   /// MASM: apply an option given on the assembler command line, written as
@@ -401,6 +441,10 @@ LLVM_ABI MCAsmParser *createMCAsmParser(SourceMgr &, MCContext &, MCStreamer &,
 LLVM_ABI MCAsmParser *createMCMasmParser(SourceMgr &, MCContext &, MCStreamer &,
                                          const MCAsmInfo &, struct tm,
                                          unsigned CB = 0);
+
+/// Create an MCAsmParser instance for parsing NASM-style assembly.
+LLVM_ABI MCAsmParser *createMCNasmParser(SourceMgr &, MCContext &, MCStreamer &,
+                                         const MCAsmInfo &);
 
 } // end namespace llvm
 

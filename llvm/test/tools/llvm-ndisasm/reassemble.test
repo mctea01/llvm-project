@@ -1,0 +1,42 @@
+## Forms that NASM must be able to assemble again, printed as NDISASM 2.16
+## does: FCOMIP/FUCOMIP, the 32 bits of IMUL's dword immediate, BYTE on the
+## immediate of SHUFPS/SHUFPD, no size on the memory operand of MMX/SSE2
+## integer operations, CMPPD/CMPSD, PALIGNR and PINSRB, and PUSHF/POPF with a
+## suffix only for a size other than the mode's.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# RUN: llvm-ndisasm -b 64 %t.bin | FileCheck %s --match-full-lines --strict-whitespace
+
+# HEX:DFF1DFE9DBF1DBE94869C0932449924C69C8C5B3A291660FC6C0010FC60001660F
+# HEX:D405000000000FD400660FEF00660F700001F30F7000010F700001660FC20001F2
+# HEX:0FC200010FC20001F30FE600F20FE600660FE600F20FF000660F3A0F0001660F3A
+# HEX:0FC101660F3A2000019C9D669C669D
+
+# CHECK:00000000  DFF1              fcomip st1
+# CHECK-NEXT:00000002  DFE9              fucomip st1
+# CHECK-NEXT:00000004  DBF1              fcomi st1
+# CHECK-NEXT:00000006  DBE9              fucomi st1
+# CHECK-NEXT:00000008  4869C093244992    imul rax,rax,dword 0x92492493
+# CHECK-NEXT:0000000F  4C69C8C5B3A291    imul r9,rax,dword 0x91a2b3c5
+# CHECK-NEXT:00000016  660FC6C001        shufpd xmm0,xmm0,byte 0x1
+# CHECK-NEXT:0000001B  0FC60001          shufps xmm0,oword [rax],byte 0x1
+# CHECK-NEXT:0000001F  660FD40500000000  paddq xmm0,[rel 0x27]
+# CHECK-NEXT:00000027  0FD400            paddq mm0,[rax]
+# CHECK-NEXT:0000002A  660FEF00          pxor xmm0,[rax]
+# CHECK-NEXT:0000002E  660F700001        pshufd xmm0,[rax],0x1
+# CHECK-NEXT:00000033  F30F700001        pshufhw xmm0,[rax],0x1
+# CHECK-NEXT:00000038  0F700001          pshufw mm0,[rax],0x1
+# CHECK-NEXT:0000003C  660FC20001        cmpltpd xmm0,[rax]
+# CHECK-NEXT:00000041  F20FC20001        cmpltsd xmm0,[rax]
+# CHECK-NEXT:00000046  0FC20001          cmpltps xmm0,oword [rax]
+# CHECK-NEXT:0000004A  F30FE600          cvtdq2pd xmm0,[rax]
+# CHECK-NEXT:0000004E  F20FE600          cvtpd2dq xmm0,[rax]
+# CHECK-NEXT:00000052  660FE600          cvttpd2dq xmm0,[rax]
+# CHECK-NEXT:00000056  F20FF000          lddqu xmm0,oword [rax]
+# CHECK-NEXT:0000005A  660F3A0F0001      palignr xmm0,[rax],0x1
+# CHECK-NEXT:00000060  660F3A0FC101      palignr xmm0,xmm1,0x1
+# CHECK-NEXT:00000066  660F3A200001      pinsrb xmm0,[rax],byte 0x1
+# CHECK-NEXT:0000006C  9C                pushf
+# CHECK-NEXT:0000006D  9D                popf
+# CHECK-NEXT:0000006E  669C              pushfw
+# CHECK-NEXT:00000070  669D              popfw

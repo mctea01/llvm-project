@@ -814,6 +814,8 @@ bool AsmLexer::isAtStatementSeparator(const char *Ptr) {
 }
 
 AsmToken AsmLexer::LexToken() {
+  if (LexNasmSyntax)
+    return LexNasmToken();
   TokStart = CurPtr;
   // This always consumes at least one character.
   int CurChar = getNextChar();

@@ -1,0 +1,29 @@
+## 16-bit code and a byte sequence that does not decode, which NDISASM prints
+## as db.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# RUN: llvm-ndisasm -b 16 %t.bin | FileCheck %s --match-full-lines --strict-whitespace
+
+# HEX:8B0572563412678B050900000048A13412000000000000A03412000000000000
+# HEX:678B038B05EAFFFFFF
+
+# CHECK:00000000  8B05              mov ax,[di]
+# CHECK-NEXT:00000002  7256              jc 0x5a
+# CHECK-NEXT:00000004  3412              xor al,0x12
+# CHECK-NEXT:00000006  678B0509000000    mov ax,[dword 0x9]
+# CHECK-NEXT:0000000D  48                dec ax
+# CHECK-NEXT:0000000E  A13412            mov ax,[0x1234]
+# CHECK-NEXT:00000011  0000              add [bx+si],al
+# CHECK-NEXT:00000013  0000              add [bx+si],al
+# CHECK-NEXT:00000015  0000              add [bx+si],al
+# CHECK-NEXT:00000017  A03412            mov al,[0x1234]
+# CHECK-NEXT:0000001A  0000              add [bx+si],al
+# CHECK-NEXT:0000001C  0000              add [bx+si],al
+# CHECK-NEXT:0000001E  0000              add [bx+si],al
+# CHECK-NEXT:00000020  678B03            mov ax,[ebx]
+# CHECK-NEXT:00000023  8B05              mov ax,[di]
+# CHECK-NEXT:00000025  EA                db 0xea
+# CHECK-NEXT:00000026  FF                db 0xff
+# CHECK-NEXT:00000027  FF                db 0xff
+# CHECK-NEXT:00000028  FF                db 0xff
+# CHECK-NOT:{{.}}

@@ -1,0 +1,99 @@
+## The nasm command line: default output names, dependencies, -D/-I/-P,
+## --before, response files and the messages for bad command lines. The
+## expected output is that of NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## Default output names: the extension is replaced, or added.
+# RUN: llvm-nasm -f bin -Iinc/ -DBAR=7 main.asm
+# RUN: od -An -tx1 main | FileCheck %s --check-prefix=MAIN
+# MAIN: 01 02 78 79 7a 07
+# RUN: llvm-nasm -f elf64 -Iinc/ -DBAR=7 main.asm
+# RUN: llvm-readobj --file-headers main.o | FileCheck %s --check-prefix=ELF64
+# ELF64: Format: elf64-x86-64
+# RUN: llvm-nasm -f win32 -Iinc/ -DBAR=7 main.asm
+# RUN: llvm-readobj --file-headers main.obj | FileCheck %s --check-prefix=WIN32
+# WIN32: Format: COFF-i386
+# RUN: llvm-nasm -f ith -Iinc/ -DBAR=7 main.asm
+# RUN: FileCheck %s --check-prefix=ITH < main.ith
+# ITH: :06000000010278797A0785
+# RUN: llvm-nasm -f bin -Iinc/ -DBAR=7 -DFOO=3 main.asm -o foo.bin
+# RUN: od -An -tx1 foo.bin | FileCheck %s --check-prefix=FOO
+# FOO: 01 02 78 79 7a 03 07
+
+## -P pre-includes a file, --before adds a line.
+# RUN: llvm-nasm -f bin -Iinc/ -P inc/pre.inc main.asm -o pre.bin
+# RUN: od -An -tx1 pre.bin | FileCheck %s --check-prefix=PRE
+# PRE: 01 02 78 79 7a 05
+# RUN: llvm-nasm -f bin -Iinc/ --before "%define BAR 9" main.asm -o before.bin
+# RUN: od -An -tx1 before.bin | FileCheck %s --check-prefix=BEFORE
+# BEFORE: 01 02 78 79 7a 09
+
+## A response file, and NASMENV.
+# RUN: llvm-nasm -@ args.rsp main.asm -o rsp.bin
+# RUN: od -An -tx1 rsp.bin | FileCheck %s --check-prefix=MAIN
+# RUN: env NASMENV="-Iinc/ -DBAR=7" llvm-nasm main.asm -o env.bin
+# RUN: od -An -tx1 env.bin | FileCheck %s --check-prefix=MAIN
+
+## Dependencies, with the incbin file.
+# RUN: llvm-nasm -M -Iinc/ -DBAR=7 main.asm | FileCheck %s --check-prefix=DEP --match-full-lines
+# DEP: main : main.asm inc/a.inc inc/b.inc blob.dat
+# RUN: llvm-nasm -M -MP -MQ 'a b$' -Iinc/ -DBAR=7 main.asm | FileCheck %s --check-prefix=PHONY --match-full-lines
+# PHONY:      a\ b$$ : main.asm inc/a.inc inc/b.inc blob.dat
+# PHONY-EMPTY:
+# PHONY-NEXT: main.asm :
+# PHONY-EMPTY:
+# PHONY-NEXT: inc/a.inc :
+# PHONY:      blob.dat :
+# RUN: llvm-nasm -MD main.d -f elf32 -Iinc/ -DBAR=7 main.asm
+# RUN: FileCheck %s --check-prefix=MD --match-full-lines < main.d
+# MD: main.o : main.asm inc/a.inc inc/b.inc blob.dat
+
+## Bad command lines.
+# RUN: not llvm-nasm -f foo main.asm 2>&1 | FileCheck %s --check-prefix=BADFMT
+# BADFMT: llvm-nasm: fatal: unrecognised output format `foo' - use -hf for a list
+# BADFMT-NEXT: Usage: {{.*}}llvm-nasm{{.*}} [-@ response_file] [options...] [--] filename
+# RUN: not llvm-nasm -f coff main.asm 2>&1 | FileCheck %s --check-prefix=COFF
+# COFF: llvm-nasm: fatal: output format `coff' is not supported by llvm-nasm
+# RUN: not llvm-nasm 2>&1 | FileCheck %s --check-prefix=NOINPUT
+# NOINPUT: llvm-nasm: fatal: no input file specified
+# RUN: not llvm-nasm -q main.asm 2>&1 | FileCheck %s --check-prefix=BADOPT
+# BADOPT: llvm-nasm: error: unrecognised option `-q'
+# RUN: not llvm-nasm nonexist.asm 2>&1 | FileCheck %s --check-prefix=NOFILE
+# NOFILE: llvm-nasm: fatal: unable to open input file `nonexist.asm'
+# RUN: not llvm-nasm -Iinc/ -DBAR=7 main.asm -o main.asm 2>&1 | FileCheck %s --check-prefix=OVERWRITE
+# OVERWRITE: main.asm: fatal: will not overwrite input file
+# RUN: not llvm-nasm -Iinc/ -Xvc main.asm 2>&1 | FileCheck %s --check-prefix=VC
+# VC: main.asm: error: symbol `BAR' not defined
+# RUN: llvm-nasm -v | FileCheck %s --check-prefix=VERSION
+# VERSION: NASM version 3.02 compatible (llvm-nasm, LLVM {{.*}})
+# RUN: llvm-nasm -hf | FileCheck %s --check-prefix=FORMATS
+# FORMATS: elf64
+
+## Errors in -Xvc style.
+# RUN: not llvm-nasm -Xvc bad.asm 2>&1 | FileCheck %s --check-prefix=VCERR
+# VCERR: bad.asm(2) : error:
+
+#--- main.asm
+%include "a.inc"
+%include "b.inc"
+incbin "blob.dat",0,3
+%ifdef FOO
+db FOO
+%endif
+db BAR
+#--- inc/a.inc
+db 1
+#--- inc/b.inc
+db 2
+#--- inc/pre.inc
+%define BAR 5
+#--- blob.dat
+xyz
+#--- args.rsp
+-f bin
+-Iinc/
+-DBAR=7
+#--- bad.asm
+nop
+foo bar

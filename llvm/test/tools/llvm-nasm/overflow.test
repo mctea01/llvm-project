@@ -1,0 +1,160 @@
+## A constant that does not fit its data item, immediate or far pointer gives
+## NASM 3.02's warning and keeps its low bytes.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/data.asm -o %t/data.bin 2>&1 | FileCheck %s --check-prefix=WARN --implicit-check-not=warning:
+# WARN:      data.asm:2: warning: word exceeds bounds
+# WARN-NEXT: data.asm:3: warning: byte exceeds bounds
+# WARN-NEXT: data.asm:5: warning: byte exceeds bounds
+# WARN-NEXT: data.asm:6: warning: dword exceeds bounds
+# WARN-NEXT: data.asm:8: warning: word exceeds bounds
+# WARN-NEXT: data.asm:9: warning: byte exceeds bounds
+# WARN-NEXT: data.asm:12: warning: word exceeds bounds
+# WARN-NEXT: data.asm:14: warning: word exceeds bounds
+# RUN: od -An -tx1 -v %t/data.bin | FileCheck %s
+# CHECK:      45 23 2c 01 00 89 67 45 23 ff ff ff ff 66 b8 45
+# CHECK-NEXT: 23 b0 2c b0 01 ea 45 23 01 00 10 00 ea 10 00 00
+# CHECK-NEXT: 00 45 23 ea 45 23 10 00
+
+## The sign-extended imm8 forms take a value of the operand's width: these
+## assemble with no warning, even with -w+error.
+# RUN: llvm-nasm -w+error -f bin %t/sext.asm -o %t/sext.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v %t/sext.bin | FileCheck %s --check-prefix=SEXT
+# SEXT:      83 e4 f0 83 f8 ff 6b c3 ff 83 28 80 6a ff 66 83
+# SEXT-NEXT: e0 f0 83 e0 f0 6a f0 83 e4 f0
+
+## BYTE on a wider operand is a signed byte where the instruction
+## sign-extends it (0x83, 0x6a, 0x6b) and an unsigned byte elsewhere.
+# RUN: llvm-nasm -f bin %t/byte.asm -o %t/byte.bin 2>&1 | FileCheck %s --check-prefix=BYTE --implicit-check-not=warning:
+# BYTE:      byte.asm:9: warning: signed byte exceeds bounds
+# BYTE-NEXT: byte.asm:10: warning: signed byte exceeds bounds
+# BYTE-NEXT: byte.asm:11: warning: signed byte exceeds bounds
+# BYTE-NEXT: byte.asm:12: warning: unsigned byte exceeds bounds
+# BYTE-NEXT: byte.asm:13: warning: unsigned byte exceeds bounds
+# BYTE-NEXT: byte.asm:14: warning: signed byte exceeds bounds
+# RUN: od -An -tx1 -v %t/byte.bin | FileCheck %s --check-prefix=BYTEBYTES
+# BYTEBYTES:      0f c6 c1 b1 62 f3 75 48 25 c2 ca c1 e0 90 0f ba
+# BYTEBYTES-NEXT: e0 ff cd 80 e4 90 c8 0a 00 90 83 c0 90 6b c3 90
+# BYTEBYTES-NEXT: 6a 90 c1 e0 90 0f c6 c1 90 66 83 20 f0
+## The first lines alone assemble with -w+error.
+# RUN: head -n 8 %t/byte.asm > %t/byte8.asm
+# RUN: llvm-nasm -w+error -f bin %t/byte8.asm -o %t/byte8.bin 2>&1 | count 0
+
+## A signed byte may also be written at the operand's width.
+# RUN: llvm-nasm -w+error -f bin %t/bytew.asm -o %t/bytew.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v %t/bytew.bin | FileCheck %s --check-prefix=BYTEW
+# BYTEW: 83 e4 f0 66 83 38 90 83 e4 f0 48 83 e4 f0
+## BYTE needs an imm8 form.
+# RUN: not llvm-nasm -f bin %t/bytebad.asm -o %t/bytebad.bin 2>&1 | FileCheck %s --check-prefix=BYTEBAD
+# BYTEBAD:      bytebad.asm:2: error: invalid operand sizes for instruction
+# BYTEBAD-NEXT: bytebad.asm:3: error: invalid operand sizes for instruction
+# BYTEBAD-NEXT: bytebad.asm:4: error: invalid operand sizes for instruction
+# BYTEBAD-NEXT: bytebad.asm:5: error: invalid operand sizes for instruction
+
+## Immediates are cut to the operand's width before the encoding is picked;
+## unsigned byte operands keep their low byte.
+# RUN: llvm-nasm -f bin %t/imm.asm -o %t/imm.bin 2>&1 | FileCheck %s --check-prefix=IMM --implicit-check-not=warning:
+# IMM:      imm.asm:2: warning: dword exceeds bounds
+# IMM-NEXT: imm.asm:3: warning: dword exceeds bounds
+# IMM-NEXT: imm.asm:4: warning: word exceeds bounds
+# IMM-NEXT: imm.asm:5: warning: dword exceeds bounds
+# IMM-NEXT: imm.asm:6: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:7: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:8: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:9: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:10: warning: word exceeds bounds
+# IMM-NEXT: imm.asm:10: warning: unsigned byte exceeds bounds
+# IMM-NEXT: imm.asm:11: warning: signed byte exceeds bounds
+# IMM-NEXT: imm.asm:13: warning: signed dword exceeds bounds
+# IMM-NEXT: imm.asm:14: warning: signed dword exceeds bounds
+# IMM-NEXT: imm.asm:15: warning: signed dword exceeds bounds
+## The warnings are NASM's number-overflow class, which -w options control.
+# RUN: llvm-nasm -f bin %t/imm.asm -o %t/x.bin 2>&1 | FileCheck %s --check-prefix=TAG
+# TAG: imm.asm:2: warning: dword exceeds bounds [-w+number-overflow]
+# RUN: llvm-nasm -f bin -w-number-overflow %t/imm.asm -o %t/x.bin 2>&1 | count 0
+# RUN: llvm-nasm -f bin -Wno-number-overflow %t/imm.asm -o %t/x.bin 2>&1 | count 0
+# RUN: not llvm-nasm -f bin -w+error=number-overflow %t/imm.asm -o %t/x.bin 2>&1 | FileCheck %s --check-prefix=TAGERR
+# TAGERR: imm.asm:2: error: dword exceeds bounds [-w+error=number-overflow]
+# RUN: od -An -tx1 -v %t/imm.bin | FileCheck %s --check-prefix=IMMBYTES
+# IMMBYTES:      83 e4 f0 68 34 12 00 00 66 6a f0 6b c0 f0 c1 e0
+# IMMBYTES-NEXT: 2c 0f ba e0 ff cd 00 e4 00 c8 00 00 2c 83 c0 ff
+# IMMBYTES-NEXT: 48 25 ff ff ff 7f 6a 00 48 c7 00 00 00 00 00
+
+#--- data.asm
+bits 32
+  dw 0x12345
+  db 300
+  db -255
+  db -256
+  dd 0x123456789
+  dd -1
+  mov ax,0x12345
+  mov al,300
+  mov al,-255
+  jmp 0x10:0x12345
+  jmp 0x12345:0x10
+bits 16
+  jmp 0x10:0x12345
+
+#--- sext.asm
+bits 32
+  and esp,0xfffffff0
+  cmp eax,0xffffffff
+  imul eax,ebx,0xffffffff
+  sub dword [eax],0xffffff80
+  push 0xffffffff
+  and ax,0xfff0
+bits 16
+  and ax,0xfff0
+  push 0xfff0
+bits 64
+  and esp,0xfffffff0
+
+#--- imm.asm
+bits 32
+  and esp,0x1fffffff0
+  push 0x100001234
+  push word 0x1fff0
+  imul eax,0x1fffffff0
+  shl eax,300
+  bt eax,-1
+  int 0x100
+  in al,0x100
+  enter 0x10000,300
+  add eax,byte 255
+bits 64
+  and rax,-0x80000001
+  push 0x100000000
+  mov qword [rax],0x100000000
+
+#--- byte.asm
+bits 32
+shufps xmm0,xmm1,byte 0xb1
+vpternlogd zmm0,zmm1,zmm2,byte 0xca
+shl eax,byte 0x90
+bt eax,byte 0xff
+int byte 0x80
+in al,byte 0x90
+enter 10,byte 0x90
+add eax,byte 0x90
+imul eax,ebx,byte 0x90
+push byte 0x90
+shl eax,byte 0x190
+shufps xmm0,xmm1,byte -0x70
+and word [eax],byte 0xf0
+
+#--- bytew.asm
+bits 32
+and esp,byte 0xfffffff0
+cmp word [eax],byte 0xff90
+bits 16
+and sp,byte 0xfff0
+bits 64
+and rsp,byte 0xfffffffffffffff0
+
+#--- bytebad.asm
+bits 32
+test eax,byte 0x90
+mov eax,byte 0x90
+ret byte 0x90
+mov ax,byte 1

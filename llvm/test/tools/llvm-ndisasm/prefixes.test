@@ -1,0 +1,17 @@
+## Address-size prefixes, HLE and REP forms in 32-bit code.
+
+# RUN: %python %S/Inputs/hex2bin.py %s %t.bin
+# RUN: llvm-ndisasm -b 32 %t.bin | FileCheck %s --match-full-lines --strict-whitespace
+
+# HEX:67A4F367A4670F01FC6790666790F28718F2F0010667E300678B00
+
+# CHECK:00000000  67A4              a16 movsb
+# CHECK-NEXT:00000002  F367A4            rep a16 movsb
+# CHECK-NEXT:00000005  670F01FC          a16 clzero
+# CHECK-NEXT:00000009  6790              xchg eax,eax
+# CHECK-NEXT:0000000B  666790            xchg ax,ax
+# CHECK-NEXT:0000000E  F28718            xacquire xchg ebx,[eax]
+# CHECK-NEXT:00000011  F2F00106          xacquire lock add [esi],eax
+# CHECK-NEXT:00000015  67E300            jcxz 0x18
+# CHECK-NEXT:00000018  678B00            mov eax,[bx+si]
+# CHECK-NOT:{{.}}

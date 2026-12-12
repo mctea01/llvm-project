@@ -1,0 +1,108 @@
+## More of NASM 3.02's number-overflow checks: unsigned byte operands, the
+## bounds of a negative value at the operand's width, and the order of the
+## warning options.
+
+# RUN: rm -rf %t && split-file %s %t
+
+## AAD and AAM take an unsigned byte, and so does a shift or bit count,
+## whatever the width of the other operand.
+# RUN: llvm-nasm -f bin %t/ub.asm -o %t/ub.bin 2>&1 | FileCheck %s --check-prefix=UB --implicit-check-not=warning:
+# UB:      ub.asm:2: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:3: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:4: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:6: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:7: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:8: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:9: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:10: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# UB-NEXT: ub.asm:11: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# RUN: od -An -tx1 -v %t/ub.bin | FileCheck %s --check-prefix=UBBYTES
+# UBBYTES:      d5 ff d4 2c d4 80 d5 ff c1 e0 00 c1 e0 ff 0f ba
+# UBBYTES-NEXT: e0 2c 0f a4 d8 00 c0 c0 00 c8 0a 00 90
+
+## A negative value is in bounds down to minus the operand's largest
+## unsigned value, but one that is a signed byte once cut to the operand's
+## width takes the sign-extended form and warns.
+# RUN: llvm-nasm -f bin %t/neg.asm -o %t/neg.bin 2>&1 | FileCheck %s --check-prefix=NEG --implicit-check-not=warning:
+# NEG:      neg.asm:3: warning: dword exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:4: warning: dword exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:6: warning: dword exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:7: warning: word exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:8: warning: word exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:10: warning: byte exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:13: warning: dword exceeds bounds [-w+number-overflow]
+# NEG-NEXT: neg.asm:14: warning: word exceeds bounds [-w+number-overflow]
+# RUN: od -An -tx1 -v %t/neg.bin | FileCheck %s --check-prefix=NEGBYTES
+# NEGBYTES:      25 ff ff ff 7f 83 e0 01 83 e0 7f 25 80 00 00 00
+# NEGBYTES-NEXT: 83 e0 00 66 83 e0 01 66 83 e0 00 24 01 24 00 a9
+# NEGBYTES-NEXT: 02 00 00 00 b8 02 00 00 00 6a 02 66 83 38 01
+
+## The warning options apply in order. Whether number-overflow is on and
+## whether it is an error are separate: -w+error=number-overflow does not
+## turn it back on, and -w-error=number-overflow takes back -w+error for it.
+# RUN: llvm-nasm -f bin -w-number-overflow -w+error=number-overflow %t/w.asm -o %t/w.bin 2>&1 | count 0
+# RUN: llvm-nasm -f bin -w+number-overflow -w-all %t/w.asm -o %t/w.bin 2>&1 | count 0
+# RUN: llvm-nasm -f bin -w+error -w-error=number-overflow %t/w.asm -o %t/w.bin 2>&1 | FileCheck %s --check-prefix=WARN
+# RUN: llvm-nasm -f bin -w-number-overflow -w+all %t/w.asm -o %t/w.bin 2>&1 | FileCheck %s --check-prefix=WARN
+# WARN: w.asm:2: warning: unsigned byte exceeds bounds [-w+number-overflow]
+# RUN: not llvm-nasm -f bin -w+error=number-overflow -w-all -w+number-overflow %t/w.asm -o %t/w.bin 2>&1 | FileCheck %s --check-prefix=ERR
+# ERR: w.asm:2: error: unsigned byte exceeds bounds [-w+error=number-overflow]
+# RUN: not llvm-nasm -f bin -w+error %t/w.asm -o %t/w.bin 2>&1 | FileCheck %s --check-prefix=ERR
+## As in NASM, -w also takes the -W spellings.
+# RUN: llvm-nasm -f bin -wno-number-overflow %t/w.asm -o %t/w.bin 2>&1 | count 0
+# RUN: not llvm-nasm -f bin -werror=number-overflow %t/w.asm -o %t/w.bin 2>&1 | FileCheck %s --check-prefix=ERR
+# RUN: llvm-nasm -f bin -w+error -wno-error=number-overflow %t/w.asm -o %t/w.bin 2>&1 | FileCheck %s --check-prefix=WARN
+
+## A shift or bit count written with a size other than BYTE is refused, but
+## a shift by 1 takes any size.
+# RUN: not llvm-nasm -f bin %t/count.asm -o %t/count.bin 2>&1 | FileCheck %s --check-prefix=COUNT --implicit-check-not=error:
+# COUNT:      count.asm:2: error: invalid operand sizes for instruction
+# COUNT-NEXT: count.asm:3: error: invalid operand sizes for instruction
+# COUNT-NEXT: count.asm:4: error: invalid operand sizes for instruction
+# COUNT-NEXT: count.asm:5: error: invalid operand sizes for instruction
+# RUN: llvm-nasm -f bin %t/count1.asm -o %t/count1.bin
+# RUN: od -An -tx1 -v %t/count1.bin | FileCheck %s --check-prefix=COUNT1
+# COUNT1: d1 e0 d1 e0 d0 c0 c1 e0 05
+
+#--- ub.asm
+bits 32
+aad -1
+aam 300
+aam -128
+aad 255
+shl eax,0x100000000
+shl eax,-1
+bt eax,300
+shld eax,ebx,0x100000000
+rol al,256
+enter 10,byte 0x190
+#--- neg.asm
+bits 32
+and eax,-0x80000001
+and eax,-0xffffffff
+and eax,-0xffffff81
+and eax,-0xffffff80
+and eax,-0x100000000
+and ax,-0xffff
+and ax,-0x10000
+and al,-0xff
+and al,-0x100
+test eax,-0xfffffffe
+mov eax,-0xfffffffe
+push -0xfffffffe
+cmp word [eax],-0xffff
+#--- w.asm
+bits 32
+int 0x100
+#--- count.asm
+bits 64
+shl eax,dword 5
+shl eax,dword 0x100000000
+bt eax,dword 1
+shld eax,ebx,word 1
+#--- count1.asm
+bits 64
+shl eax,dword 1
+shl eax,word 1
+rol al,qword 1
+shl eax,byte 5

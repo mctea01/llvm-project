@@ -1,0 +1,33 @@
+## Errors of the flat binary formats, with NASM 3.02's messages. NASM gives
+## the line of an undefined or external symbol; llvm-nasm finds those only
+## after assembly and gives the file alone.
+
+# RUN: not llvm-nasm -f bin -DOVERLAP %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=OVERLAP
+# OVERLAP: bin-errors.asm: fatal: sections a and b overlap!
+# RUN: not llvm-nasm -f bin -DUNKNOWN %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+# UNKNOWN: bin-errors.asm: fatal: section x follows an invalid or unknown section (nonexist)
+# RUN: not llvm-nasm -f bin -DORIGIN %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=ORIGIN
+# ORIGIN: bin-errors.asm: fatal: section .text begins before program origin
+# RUN: not llvm-nasm -f bin -DEXTERN %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=EXTERN
+# EXTERN: bin-errors.asm: error: binary output format does not support external references (`bar')
+# RUN: not llvm-nasm -f bin -DUNDEF %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=UNDEF
+# UNDEF: bin-errors.asm: error: symbol `foo' not defined
+# RUN: not llvm-nasm -f bin -DCOMMON %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=COMMON
+# COMMON: bin-errors.asm:24: error: binary output format does not support common variables
+# RUN: not llvm-nasm -f bin -DREORG %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=REORG
+# REORG: bin-errors.asm:28: error: program origin redefined
+# RUN: not llvm-nasm -f bin -DATTR %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=ATTR
+# ATTR:      bin-errors.asm:31: error: argument to `align' is not a power of two
+# ATTR-NEXT: bin-errors.asm:32: error: `start' address conflicts with section alignment
+# ATTR-NEXT: bin-errors.asm:35: error: attempt to change section type from progbits to nobits
+# ATTR-NEXT: bin-errors.asm:36: error: cannot combine `start' and `follows' section attributes
+# ATTR-NEXT: bin-errors.asm:37: warning: ignoring unknown section attribute: "bogus=1"
+
+## NASM 3.02 never finishes on a cycle of follows=.
+# RUN: not llvm-nasm -f bin -DCYCLE %S/Inputs/bin-errors.asm -o %t 2>&1 | FileCheck %s --check-prefix=CYCLE
+# CYCLE: bin-errors.asm: fatal: section a follows itself through a cycle of follows=
+
+## No output is left behind after an error.
+# RUN: rm -f %t.out
+# RUN: not llvm-nasm -f bin -DUNDEF %S/Inputs/bin-errors.asm -o %t.out
+# RUN: not ls %t.out
