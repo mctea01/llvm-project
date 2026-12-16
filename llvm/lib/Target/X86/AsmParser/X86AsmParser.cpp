@@ -5306,11 +5306,13 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     }
   }
   // NASM keeps a BND or NOBND JMP in its near form: neither prefix is
-  // accepted on the short form.
+  // accepted on the short form. {disp32} keeps it near in assembly output,
+  // where the prefix itself may not survive.
   if (getParser().isParsingNasm() && Inst.getOpcode() == X86::JMP_1 &&
       !NasmShortBranch &&
       (getParser().hasNasmBndPrefix() || getParser().hasNasmNoBndPrefix())) {
     Inst.setOpcode(is16BitMode() ? X86::JMP_2 : X86::JMP_4);
+    Inst.setFlags(Inst.getFlags() | X86::IP_USE_DISP32);
     return true;
   }
   if (getParser().isParsingNasm() && is16BitMode() && NasmOpSize == 32 &&
