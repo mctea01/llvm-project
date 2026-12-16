@@ -155,8 +155,18 @@ struct Messages {
     return {};
   }
 
+  // Whether the last message other than a note was left out; its notes
+  // are left out too.
+  bool Dropped = false;
+
   void print(const SMDiagnostic &D) {
     SourceMgr::DiagKind K = D.getKind();
+    if (K == SourceMgr::DK_Note) {
+      if (Dropped)
+        return;
+    } else {
+      Dropped = true;
+    }
     StringRef Class;
     Config::WarnClass *W = nullptr;
     if (K == SourceMgr::DK_Warning && !C->Yasm) {
@@ -171,6 +181,8 @@ struct Messages {
       if (W ? W->Error : C->Werror)
         K = SourceMgr::DK_Error;
     }
+    if (K != SourceMgr::DK_Note)
+      Dropped = false;
     if (K == SourceMgr::DK_Error)
       ++Errors;
     else if (K == SourceMgr::DK_Warning)
@@ -187,7 +199,11 @@ struct Messages {
     } else {
       O << C->ProgName << ": ";
     }
-    O << Kind << ": " << D.getMessage();
+    // NASM's lines of the macro calls of a message have no kind.
+    if (!(K == SourceMgr::DK_Note && !C->Yasm &&
+          D.getMessage().starts_with("... from macro ")))
+      O << Kind << ": ";
+    O << D.getMessage();
     if (!Class.empty())
       O << (K == SourceMgr::DK_Error ? " [-w+error=" : " [-w+") << Class << ']';
     O << '\n';

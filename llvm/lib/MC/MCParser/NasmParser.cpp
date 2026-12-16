@@ -545,9 +545,17 @@ void NasmParser::DiagHandler(const SMDiagnostic &Diag, void *Context) {
     ++LineEnd;
   int Col = std::max(Diag.getColumnNo(), 0);
   const char *Ptr = std::min(LineStart + Col, LineEnd);
-  SMDiagnostic NewDiag = SM.GetMessage(SMLoc::getFromPointer(Ptr),
-                                       Diag.getKind(), Diag.getMessage());
-  Forward(NewDiag);
+  // NASM reports a line from a macro call at the line of the call, with a
+  // note for each macro; YASM at the line of the macro body.
+  ArrayRef<NasmPreprocessor::MacroFrame> Frames;
+  if (!P->Yasm)
+    Frames = P->PP.getMacroFrames(Diag.getLineNo() - 1);
+  SmallVector<SMDiagnostic, 4> Diags;
+  NasmPreprocessor::macroDiagnostics(SM, SMLoc::getFromPointer(Ptr),
+                                     Diag.getKind(), Diag.getMessage(), Frames,
+                                     Diags);
+  for (const SMDiagnostic &D : Diags)
+    Forward(D);
 }
 
 void NasmParser::Note(SMLoc L, const Twine &Msg, SMRange Range) {
@@ -1634,6 +1642,7 @@ void NasmParser::definePredefinedMacros() {
 }
 
 bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
+  PP.setYasm(Yasm);
   definePredefinedMacros();
   std::string Text;
   // Keep assembling after preprocessor errors to report more of them.

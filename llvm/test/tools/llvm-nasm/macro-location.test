@@ -1,0 +1,140 @@
+## A message from inside a multi-line macro is reported, as NASM 3.02 does, on
+## the line that calls the outermost macro, followed by one "... from macro"
+## line per macro level, outermost first, each on the line of that macro's
+## body that was being expanded. %rep adds no level, and the trail stops at a
+## .nolist macro.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## Nested macros, from the main file and from an included file.
+# RUN: not llvm-nasm -f bin nest.asm -o nest.bin 2>&1 | FileCheck %s --check-prefix=NEST --implicit-check-not=error: --implicit-check-not=macro
+# NEST:      nest.asm:6: error: {{.*}}
+# NEST-NEXT: nest.asm:3: ... from macro `foo' defined here
+# NEST-NEXT: nest.asm:10: error: {{.*}}
+# NEST-NEXT: nest.asm:8: ... from macro `bar' defined here
+# NEST-NEXT: nest.asm:3: ... from macro `foo' defined here
+# NEST-NEXT: nest.asm:12: error: {{.*}}
+# NEST-NEXT: mac.inc:2: ... from macro `dup2' defined here
+# NEST-NEXT: mac.inc:5: ... from macro `inner' defined here
+
+## Preprocessor and assembler messages, %rep and %include inside a macro, a
+## macro called from a top-level %rep.
+# RUN: not llvm-nasm -f bin pp.asm -o pp.bin 2>&1 | FileCheck %s --check-prefix=PP --implicit-check-not=error: --implicit-check-not=warning: --implicit-check-not=macro
+# PP-DAG: pp.asm:9: error: inside foo
+# PP-DAG: pp.asm:2: ... from macro `foo' defined here
+# PP-DAG: pp.asm:9: warning: warn foo
+# PP-DAG: pp.asm:3: ... from macro `foo' defined here
+# PP-DAG: pp.asm:12: error: inside foo
+# PP-DAG: pp.asm:12: warning: warn foo
+# PP:      pp.asm:9: error: {{.*}}
+# PP-NEXT: pp.asm:5: ... from macro `foo' defined here
+# PP-NEXT: pp.asm:9: error: {{.*}}
+# PP-NEXT: pp.asm:5: ... from macro `foo' defined here
+# PP-NEXT: pp.asm:9: error: {{.*}}
+# PP-NEXT: inc.inc:1: ... from macro `foo' defined here
+# PP-NEXT: pp.asm:11: error: {{.*}}
+# PP-NEXT: pp.asm:12: error: {{.*}}
+# PP-NEXT: pp.asm:5: ... from macro `foo' defined here
+# PP-NEXT: pp.asm:12: error: {{.*}}
+# PP-NEXT: pp.asm:5: ... from macro `foo' defined here
+# PP-NEXT: pp.asm:12: error: {{.*}}
+# PP-NEXT: inc.inc:1: ... from macro `foo' defined here
+
+## .nolist macros: the trail stops at the first one.
+# RUN: not llvm-nasm -f bin nolist.asm -o nolist.bin 2>&1 | FileCheck %s --check-prefix=NOLIST --implicit-check-not=error: --implicit-check-not=macro
+# NOLIST:      nolist.asm:10: error: {{.*}}
+# NOLIST-NEXT: nolist.asm:11: error: {{.*}}
+# NOLIST-NEXT: nolist.asm:5: ... from macro `r' defined here
+# NOLIST-NEXT: nolist.asm:12: error: {{.*}}
+
+## Messages given at layout time, and their -w control, which drops the trail
+## with the message. -Xvc gives the trail in the same form.
+# RUN: not llvm-nasm -f bin late.asm -o late.bin 2>&1 | FileCheck %s --check-prefix=LATE --implicit-check-not=error: --implicit-check-not=warning: --implicit-check-not=macro
+# LATE-DAG: late.asm:7: error: {{.*}}
+# LATE-DAG: late.asm:2: ... from macro `j' defined here
+# LATE-DAG: late.asm:8: warning: dword exceeds bounds [-w+number-overflow]
+# LATE-DAG: late.asm:5: ... from macro `d' defined here
+# RUN: not llvm-nasm -f bin -w-number-overflow late.asm -o late.bin 2>&1 | FileCheck %s --check-prefix=LATEW --implicit-check-not=warning: --implicit-check-not=macro
+# LATEW:      late.asm:7: error: {{.*}}
+# LATEW-NEXT: late.asm:2: ... from macro `j' defined here
+# RUN: not llvm-nasm -f bin -Xvc late.asm -o late.bin 2>&1 | FileCheck %s --check-prefix=VC
+# VC-DAG: late.asm(8) : warning: dword exceeds bounds
+# VC-DAG: late.asm(5) : ... from macro `d' defined here
+
+## A message given after the preprocessor has finished.
+# RUN: not llvm-nasm -f bin note.asm -o note.bin 2>&1 | FileCheck %s --check-prefix=NOTE --implicit-check-not=macro
+# NOTE:      note.asm:5: error: label `x' inconsistently redefined
+# NOTE-NEXT: note.asm:2: ... from macro `lbl' defined here
+
+#--- nest.asm
+%macro foo 0
+  nop
+  add eax
+%endmacro
+nop
+foo
+%macro bar 0
+  foo
+%endmacro
+bar
+%include "mac.inc"
+dup2
+
+#--- mac.inc
+%macro dup2 0
+  inner
+%endmacro
+%macro inner 0
+  add eax
+%endmacro
+
+#--- pp.asm
+%macro foo 0
+  %error inside foo
+  %warning warn foo
+  %rep 2
+    add eax
+  %endrep
+  %include "inc.inc"
+%endmacro
+foo
+%rep 1
+  add eax
+  foo
+%endrep
+
+#--- inc.inc
+add eax
+
+#--- nolist.asm
+%macro q 0.nolist
+  add eax
+%endmacro
+%macro r 0
+  q
+%endmacro
+%macro s 0.nolist
+  r
+%endmacro
+q
+r
+s
+
+#--- late.asm
+%macro j 1
+  jmp short %1
+%endmacro
+%macro d 0
+  dd 1 << 40
+%endmacro
+j tgt
+d
+times 300 nop
+tgt:
+
+#--- note.asm
+%macro lbl 0
+x: nop
+%endmacro
+lbl
+lbl

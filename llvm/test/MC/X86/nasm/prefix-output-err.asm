@@ -9,7 +9,10 @@ repne jmp y
 repne jmp short y
 y:
 
-; A REP prefix in place of another mandatory prefix has no assembly form:
-; the printed instruction would keep its own.
-repne addss xmm0,xmm1
-; CHECK: prefix-output-err.asm:[[#@LINE-1]]:7: error: instruction is only supported in object output
+; Prefixes that no printed form gives in NASM's order are refused on an
+; instruction with a fixup, which cannot be written as bytes.
+bits 64
+lock add word [ebx+y], ax
+; CHECK: prefix-output-err.asm:[[#@LINE-1]]:6: error: instruction is only supported in object output
+rep movsw
+lock add word [ebx], ax

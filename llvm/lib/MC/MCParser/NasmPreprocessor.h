@@ -16,10 +16,13 @@
 #ifndef LLVM_LIB_MC_MCPARSER_NASMPREPROCESSOR_H
 #define LLVM_LIB_MC_MCPARSER_NASMPREPROCESSOR_H
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Twine.h"
 #include "llvm/Support/SMLoc.h"
+#include "llvm/Support/SourceMgr.h"
 #include <memory>
 #include <string>
 #include <vector>
@@ -58,6 +61,33 @@ public:
     return IncludedFiles;
   }
 
+  /// A multi-line macro call that a line came from.
+  struct MacroFrame {
+    std::string Name;
+    SMLoc CallLoc; // The start of the line of the call.
+    bool Hidden;   // Defined with .nolist, or by a package: not listed.
+    bool operator==(const MacroFrame &O) const {
+      return Name == O.Name && CallLoc == O.CallLoc && Hidden == O.Hidden;
+    }
+  };
+  /// The macro calls, outermost first, that line \p Line (counted from 0)
+  /// of the output of run() came from.
+  ArrayRef<MacroFrame> getMacroFrames(unsigned Line) const {
+    return Line < LineTrail.size() ? ArrayRef(Trails[LineTrail[Line]])
+                                   : ArrayRef<MacroFrame>();
+  }
+  /// The diagnostic \p Msg at \p Loc, in a line that came from the macro
+  /// calls \p Frames, as NASM gives it: at the line of the outermost call,
+  /// then for each macro a note "... from macro `NAME' defined here" at the
+  /// line of its body being expanded. A note itself gets no such notes.
+  static void macroDiagnostics(const SourceMgr &SM, SMLoc Loc,
+                               SourceMgr::DiagKind Kind, const Twine &Msg,
+                               ArrayRef<MacroFrame> Frames,
+                               SmallVectorImpl<SMDiagnostic> &Out);
+  /// YASM reports a diagnostic in a macro at the line of its body, with a
+  /// note at each call.
+  void setYasm(bool Y) { Yasm = Y; }
+
 private:
   std::string Prelude;
 
@@ -92,6 +122,8 @@ private:
     int MaxParams = 0; // -1 for "*".
     std::vector<std::vector<Token>> Defaults;
     std::vector<Line> Body;
+    bool NoList = false;  // ".nolist": left out of NASM's macro notes.
+    bool Builtin = false; // Defined by a package or the standard macros.
   };
   struct Source {
     std::vector<Line> Lines;
@@ -99,6 +131,7 @@ private:
     int64_t RepLeft = 0;  // Remaining iterations of a %rep block, 0 for files.
     size_t CondDepth = 0; // Conditional nesting depth at the %rep or call.
     bool IsRep = false;
+    bool Builtin = false; // A package or the standard macros.
     std::string FileName;
     // Multi-line macro expansion state.
     std::shared_ptr<MLMacro> Macro;
@@ -149,6 +182,14 @@ private:
   bool DollarHex = true;
   SMLoc CurLoc;
   bool HadError = false;
+  bool Yasm = false;
+  // The macro calls of each output line: an index into Trails, whose first
+  // entry is empty.
+  std::vector<std::vector<MacroFrame>> Trails{{}};
+  std::vector<unsigned> LineTrail;
+  std::vector<MacroFrame> currentFrames() const;
+  void addLine(std::vector<SMLoc> &LineMap, SMLoc Loc);
+  void report(SourceMgr::DiagKind Kind, const Twine &Msg);
   unsigned ExpansionDepth = 0;
   // The largest %rep count, as NASM's "--limit-rep" and "%pragma limit rep".
   uint64_t RepLimit = 1000000;
