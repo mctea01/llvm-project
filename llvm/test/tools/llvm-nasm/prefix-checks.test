@@ -117,6 +117,15 @@
 # MIXREL:      mixrel.asm:4: warning: xacquire invalid with this instruction [-w+prefix-hle]
 # MIXREL-NEXT: mixrel.asm:7: error: repne prefix is not allowed
 
+## A same-section symbol before the JMP stays put when the JMP is short, so
+## its distance grows by the rel32 less one byte, whatever the addend. An
+## error at a target with an addend has the line of the JMP.
+# RUN: not llvm-nasm -f elf64 addend.asm -o addend.o 2>&1 | FileCheck %s --check-prefix=ADDEND --implicit-check-not=error:
+# ADDEND: addend.asm:5: error: repne prefix is not allowed
+# RUN: llvm-nasm -f elf64 addendok.asm -o addendok.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf32 addendloc.asm -o addendloc.o 2>&1 | FileCheck %s --check-prefix=ADDENDLOC --implicit-check-not=error:
+# ADDENDLOC: addendloc.asm:4: error: repne prefix is not allowed
+
 ## O64 and A64 outside 64-bit mode, with NASM's messages; the slot is left
 ## clear for the next line.
 # RUN: not llvm-nasm -f bin oa.asm -o oa.bin 2>&1 | FileCheck %s --check-prefix=OA --implicit-check-not=error: --implicit-check-not=warning:
@@ -584,6 +593,23 @@ xacquire lock bts qword [rax],1
 xrelease lock btr dword [rax],ecx
 xacquire lock btc word [rax],1
 xacquire bts qword [rax],1
+#--- addend.asm
+bits 64
+global b
+b: ret
+times 125 nop
+repne jmp b+257
+#--- addendok.asm
+bits 64
+global b
+b: ret
+times 125 nop
+repne jmp b+255
+#--- addendloc.asm
+bits 32
+b: ret
+times 200 nop
+repne jmp b+2
 #--- ok.asm
 bits 32
 y:
