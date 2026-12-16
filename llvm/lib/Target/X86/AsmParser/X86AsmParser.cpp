@@ -3685,6 +3685,8 @@ bool X86AsmParser::parseNasmOperand(OperandVector &Operands, StringRef Name) {
     } else if (L == "short") {
       if (Name.equals_insensitive("jmp") && Parser.hasNasmBndPrefix())
         return TokError("bnd prefix is not allowed");
+      if (Name.equals_insensitive("jmp") && Parser.hasNasmNoBndPrefix())
+        return TokError("nobnd prefix is not allowed");
       if (isNasmBranch(Name))
         NasmShortBranch = true;
     } else if (L == "near") {
@@ -4620,6 +4622,9 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
       if (Parser.isParsingNasm() && PatchedName.equals_insensitive("jmp") &&
           Parser.hasNasmBndPrefix())
         return TokError("bnd prefix is not allowed");
+      if (Parser.isParsingNasm() && PatchedName.equals_insensitive("jmp") &&
+          Parser.hasNasmNoBndPrefix())
+        return TokError("nobnd prefix is not allowed");
       // Eat the short keyword.
       Parser.Lex();
       NasmShortBranch = Parser.isParsingNasm();
@@ -5300,10 +5305,14 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
       return true;
     }
   }
-  // NASM keeps a BND JMP in its near form: BND applies to near branches.
+  // NASM keeps a BND or NOBND JMP in its near form: neither prefix is
+  // accepted on the short form. {disp32} keeps it near in assembly output,
+  // where the prefix itself may not survive.
   if (getParser().isParsingNasm() && Inst.getOpcode() == X86::JMP_1 &&
-      !NasmShortBranch && getParser().hasNasmBndPrefix()) {
+      !NasmShortBranch &&
+      (getParser().hasNasmBndPrefix() || getParser().hasNasmNoBndPrefix())) {
     Inst.setOpcode(is16BitMode() ? X86::JMP_2 : X86::JMP_4);
+    Inst.setFlags(Inst.getFlags() | X86::IP_USE_DISP32);
     return true;
   }
   if (getParser().isParsingNasm() && is16BitMode() && NasmOpSize == 32 &&
@@ -5891,16 +5900,34 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       case X86::IRET16:
       case X86::IRET32:
       case X86::IRET64:
+      case X86::XBEGIN_2:
+      case X86::XBEGIN_4:
         return true;
       }
       return false;
     };
-    if (getParser().hasNasmBndPrefix() &&
-        (!(Desc.isBranch() || Desc.isCall() || Desc.isReturn()) ||
-         NoBnd(Inst.getOpcode()))) {
+    bool BndOk = (Desc.isBranch() || Desc.isCall() || Desc.isReturn()) &&
+                 !NoBnd(Inst.getOpcode());
+    if (getParser().hasNasmBndPrefix() && !BndOk) {
       getParser().takeNasmPrefixBytes(Pre);
       Error(Inst.getLoc(), "bnd prefix is not allowed");
       return;
+    }
+    if (getParser().hasNasmNoBndPrefix() && !BndOk) {
+      getParser().takeNasmPrefixBytes(Pre);
+      Error(Inst.getLoc(), "nobnd prefix is not allowed");
+      return;
+    }
+    // DEFAULT BND adds the prefix where BND would be accepted, unless NOBND
+    // was written. A JMP that may stay short gets it only if it is relaxed
+    // to the near form: NASM drops BND from a short JMP.
+    bool AddBnd = getParser().isNasmDefaultBnd() && BndOk &&
+                  !getParser().hasNasmBndPrefix() &&
+                  !getParser().hasNasmNoBndPrefix();
+    if (AddBnd && Inst.getOpcode() == X86::JMP_1) {
+      if (!NasmShortBranch)
+        Inst.setFlags(Inst.getFlags() | X86::IP_NASM_BND_IF_NEAR);
+      AddBnd = false;
     }
     // {vex2} is a demand in NASM: an instruction that needs the three-byte
     // form is an error, not quietly given it.
@@ -5911,6 +5938,29 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       return;
     }
     getParser().takeNasmPrefixBytes(Pre);
+    // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
+    // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
+    // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
+    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR) {
+      if (llvm::is_contained(Pre, 0xf2)) {
+        Inst.setFlags(Inst.getFlags() & ~X86::IP_NASM_BND_IF_NEAR);
+      } else if (llvm::is_contained(Pre, 0xf3)) {
+        llvm::erase(Pre, 0xf3);
+        Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
+      }
+      // Assembly output cannot say "BND only if near", so the JMP would
+      // lose the prefix in one of its forms.
+      if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
+          !Out.getAssemblerPtr()) {
+        Error(Inst.getLoc(), "instruction is only supported in object output");
+        return;
+      }
+    }
+    if (AddBnd) {
+      llvm::erase(Pre, 0xf3);
+      if (!llvm::is_contained(Pre, 0xf2))
+        Pre.push_back(0xf2);
+    }
     unsigned OpSize = NasmOpSize;
     NasmOpSize = 0;
     if ((OpSize || !Pre.empty() || NasmOpcodeByte >= 0) &&

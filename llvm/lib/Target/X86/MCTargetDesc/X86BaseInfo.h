@@ -64,6 +64,9 @@ enum IPREFIXES {
   IP_USE_EVEX = 1U << 11,
   IP_USE_DISP8 = 1U << 12,
   IP_USE_DISP32 = 1U << 13,
+  // NASM DEFAULT BND on a relaxable JMP: emit 0xF2 only if the JMP ends up
+  // in its near form.
+  IP_NASM_BND_IF_NEAR = 1U << 14,
 };
 
 enum OperandType : unsigned {

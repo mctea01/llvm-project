@@ -1,0 +1,242 @@
+## DEFAULT BND gives BND to each later near JMP, CALL, Jcc and RET, as an
+## explicit BND prefix would, until DEFAULT NOBND. A JMP that may stay short
+## gets it only if relaxed to the near form; NOBND keeps it off one
+## instruction and, like BND, keeps a JMP near. BND replaces REP and REPE.
+## The bytes and messages match NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/default.asm -o %t/default.bin
+# RUN: od -An -tx1 -v %t/default.bin | FileCheck %s
+# CHECK:      f2 e8 d5 00 00 00 eb f8 f2 e9 f2 ff ff ff eb f0
+# CHECK-NEXT: f2 e9 c5 00 00 00 f2 74 e7 f2 0f 84 bb 00 00 00
+# CHECK-NEXT: f2 ff e0 f2 ff 10 f2 c2 08 00 e8 d1 ff ff ff e9
+# CHECK-NEXT: cc ff ff ff ff e0 f2 e8 c4 ff ff ff f2 e8 be ff
+# CHECK-NEXT: ff ff f2 c3 f3 eb b9 f2 e9 8e 00 00 00 e2 b1 e3
+# CHECK-NEXT: af 48 ff 28 cb c7 f8 a5 ff ff ff 90 90 90 90 90
+# CHECK:      90 90 90 90 90 90 90 90 90 90 90 f2 c3 e8 1e ff
+# CHECK-NEXT: ff ff c3 f2 c3
+
+# RUN: llvm-nasm -f bin %t/bits16.asm -o %t/bits16.bin
+# RUN: od -An -tx1 -v %t/bits16.bin | FileCheck %s --check-prefix=B16
+# B16:      f2 e8 fc ff eb fa f2 e9 85 00 f2 75 f3 f2 c3 90
+# B16:      90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 f2
+# B16-NEXT: c3
+
+# RUN: llvm-nasm -f bin %t/bits32.asm -o %t/bits32.bin
+# RUN: od -An -tx1 -v %t/bits32.bin | FileCheck %s --check-prefix=B32
+# B32:      f2 e8 fa ff ff ff eb f8 f2 e9 92 00 00 00 f2 74
+# B32-NEXT: ef f2 75 ec f2 ff e0 f2 ff 10 f2 c2 04 00 e3 e0
+# B32:      f2 c3
+
+## In an ELF object, branches to an external symbol or another section are
+## near and get BND.
+# RUN: llvm-nasm -f elf64 %t/elf.asm -o %t/elf.o
+# RUN: llvm-objdump -d --section=.text %t/elf.o | FileCheck %s --check-prefix=ELF
+# ELF:      0: f2 e8 00 00 00 00
+# ELF-NEXT: 6: f2 e9 00 00 00 00
+# ELF-NEXT: c: f2 0f 84 00 00 00 00
+# ELF-NEXT: 13: f2 e9 00 00 00 00
+# ELF-NEXT: 19: f2 c3
+
+## NOBND is refused where BND would be, and together with BND.
+# RUN: not llvm-nasm -f bin %t/err.asm -o %t/err.bin 2>&1 | FileCheck %s --check-prefix=ERR
+# ERR:      err.asm:2: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:3: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:4: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:5: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:6: error: instruction has conflicting prefixes
+# ERR-NEXT: err.asm:7: error: instruction has conflicting prefixes
+# ERR-NOT:  error
+
+## A JMP that already has 0xF2 (XACQUIRE) keeps one 0xF2 in either form.
+# RUN: llvm-nasm -f bin %t/xacq.asm -o %t/xacq.bin
+# RUN: od -An -tx1 -v %t/xacq.bin | FileCheck %s --check-prefix=XACQ
+# XACQ:      f2 eb fd f2 e9 84 00 00 00 f2 c3 f2 c3 90 90 90
+# XACQ:      90 90 90 90 90 90 90 90 90 90 90 90 90 f2 c3
+
+## Two different prefixes in NASM's REP slot (REP, REPE, REPZ, REPNE, REPNZ,
+## XACQUIRE, XRELEASE, BND, NOBND) conflict.
+# RUN: not llvm-nasm -f bin %t/conflict.asm -o %t/conflict.bin 2>&1 | FileCheck %s --check-prefix=CONF
+# CONF:      conflict.asm:2: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:3: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:4: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:5: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:6: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:7: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:8: error: instruction has conflicting prefixes
+# CONF-NOT:  error
+
+## Assembly output cannot express BND on only the near form of a JMP that
+## may be relaxed, so llvm-mc rejects it there. Other forms still print.
+# RUN: not llvm-mc --nasm -triple=x86_64 %t/text.asm 2>%t/text.err | FileCheck %s --check-prefix=TEXT
+# RUN: FileCheck %s --check-prefix=TEXTERR < %t/text.err
+# TEXTERR:     text.asm:3:1: error: instruction is only supported in object output
+# TEXTERR:     text.asm:4:1: error: instruction is only supported in object output
+# TEXTERR-NOT: error
+# TEXT:      jmp x
+# TEXT-NEXT: {disp32} jmp x
+# TEXT-NEXT: repne jmp x
+# TEXT-NEXT: repne callq x
+# TEXT:      repne retq
+
+## BND and NOBND keep a JMP near. Assembly output says so with {disp32}, so
+## the text assembles back to the same bytes as NASM 3.02 gives.
+# RUN: llvm-nasm -f bin %t/nearjmp.asm -o %t/nearjmp.bin
+# RUN: od -An -tx1 -v %t/nearjmp.bin | FileCheck %s --check-prefix=NEAR
+# NEAR:      e9 fb ff ff ff f2 e9 f5 ff ff ff e9 06 00 00 00
+# NEAR-NEXT: f2 e9 00 00 00 00 c3 e9 fd ff f2 e9 f9 ff c3
+# RUN: llvm-mc --nasm -triple=x86_64 %t/nearjmp.asm -o %t/nearjmp.s
+# RUN: FileCheck %s --check-prefix=NEARTEXT < %t/nearjmp.s
+# RUN: llvm-mc -triple=x86_64 -show-encoding %t/nearjmp.s | FileCheck %s --check-prefix=NEARENC
+# NEARTEXT:      {disp32} jmp back
+# NEARTEXT-NEXT: {disp32} repne jmp back
+# NEARTEXT-NEXT: {disp32} jmp fwd
+# NEARTEXT-NEXT: {disp32} repne jmp fwd
+# NEARENC:       encoding: [0xe9,A,A,A,A]
+# NEARENC-NEXT:  fixup
+# NEARENC-NEXT:  encoding: [0xf2,0xe9,A,A,A,A]
+# NEARENC-NEXT:  fixup
+# NEARENC-NEXT:  encoding: [0xe9,A,A,A,A]
+# NEARENC-NEXT:  fixup
+# NEARENC-NEXT:  encoding: [0xf2,0xe9,A,A,A,A]
+# NEARENC:       encoding: [0xc3]
+# NEARENC:       encoding: [0xe9,A,A]
+# NEARENC-NEXT:  fixup
+# NEARENC-NEXT:  encoding: [0xf2,0xe9,A,A]
+
+#--- default.asm
+bits 64
+default bnd
+back:
+  call fwd
+  jmp back
+  jmp near back
+  jmp short back
+  jmp far2
+  je back
+  je near far2
+  jmp rax
+  call [rax]
+  ret 8
+  nobnd call back
+  nobnd jmp back
+  nobnd jmp rax
+  bnd call back
+  rep call back
+  repe ret
+  rep jmp back
+  rep jmp far2
+  loop back
+  jrcxz back
+  jmp far [rax]
+  retf
+  xbegin back
+  times 128 nop
+far2:
+fwd:
+  ret
+default nobnd
+  call back
+  ret
+default bnd,rel
+  ret
+#--- bits16.asm
+bits 16
+default bnd
+back:
+  call back
+  jmp back
+  jmp far2
+  jne back
+  ret
+  times 128 nop
+far2:
+  ret
+#--- err.asm
+bits 64
+nobnd
+nobnd nop
+nobnd jmp short x
+nobnd loop x
+bnd nobnd call x
+nobnd bnd call x
+default bnd
+jmp short x
+x: ret
+#--- xacq.asm
+bits 64
+default bnd
+back:
+  xacquire jmp back
+  xacquire jmp fwd
+  rep rep ret
+  bnd bnd ret
+  times 128 nop
+fwd:
+  ret
+#--- conflict.asm
+bits 64
+rep nobnd call x
+nobnd rep ret
+xrelease nobnd ret
+rep bnd ret
+xacquire bnd call x
+rep repne movsb
+repe repz cmpsb
+x: ret
+#--- bits32.asm
+bits 32
+default bnd
+back:
+  call back
+  jmp back
+  jmp far2
+  je short back
+  jne back
+  jmp eax
+  call [eax]
+  ret 4
+  jecxz back
+  times 128 nop
+far2:
+  ret
+#--- elf.asm
+bits 64
+default bnd
+extern ext
+section .text
+f:
+  call ext
+  jmp ext
+  je ext
+  jmp other
+  ret
+section .text.other progbits alloc exec
+other:
+  ret
+
+#--- text.asm
+default bnd
+extern ext
+jmp ext
+jmp x
+jmp short x
+nobnd jmp x
+xacquire jmp x
+call x
+x: ret
+
+#--- nearjmp.asm
+bits 64
+back:
+nobnd jmp back
+bnd jmp back
+nobnd jmp fwd
+bnd jmp fwd
+fwd:
+ret
+bits 16
+b16:
+nobnd jmp b16
+bnd jmp b16
+ret
