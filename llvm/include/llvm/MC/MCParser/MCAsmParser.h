@@ -241,6 +241,10 @@ public:
   /// encoder.
   virtual bool takeNasmAddressSizePrefix() { return false; }
 
+  /// NASM: returns true, and clears it, when A64 was written outside 64-bit
+  /// mode for the instruction being parsed.
+  virtual bool takeNasmBadAddr64() { return false; }
+
   /// NASM: returns, and clears, the operand size (16, 32 or 64) set by an
   /// O16/O32/O64 prefix for the instruction being parsed, or 0. The target
   /// adds or removes the operand-size prefix and REX.W to match.
@@ -261,6 +265,19 @@ public:
   /// NASM: whether DEFAULT BND is in effect, so that branches, calls and
   /// returns that take BND get the prefix without writing it.
   virtual bool isNasmDefaultBnd() const { return false; }
+
+  /// NASM: the prefix written in NASM's REP slot before the instruction
+  /// ("rep", "repne", "xacquire", "bnd", ...), in lower case, or empty.
+  virtual StringRef getNasmRepPrefix() const { return {}; }
+  /// NASM: the prefix written in NASM's segment slot ("es", ..., "{pt}",
+  /// "{pn}"), in lower case, or empty.
+  virtual StringRef getNasmSegPrefix() const { return {}; }
+  /// NASM reports a relaxed branch's errors in line order with the others:
+  /// hold the diagnostics from here until the layout is done.
+  virtual void holdNasmDiagnostics() {}
+
+  /// NASM: whether NASM 3's checks of prefix use apply (not in YASM mode).
+  virtual bool checksNasmPrefixUse() const { return false; }
 
   /// NASM: build "L Op R" with NASM operator semantics for an operand whose
   /// value is known only after layout (for example the unsigned "/" and "%").

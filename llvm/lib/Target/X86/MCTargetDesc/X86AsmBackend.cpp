@@ -683,6 +683,20 @@ std::optional<bool> X86AsmBackend::evaluateFixup(const MCFragment &,
   return {};
 }
 
+// The location of a jump target: a sum such as "x+2" has none of its own,
+// so that of its first operand that has one.
+static SMLoc nasmFixupLoc(const MCExpr *E) {
+  if (!E || E->getLoc().isValid())
+    return E ? E->getLoc() : SMLoc();
+  if (const auto *B = dyn_cast<MCBinaryExpr>(E)) {
+    SMLoc L = nasmFixupLoc(B->getLHS());
+    return L.isValid() ? L : nasmFixupLoc(B->getRHS());
+  }
+  if (const auto *U = dyn_cast<MCUnaryExpr>(E))
+    return nasmFixupLoc(U->getSubExpr());
+  return SMLoc();
+}
+
 void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                const MCValue &Target, uint8_t *Data,
                                uint64_t Value, bool IsResolved) {
@@ -691,6 +705,41 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   if (Target.getSpecifier())
     IsResolved = false;
   maybeAddReloc(F, Fixup, Target, Value, IsResolved);
+
+  // NASM: REPNE is refused on a near JMP, so a relaxable JMP written with it
+  // is an error once it has been relaxed. NASM resolves a jump to a symbol
+  // of the same section itself, so the JMP is short there whenever the
+  // target is in reach, also where it is relaxed here only to take a
+  // relocation (a global symbol in ELF).
+  // Only the fixup of the relaxable JMP itself counts: the fixed part of the
+  // fragment holds the fixups of the instructions before it.
+  ArrayRef<MCFixup> VarFixups = F.getVarFixups();
+  if (F.getKind() == MCFragment::FT_Relaxable && F.getOpcode() != X86::JMP_1 &&
+      &Fixup >= VarFixups.begin() && &Fixup < VarFixups.end()) {
+    unsigned Flags = F.getInst().getFlags();
+    const MCSymbol *Sym = Target.getAddSym();
+    bool InReach = false;
+    if (!IsResolved && Sym && !Target.getSubSym() && !Target.getSpecifier() &&
+        Sym->isInSection() && !Sym->isVariable() &&
+        &Sym->getSection() == F.getParent()) {
+      // The displacement of the near form, and that of the short form, which
+      // is shorter by the size of rel16/rel32 less one byte. A symbol after
+      // the JMP moves back with it, so only one before it is that much
+      // further, whatever the addend.
+      int64_t SymOff = int64_t(Asm->getSymbolOffset(*Sym));
+      int64_t At = int64_t(Asm->getFragmentOffset(F) + Fixup.getOffset());
+      int64_t Disp = SymOff + Target.getConstant() - At;
+      int64_t Grow = int64_t(getFixupKindSize(Fixup.getKind())) - 1;
+      int64_t Short = SymOff > At ? Disp : Disp + Grow;
+      InReach = Short >= -128 && Short <= 127;
+    }
+    if (!InReach &&
+        (Flags & (X86::IP_NASM_REPNE_IF_NEAR | X86::IP_NASM_REPNZ_IF_NEAR)))
+      getContext().reportError(
+          nasmFixupLoc(Fixup.getValue()),
+          Twine(Flags & X86::IP_NASM_REPNZ_IF_NEAR ? "repnz" : "repne") +
+              " prefix is not allowed");
+  }
 
   auto Kind = Fixup.getKind();
   if (mc::isRelocation(Kind))

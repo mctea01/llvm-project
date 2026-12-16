@@ -67,6 +67,16 @@ enum IPREFIXES {
   // NASM DEFAULT BND on a relaxable JMP: emit 0xF2 only if the JMP ends up
   // in its near form.
   IP_NASM_BND_IF_NEAR = 1U << 14,
+  // NASM: a relaxable JMP written with REPNE (or REPNZ): an error if the
+  // JMP ends up in its near form, which does not take the prefix.
+  IP_NASM_REPNE_IF_NEAR = 1U << 15,
+  IP_NASM_REPNZ_IF_NEAR = 1U << 16,
+  // NASM A16/A32 on a memory operand without registers in 16- or 32-bit
+  // mode: it takes the other addressing form (with IP_HAS_AD_SIZE).
+  IP_NASM_OTHER_AD_SIZE = 1U << 17,
+  // XRELEASE written before a MOV store: printed in place of REP. Without
+  // IP_HAS_REPEAT it also emits 0xF3, ahead of every other prefix.
+  IP_HAS_XRELEASE = 1U << 18,
 };
 
 enum OperandType : unsigned {

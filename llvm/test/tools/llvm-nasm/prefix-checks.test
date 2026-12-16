@@ -1,0 +1,878 @@
+## NASM 3.02's checks of prefix use: redundant and conflicting prefixes,
+## HLE (xacquire/xrelease), LOCK, repne/repnz on near branches, operand-size,
+## segment, branch-hint and mandatory-prefix misuse, with the -w classes that
+## control them. The expected output is that of NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## The same prefix twice warns, in every prefix slot.
+# RUN: llvm-nasm -f bin dup.asm -o dup.bin 2>&1 | FileCheck %s --check-prefix=DUP --implicit-check-not=warning:
+# DUP:      dup.asm:2: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:3: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:4: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:5: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:6: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:7: warning: instruction has redundant prefixes [-w+other]
+# RUN: od -An -tx1 -v dup.bin | FileCheck %s --check-prefix=DUPBYTES
+# DUPBYTES:      f3 a4 f0 83 00 01 66 90 67 90 2e 90 f0 f2 83 00
+# DUPBYTES-NEXT: 01
+
+## Two different prefixes in one slot are an error.
+# RUN: not llvm-nasm -f bin conf.asm -o conf.bin 2>&1 | FileCheck %s --check-prefix=CONF --implicit-check-not=error:
+# CONF:      conf.asm:2: error: instruction has conflicting prefixes
+# CONF-NEXT: conf.asm:4: error: instruction has conflicting prefixes
+
+## xacquire/xrelease need a memory destination and, except on MOV (xrelease)
+## and XCHG, a LOCK prefix. LOCK needs a lockable instruction with a memory
+## destination, and is superfluous on XCHG. A prefix-only line is checked
+## too. xrelease keeps a store to an absolute address off the moffs form.
+# RUN: llvm-nasm -f bin hle.asm -o hle.bin 2>&1 | FileCheck %s --check-prefix=HLE --implicit-check-not=warning:
+# HLE:      hle.asm:4: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# HLE-NEXT: hle.asm:7: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:9: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:11: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:12: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:13: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:14: warning: superfluous LOCK prefix on XCHG instruction [-w+prefix-lock-xchg]
+# HLE-NEXT: hle.asm:15: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:16: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:18: warning: superfluous LOCK prefix on XCHG instruction [-w+prefix-lock-xchg]
+# HLE-NEXT: hle.asm:19: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:20: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:21: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# RUN: od -An -tx1 -v hle.bin | FileCheck %s --check-prefix=HLEBYTES
+# HLEBYTES:      f0 f2 83 00 01 f0 f3 0f c1 18 f2 83 00 01 f3 89
+# HLEBYTES-NEXT: 18 f3 c7 00 01 00 00 00 f2 89 18 f2 87 18 f3 87
+# HLEBYTES-NEXT: 18 f3 89 05 10 00 00 00 f2 83 c0 01 f2 90 f2 ff
+# HLEBYTES-NEXT: d0 f0 87 18 f0 89 18 f0 83 c0 01 f0 0f ba 28 01
+# HLEBYTES-NEXT: f0 f2 87 18 f0 8b 00 f0 f3
+
+## With xacquire/xrelease, a store to a direct address takes the ModRM form
+## in every mode and address size, also with A16/A32.
+# RUN: llvm-nasm -f bin hlead.asm -o hlead.bin 2>&1 | FileCheck %s --check-prefix=HLEAD --implicit-check-not=warning:
+# HLEAD:      hlead.asm:5: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# HLEAD-NEXT: hlead.asm:6: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# RUN: od -An -tx1 -v hlead.bin | FileCheck %s --check-prefix=HLEADBYTES
+# HLEADBYTES:      67 f3 89 06 10 00 67 f3 88 06 10 00 67 66 f3 89
+# HLEADBYTES-NEXT: 06 10 00 67 66 f3 a1 10 00 67 f2 89 06 10 00 64
+# HLEADBYTES-NEXT: 67 f3 89 06 10 00 f3 89 05 10 00 00 00 67 66 f3
+# HLEADBYTES-NEXT: 89 05 10 00 00 00 67 f3 89 05 10 00 00 00 26 67
+# HLEADBYTES-NEXT: f3 88 05 78 56 34 12 f3 89 06 10 00 67 f3 89 04
+# HLEADBYTES-NEXT: 25 10 00 00 00 67 f3 88 04 25 10 00 00 00 67 f3
+# HLEADBYTES-NEXT: 48 89 04 25 10 00 00 00 f3 89 04 25 10 00 00 00
+
+## The same in 16-bit and 64-bit code.
+# RUN: llvm-nasm -f bin w16.asm -o w16.bin 2>&1 | FileCheck %s --check-prefix=W16 --implicit-check-not=warning:
+# W16:      w16.asm:2: warning: instruction has redundant prefixes [-w+other]
+# W16-NEXT: w16.asm:5: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# W16-NEXT: w16.asm:6: warning: instruction is not lockable [-w+prefix-lock-error]
+# RUN: od -An -tx1 -v w16.bin | FileCheck %s --check-prefix=W16BYTES
+# W16BYTES:      f0 ff 07 f3 89 06 10 00 f3 88 06 10 00 f3 a1 10
+# W16BYTES-NEXT: 00 f0 83 c0 01
+# RUN: llvm-nasm -f bin w64.asm -o w64.bin 2>&1 | FileCheck %s --check-prefix=W64 --implicit-check-not=warning:
+# W64: w64.asm:3: warning: instruction is not lockable [-w+prefix-lock-error]
+# RUN: od -An -tx1 -v w64.bin | FileCheck %s --check-prefix=W64BYTES
+# W64BYTES:      f0 48 0f c7 08 f0 48 83 c0 01 f0 f2 48 ff 00 f2
+# W64BYTES-NEXT: eb fd
+
+## repne/repnz is an error on a near CALL, JMP and RET.
+# RUN: not llvm-nasm -f bin repne.asm -o repne.bin 2>&1 | FileCheck %s --check-prefix=REPNE --implicit-check-not=error:
+# REPNE:      repne.asm:2: error: repne prefix is not allowed
+# REPNE-NEXT: repne.asm:3: error: repnz prefix is not allowed
+# REPNE-NEXT: repne.asm:4: error: repne prefix is not allowed
+# REPNE-NEXT: repne.asm:5: error: repnz prefix is not allowed
+# REPNE-NEXT: repne.asm:6: error: repne prefix is not allowed
+# REPNE-NEXT: repne.asm:7: error: repnz prefix is not allowed
+# RUN: not llvm-nasm -f bin r16.asm -o r16.bin 2>&1 | FileCheck %s --check-prefix=R16 --implicit-check-not=error:
+# R16: r16.asm:2: error: repne prefix is not allowed
+# RUN: not llvm-nasm -f bin dbnd.asm -o dbnd.bin 2>&1 | FileCheck %s --check-prefix=DBND --implicit-check-not=error:
+# DBND: dbnd.asm:6: error: repne prefix is not allowed
+
+## A JMP that relaxes to the near form is an error too, also to a symbol in
+## another section or an external one.
+# RUN: not llvm-nasm -f bin relax.asm -o relax.bin 2>&1 | FileCheck %s --check-prefix=RELAX --implicit-check-not=error:
+# RELAX:      relax.asm:2: error: repne prefix is not allowed
+# RELAX-NEXT: relax.asm:3: error: repnz prefix is not allowed
+# RUN: not llvm-nasm -f elf64 ext.asm -o ext.o 2>&1 | FileCheck %s --check-prefix=EXT --implicit-check-not=error:
+# EXT:      ext.asm:3: error: repne prefix is not allowed
+# EXT-NEXT: ext.asm:4: error: repnz prefix is not allowed
+
+## A JMP to a global symbol of the same section is relaxed here for its
+## relocation, but NASM resolves it and keeps it short when the target is
+## in reach, so it takes repne. Out of reach, it is an error.
+# RUN: llvm-nasm -f elf64 glob.asm -o glob.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf64 globfar.asm -o globfar.o 2>&1 | FileCheck %s --check-prefix=GLOBFAR --implicit-check-not=error:
+# GLOBFAR: globfar.asm:6: error: repnz prefix is not allowed
+## In 16-bit code the near form is only 1 byte longer than the short one.
+# RUN: llvm-nasm -f elf32 glob16.asm -o glob16.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf32 glob16far.asm -o glob16far.o 2>&1 | FileCheck %s --check-prefix=GLOB16FAR --implicit-check-not=error:
+# GLOB16FAR: glob16far.asm:6: error: repne prefix is not allowed
+
+## Only the relaxable JMP's own fixup decides: the fixups of the
+## instructions before it in its fragment do not.
+# RUN: llvm-nasm -f elf64 frag.asm -o frag.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf64 fragfar.asm -o fragfar.o 2>&1 | FileCheck %s --check-prefix=FRAGFAR --implicit-check-not=error:
+# FRAGFAR: fragfar.asm:5: error: repne prefix is not allowed
+# RUN: not llvm-nasm -f elf32 mixrel.asm -o mixrel.o 2>&1 | FileCheck %s --check-prefix=MIXREL --implicit-check-not=error: --implicit-check-not=warning:
+# MIXREL:      mixrel.asm:4: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# MIXREL-NEXT: mixrel.asm:7: error: repne prefix is not allowed
+
+## A same-section symbol before the JMP stays put when the JMP is short, so
+## its distance grows by the rel32 less one byte, whatever the addend. An
+## error at a target with an addend has the line of the JMP.
+# RUN: not llvm-nasm -f elf64 addend.asm -o addend.o 2>&1 | FileCheck %s --check-prefix=ADDEND --implicit-check-not=error:
+# ADDEND: addend.asm:5: error: repne prefix is not allowed
+# RUN: llvm-nasm -f elf64 addendok.asm -o addendok.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf32 addendloc.asm -o addendloc.o 2>&1 | FileCheck %s --check-prefix=ADDENDLOC --implicit-check-not=error:
+# ADDENDLOC: addendloc.asm:4: error: repne prefix is not allowed
+# RUN: not llvm-nasm -f elf32 dollar.asm -o dollar.o 2>&1 | FileCheck %s --check-prefix=DOLLAR --implicit-check-not=error:
+# DOLLAR:      dollar.asm:3: error: repne prefix is not allowed
+# DOLLAR-NEXT: dollar.asm:4: error: repne prefix is not allowed
+
+## O64 and A64 outside 64-bit mode, with NASM's messages; the slot is left
+## clear for the next line.
+# RUN: not llvm-nasm -f bin oa.asm -o oa.bin 2>&1 | FileCheck %s --check-prefix=OA --implicit-check-not=error: --implicit-check-not=warning:
+# OA:      oa.asm:2: error: invalid operands in 32-bit mode
+# OA-NEXT: oa.asm:4: warning: invalid operand size prefix o64, must be o32 [-w+prefix-opsize]
+# OA-NEXT: oa.asm:4: error: invalid operands in 32-bit mode
+# OA-NEXT: oa.asm:5: error: instruction not supported in 32-bit mode
+# OA-NEXT: oa.asm:6: error: instruction not supported in 32-bit mode
+# OA-NEXT: oa.asm:7: error: invalid operand sizes for instruction
+# OA-NEXT: oa.asm:8: error: invalid operands in 32-bit mode
+# OA-NEXT: oa.asm:9: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:9: error: 64-bit addressing is only supported in 64-bit mode
+# OA-NEXT: oa.asm:10: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:10: error: 64-bit addressing is only supported in 64-bit mode
+# OA-NEXT: oa.asm:11: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:11: warning: instruction is not lockable [-w+prefix-lock-error]
+# OA-NEXT: oa.asm:11: error: 64-bit addressing is only supported in 64-bit mode
+# OA-NEXT: oa.asm:14: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:14: error: invalid 16-bit effective address
+
+## The emulation of REPNE Jcc takes O32 and O64 in 64-bit mode quietly.
+# RUN: llvm-nasm -f bin oj64.asm -o oj64.bin 2>&1 | FileCheck %s --check-prefix=OJ64 --implicit-check-not=warning:
+# OJ64: oj64.asm:4: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# RUN: od -An -tx1 -v oj64.bin | FileCheck %s --check-prefix=OJ64BYTES
+# OJ64BYTES:      f2 75 05 e9 0d 00 00 00 f2 48 75 05 e9 04 00 00
+# OJ64BYTES-NEXT: 00 74 02 74 00
+
+## BTC, BTR and BTS take XACQUIRE and XRELEASE with LOCK (Intel SDM), which
+## NASM 3.02 warns about; without LOCK they warn as the others do.
+# RUN: llvm-nasm -f bin hbt.asm -o hbt.bin 2>&1 | FileCheck %s --check-prefix=HBT --implicit-check-not=warning:
+# HBT: hbt.asm:5: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# RUN: od -An -tx1 -v hbt.bin | FileCheck %s --check-prefix=HBTBYTES
+# HBTBYTES:      f0 f2 48 0f ba 28 01 f0 f3 0f b3 08 f0 66 f2 0f
+# HBTBYTES-NEXT: ba 38 01 f2 48 0f ba 28 01
+
+## Short and far branches, LOOP and RETF take repne, and so does a JMP that
+## stays short.
+# RUN: llvm-nasm -f bin ok.asm -o ok.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v ok.bin | FileCheck %s --check-prefix=OK
+# OK:      f2 eb fd f2 eb fa f2 e2 f7 f2 cb f2 ff 28 f2 ea
+# OK-NEXT: 20 00 00 00 10 00 f2 e9 e4 ff ff ff f2 e8 de ff
+# OK-NEXT: ff ff f3 c3
+
+## The -w options apply in order, by class, group (prefix, prefix-lock, all)
+## and old name (hle, lock).
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-other 2>&1 | FileCheck %s --check-prefixes=M3,M4,M5 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-prefix 2>&1 | FileCheck %s --check-prefixes=M2 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-prefix-lock 2>&1 | FileCheck %s --check-prefixes=M2,M3 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-hle 2>&1 | FileCheck %s --check-prefixes=M2,M4,M5 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-lock 2>&1 | FileCheck %s --check-prefixes=M2,M3,M5 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-all -w+lock 2>&1 | FileCheck %s --check-prefixes=M4 --implicit-check-not=warning:
+# M2: mix.asm:2: warning: instruction has redundant prefixes [-w+other]
+# M3: mix.asm:3: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# M4: mix.asm:4: warning: instruction is not lockable [-w+prefix-lock-error]
+# M5: mix.asm:5: warning: superfluous LOCK prefix on XCHG instruction [-w+prefix-lock-xchg]
+
+# RUN: not llvm-nasm -f bin mix.asm -o mix.bin -w+error=prefix-lock 2>&1 | FileCheck %s --check-prefix=EL
+# EL:      mix.asm:2: warning: instruction has redundant prefixes [-w+other]
+# EL-NEXT: mix.asm:3: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# EL-NEXT: mix.asm:4: error: instruction is not lockable [-w+error=prefix-lock-error]
+# EL-NEXT: mix.asm:5: error: superfluous LOCK prefix on XCHG instruction [-w+error=prefix-lock-xchg]
+# RUN: not llvm-nasm -f bin mix.asm -o mix.bin -Werror -Wno-error=lock 2>&1 | FileCheck %s --check-prefix=EA
+# EA:      mix.asm:2: error: instruction has redundant prefixes [-w+error=other]
+# EA-NEXT: mix.asm:3: error: xacquire with this instruction requires lock [-w+error=prefix-hle]
+# EA-NEXT: mix.asm:4: warning: instruction is not lockable [-w+prefix-lock-error]
+# EA-NEXT: mix.asm:5: error: superfluous LOCK prefix on XCHG instruction [-w+error=prefix-lock-xchg]
+
+
+## After a conflicting-prefix error NASM goes on with the later prefix,
+## so the other checks still apply.
+# RUN: not llvm-nasm -f bin confnext.asm -o confnext.bin 2>&1 | FileCheck %s --check-prefix=CNEXT --implicit-check-not=warning: --implicit-check-not=error:
+# CNEXT:      confnext.asm:2: error: instruction has conflicting prefixes
+# CNEXT-NEXT: confnext.asm:3: warning: instruction has redundant prefixes [-w+other]
+# CNEXT-NEXT: confnext.asm:4: error: instruction has conflicting prefixes
+# CNEXT-NEXT: confnext.asm:5: error: instruction has conflicting prefixes
+# CNEXT-NEXT: confnext.asm:5: warning: instruction is not lockable [-w+prefix-lock-error]
+# CNEXT-NEXT: confnext.asm:6: error: instruction has conflicting prefixes
+# CNEXT-NEXT: confnext.asm:7: error: instruction has conflicting prefixes
+
+## An operand-size prefix that disagrees with the instruction's fixed size
+## warns in class prefix-opsize; the instruction keeps the size it has.
+# RUN: llvm-nasm -f bin os.asm -o os.bin 2>&1 | FileCheck %s --check-prefix=OS32 --implicit-check-not=warning: --implicit-check-not=error:
+# OS32:      os.asm:2: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:3: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:4: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:5: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:9: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:10: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:12: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:16: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:17: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32-NEXT: os.asm:22: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# RUN: od -An -tx1 -v os.bin | FileCheck %s --check-prefix=OS32BYTES
+# OS32BYTES:      a5 66 a5 89 d8 66 89 d8 66 90 90 66 83 c0 01 66
+# OS32BYTES-NEXT: 83 c0 01 66 50 66 50 50 66 cf 66 9c 66 c3 66 0f
+# OS32BYTES-NEXT: b6 c3 66 8d 03 66 0f a2 66 d9 00 66 cd 03 66 ec
+# OS32BYTES-NEXT: 66 ed 66 0f c7 08
+# RUN: llvm-nasm -f bin os2.asm -o os2.bin 2>&1 | FileCheck %s --check-prefix=OS32B --implicit-check-not=warning: --implicit-check-not=error:
+# OS32B:      os2.asm:4: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:7: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:10: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:11: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:13: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:14: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:16: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:22: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:23: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:24: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:26: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:27: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:28: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:29: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:30: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:36: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:41: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:42: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:54: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:55: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:56: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:57: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:58: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:59: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:60: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:61: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:72: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:73: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:74: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:75: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:76: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# OS32B-NEXT: os2.asm:78: warning: invalid operand size prefix o32, must be o16 [-w+prefix-opsize]
+# RUN: od -An -tx1 -v os2.bin | FileCheck %s --check-prefix=OS32BBYTES
+# OS32BBYTES:      66 cf 66 cf 66 cf 66 9c 66 9c 66 9c 66 9d 66 9d
+# OS32BBYTES-NEXT: 66 9d 66 60 66 60 66 60 66 61 66 61 66 61 66 c3
+# OS32BBYTES-NEXT: 66 c3 66 cb 66 c2 04 00 66 ca 04 00 66 c9 66 c8
+# OS32BBYTES-NEXT: 04 00 00 66 ad 66 ad 66 ab 66 6d 66 6f 66 98 66
+# OS32BBYTES-NEXT: 99 66 98 66 99 66 d7 66 6a 01 66 6a 01 66 6a 01
+# OS32BBYTES-NEXT: 66 06 66 07 66 0f a0 66 0f a1 66 ff d0 66 ff e0
+# OS32BBYTES-NEXT: 66 ff 10 66 ff 20 66 ff 18 66 ff 28 66 0f 01 10
+# OS32BBYTES-NEXT: 66 0f 01 00 66 0f 35 66 0f 07 66 0f 20 c0 66 8e
+# OS32BBYTES-NEXT: c0 66 8c c0 66 8c c0 66 0f 00 c8 66 0f 01 e0 66
+# OS32BBYTES-NEXT: ed 66 ef 66 0f c8 66 0f 02 c3 66 0f 03 c3 66 e2
+# OS32BBYTES-NEXT: fd 66 e3 fd 67 66 e3 fc 0f 6e c0 cf 9c 9d c3 c9
+# OS32BBYTES-NEXT: 6a 01 ad 98 ff d0 ff e0 8c c0 06 0f 02 c3
+
+## In 64-bit mode PUSH imm, CALL/JMP through memory and LGDT and the like
+## want o64.
+# RUN: llvm-nasm -f bin os64.asm -o os64.bin 2>&1 | FileCheck %s --check-prefix=OS64 --implicit-check-not=warning: --implicit-check-not=error:
+# OS64:      os64.asm:2: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:5: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:6: warning: invalid operand size prefix o16, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:7: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:8: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:10: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:12: warning: invalid operand size prefix o16, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:13: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:15: warning: invalid operand size prefix o64, must be o32 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:16: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:19: warning: invalid operand size prefix o64, must be o32 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:20: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# OS64-NEXT: os64.asm:21: warning: invalid operand size prefix o64, must be o32 [-w+prefix-opsize]
+# RUN: od -An -tx1 -v os64.bin | FileCheck %s --check-prefix=OS64BYTES
+# OS64BYTES:      6a 01 66 6a 01 6a 01 ff 10 66 ff 10 ff 20 0f 01
+# OS64BYTES-NEXT: 10 66 0f 01 10 ff 18 48 ff 18 66 50 50 50 48 89
+# OS64BYTES-NEXT: d8 89 d8 66 c3 c3 48 a5 66 0f b6 c3 48 83 c0 01
+
+## 64-bit mode has no near CALL or JMP through a WORD in memory.
+# RUN: not llvm-nasm -f bin os64e.asm -o os64e.bin 2>&1 | FileCheck %s --check-prefix=OS64E --implicit-check-not=warning: --implicit-check-not=error:
+# OS64E:      os64e.asm:2: error: instruction not supported in 64-bit mode
+# OS64E-NEXT: os64e.asm:3: error: instruction not supported in 64-bit mode
+# OS64E-NEXT: os64e.asm:4: error: instruction not supported in 64-bit mode
+
+## ES, CS, SS and DS do nothing in 64-bit mode (prefix-seg); a branch hint
+## on anything but Jcc is dropped (prefix-hint-dropped), also on a
+## prefix-only line.
+# RUN: llvm-nasm -f bin h3.asm -o h3.bin 2>&1 | FileCheck %s --check-prefix=SEG --implicit-check-not=warning: --implicit-check-not=error:
+# SEG:      h3.asm:2: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# SEG-NEXT: h3.asm:3: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# SEG-NEXT: h3.asm:4: warning: cs segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# SEG-NEXT: h3.asm:5: warning: instruction is not lockable [-w+prefix-lock-error]
+# SEG-NEXT: h3.asm:5: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# SEG-NEXT: h3.asm:6: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# SEG-NEXT: h3.asm:6: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# SEG-NEXT: h3.asm:7: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# SEG-NEXT: h3.asm:7: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# SEG-NEXT: h3.asm:8: warning: invalid operand size prefix o16, must be o32 [-w+prefix-opsize]
+# SEG-NEXT: h3.asm:8: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# SEG-NEXT: h3.asm:9: warning: instruction is not lockable [-w+prefix-lock-error]
+# SEG-NEXT: h3.asm:9: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# RUN: od -An -tx1 -v h3.bin | FileCheck %s --check-prefix=SEGBYTES
+# SEGBYTES:      26 2e f0 89 18 26 f2 83 00 01 26 66 89 d8 66 89
+# SEGBYTES-NEXT: d8 26 f0 89 18
+# RUN: llvm-nasm -f bin hint.asm -o hint.bin 2>&1 | FileCheck %s --check-prefix=HINT --implicit-check-not=warning: --implicit-check-not=error:
+# HINT:      hint.asm:4: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# HINT-NEXT: hint.asm:5: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# HINT-NEXT: hint.asm:8: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:9: warning: ss segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:10: warning: cs segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:11: warning: ds segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:13: warning: instruction has redundant prefixes [-w+other]
+# HINT-NEXT: hint.asm:14: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# HINT-NEXT: hint.asm:15: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# HINT-NEXT: hint.asm:16: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# HINT-NEXT: hint.asm:17: warning: cs segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:18: warning: cs segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:19: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# HINT-NEXT: hint.asm:20: warning: ds segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# RUN: od -An -tx1 -v hint.bin | FileCheck %s --check-prefix=HINTBYTES
+# HINTBYTES:      3e 74 37 2e 0f 85 30 00 00 00 eb 2e 89 d8 2e 74
+# HINTBYTES-NEXT: 29 3e 74 26 26 74 23 36 74 20 2e 8b 03 3e 8b 03
+# HINTBYTES-NEXT: 64 8b 03 3e 74 14 67 e3 11 e2 0f e8 0a 00 00 00
+# HINTBYTES-NEXT: 2e eb 07 2e 90 26 a4 3e 8d 03
+
+## A REP prefix on an instruction with a mandatory or forbidden prefix warns in
+## class prefix-invalid and replaces the mandatory one.
+# RUN: llvm-nasm -f bin pinv.asm -o pinv.bin 2>&1 | FileCheck %s --check-prefix=PINV --implicit-check-not=warning: --implicit-check-not=error:
+# PINV:      pinv.asm:2: warning: invalid prefix repne for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:4: warning: invalid prefix repne for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:6: warning: invalid prefix rep for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:7: warning: invalid prefix repne for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:9: warning: invalid prefix repne for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:11: warning: invalid prefix rep for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:12: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# PINV-NEXT: pinv.asm:12: warning: invalid prefix xacquire for instruction, result may be unexpected [-w+prefix-invalid]
+# PINV-NEXT: pinv.asm:13: warning: invalid prefix repne for instruction, result may be unexpected [-w+prefix-invalid]
+# RUN: od -An -tx1 -v pinv.bin | FileCheck %s --check-prefix=PINVBYTES
+# PINVBYTES:      f2 90 f3 90 f2 0f 6f c1 f3 0f 6f c1 f3 0f 58 c1
+# PINVBYTES-NEXT: f2 0f 58 c1 f3 0f b8 c3 f2 0f bd c3 f2 0f 38 f1
+# PINVBYTES-NEXT: c3 f3 0f 38 f1 c3 f2 90 f2 0f bc c3
+
+## With REPNE, NASM gives a Jcc its emulation: the inverted Jcc over a near
+## JMP.
+# RUN: llvm-nasm -f bin repnejcc.asm -o repnejcc.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v repnejcc.bin | FileCheck %s --check-prefix=RJCCBYTES
+# RJCCBYTES:      f2 75 03 e9 3f 00 f2 73 03 e9 39 00 f2 75 05 e9
+# RJCCBYTES-NEXT: 31 00 00 00 f2 75 05 e9 29 00 00 00 f2 75 05 e9
+# RJCCBYTES-NEXT: 21 00 00 00 f2 75 05 e9 d4 00 00 00 64 f2 71 05
+# RJCCBYTES-NEXT: e9 10 00 00 00 f2 74 05 e9 08 00 00 00 f2 7f 05
+# RJCCBYTES-NEXT: e9 00 00 00 00
+
+## Outside 64-bit mode NASM reaches CR8 to CR15 with LOCK in place of REX.R,
+## so LOCK cannot be written as well.
+# RUN: llvm-nasm -f bin cr8.asm -o cr8.bin 2>&1 | FileCheck %s --check-prefix=CR8 --implicit-check-not=warning: --implicit-check-not=error:
+# CR8:      cr8.asm:5: warning: instruction is not lockable [-w+prefix-lock-error]
+# RUN: od -An -tx1 -v cr8.bin | FileCheck %s --check-prefix=CR8BYTES
+# CR8BYTES:      f0 0f 20 c0 f0 0f 22 c0 f0 0f 20 fb f0 0f 20 c0
+# CR8BYTES-NEXT: f0 0f 20 c0 44 0f 20 c0
+# RUN: not llvm-nasm -f bin cr8e.asm -o cr8e.bin 2>&1 | FileCheck %s --check-prefix=CR8E --implicit-check-not=warning: --implicit-check-not=error:
+# CR8E:      cr8e.asm:2: error: invalid lock prefix
+# CR8E-NEXT: cr8e.asm:3: error: invalid lock prefix
+
+## The errors of relaxed REPNE JMPs come in line order with the others, and
+## also when other errors that NASM gives only in its final pass exist.
+# RUN: not llvm-nasm -f bin relorder.asm -o relorder.bin 2>&1 | FileCheck %s --check-prefix=RORD --implicit-check-not=warning: --implicit-check-not=error:
+# RORD:      relorder.asm:2: error: repne prefix is not allowed
+# RORD-NEXT: relorder.asm:3: error: repne prefix is not allowed
+# RORD-NEXT: relorder.asm:7: warning: instruction has redundant prefixes [-w+other]
+# RORD-NEXT: relorder.asm:8: error: repnz prefix is not allowed
+# RUN: not llvm-nasm -f bin relsyn.asm -o relsyn.bin 2>&1 | FileCheck %s --check-prefix=RSYN --implicit-check-not=error:
+# RSYN:      relsyn.asm:3: error: repne prefix is not allowed
+# RSYN-NEXT: relsyn.asm:6: error:
+
+## Each new warning class can be turned off on its own.
+# RUN: llvm-nasm -f bin cls.asm -o cls.bin 2>&1 | FileCheck %s --check-prefixes=CLSO,CLSS,CLSH,CLSI --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin cls.asm -o cls.bin -w-prefix-opsize 2>&1 | FileCheck %s --check-prefixes=CLSS,CLSH,CLSI --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin cls.asm -o cls.bin -w-prefix-seg 2>&1 | FileCheck %s --check-prefixes=CLSO,CLSH,CLSI --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin cls.asm -o cls.bin -w-prefix-hint-dropped 2>&1 | FileCheck %s --check-prefixes=CLSO,CLSS,CLSI --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin cls.asm -o cls.bin -w-prefix-invalid 2>&1 | FileCheck %s --check-prefixes=CLSO,CLSS,CLSH --implicit-check-not=warning:
+# CLSO: cls.asm:2: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# CLSS: cls.asm:3: warning: es segment override will be ignored in 64-bit mode [-w+prefix-seg]
+# CLSH: cls.asm:4: warning: invalid branch hint prefix dropped [-w+prefix-hint-dropped]
+# CLSI: cls.asm:5: warning: invalid prefix rep for instruction, result may be unexpected [-w+prefix-invalid]
+
+## The yasm command line keeps its earlier behaviour: none of these checks.
+# RUN: llvm-nasm --yasm-cli -f bin hle.asm -o yhle.bin 2>&1 | count 0
+# RUN: llvm-nasm --yasm-cli -f bin repne.asm -o yrepne.bin 2>&1 | count 0
+
+#--- dup.asm
+bits 32
+rep rep movsb
+lock lock add dword [eax],1
+o16 o16 nop
+a16 a16 nop
+cs cs nop
+xacquire xacquire lock add dword [eax],1
+#--- conf.asm
+bits 32
+rep repne movsb
+lock add dword [eax],1
+cs ds nop
+#--- hle.asm
+bits 32
+xacquire lock add dword [eax],1
+xrelease lock xadd [eax],ebx
+xacquire add dword [eax],1
+xrelease mov [eax],ebx
+xrelease mov dword [eax],1
+xacquire mov [eax],ebx
+xacquire xchg [eax],ebx
+xrelease xchg ebx,[eax]
+xrelease mov [0x10],eax
+xacquire add eax,1
+xacquire nop
+xacquire call eax
+lock xchg [eax],ebx
+lock mov [eax],ebx
+lock add eax,1
+lock bts dword [eax],1
+xacquire lock xchg [eax],ebx
+lock mov eax,[eax]
+lock
+xrelease
+#--- hlead.asm
+bits 32
+xrelease a16 mov [0x10],eax
+xrelease a16 mov [0x10],al
+xrelease a16 mov [0x10],ax
+xrelease a16 mov ax,[0x10]
+xacquire a16 mov [0x10],eax
+xrelease a16 mov [fs:0x10],eax
+xrelease mov [0x10],eax
+bits 16
+xrelease a32 mov [0x10],eax
+xrelease a32 mov [0x10],ax
+xrelease a32 mov [es:0x12345678],al
+xrelease mov [0x10],ax
+bits 64
+default abs
+xrelease a32 mov [0x10],eax
+xrelease a32 mov [0x10],al
+xrelease a32 mov [0x10],rax
+xrelease mov [0x10],eax
+#--- w16.asm
+bits 16
+lock lock inc word [bx]
+xrelease mov [0x10],ax
+xrelease mov [0x10],al
+xrelease mov ax,[0x10]
+lock add ax,1
+#--- w64.asm
+bits 64
+lock cmpxchg16b [rax]
+lock add rax,1
+xacquire lock inc qword [rax]
+repne jmp short $
+#--- repne.asm
+bits 32
+repne call x
+repnz call [eax]
+repne jmp near x
+repnz jmp eax
+repne ret
+repnz retn 4
+x:
+#--- r16.asm
+bits 16
+repne call x
+x:
+#--- dbnd.asm
+bits 64
+default bnd
+y:
+repne jmp y
+nobnd jmp y
+repne call y
+#--- relax.asm
+bits 32
+repne jmp z
+repnz jmp z
+times 200 nop
+z:
+#--- ext.asm
+extern e
+section .text
+repne jmp e
+repnz jmp o
+section .other
+o:
+#--- glob.asm
+bits 64
+section .text
+global g, b
+b: ret
+times 124 nop
+repnz jmp b
+x: repne jmp g
+g: ret
+#--- globfar.asm
+bits 64
+section .text
+global b
+b: ret
+times 125 nop
+repnz jmp b
+#--- glob16.asm
+bits 16
+section .text
+global b
+b: ret
+times 124 nop
+repne jmp b
+#--- glob16far.asm
+bits 16
+section .text
+global b
+b: ret
+times 125 nop
+repne jmp b
+#--- frag.asm
+bits 64
+section .text
+extern ext, ext2
+global g, b
+x: call ext
+repne jmp g
+dd ext2
+repne jmp g
+mov eax,[rel h]
+repne jmp g
+g: ret
+section .data
+h: dd 0
+#--- fragfar.asm
+bits 64
+section .text
+extern ext
+x: call ext
+repne jmp far2
+times 200 nop
+far2: ret
+#--- mixrel.asm
+bits 32
+x: repne jmp short x
+repne loop x
+xacquire call x
+bnd call x
+repne jz far2
+repne jmp far2
+times 200 nop
+far2: ret
+#--- oa.asm
+bits 32
+o64 nop
+o16 nop
+o64 mov eax,ebx
+o64 push 1
+o64 jecxz x
+o64 jcxz x
+lock o64
+a64 nop
+a64 mov eax,[ebx]
+lock a64
+x:
+bits 16
+a64 mov ax,[ebx]
+#--- oj64.asm
+bits 64
+o32 repne je x
+o64 repne je x
+o32 je x
+o64 je x
+x:
+#--- hbt.asm
+bits 64
+xacquire lock bts qword [rax],1
+xrelease lock btr dword [rax],ecx
+xacquire lock btc word [rax],1
+xacquire bts qword [rax],1
+#--- addend.asm
+bits 64
+global b
+b: ret
+times 125 nop
+repne jmp b+257
+#--- addendok.asm
+bits 64
+global b
+b: ret
+times 125 nop
+repne jmp b+255
+#--- addendloc.asm
+bits 32
+b: ret
+times 200 nop
+repne jmp b+2
+#--- dollar.asm
+bits 32
+times 10 nop
+repne jmp $+200
+repne jmp $$+300
+repne jmp $+2
+times 300 nop
+#--- ok.asm
+bits 32
+y:
+repne jmp short y
+repne jmp y
+repne loop y
+repne retf
+repne jmp far [eax]
+repne jmp 0x10:0x20
+bnd jmp y
+bnd call y
+rep ret
+#--- mix.asm
+bits 32
+rep rep movsb
+xacquire add dword [eax],1
+lock mov [eax],ebx
+lock xchg [eax],ebx
+#--- confnext.asm
+bits 32
+rep repne movsb
+lock rep lock add dword [eax],1
+xacquire xrelease lock add dword [eax],1
+es fs lock nop
+o16 o32 mov eax,ebx
+a16 a32 o16 mov ax,[ebx]
+#--- os.asm
+bits 32
+o32 movsw
+o16 movsd
+o32 mov ax,bx
+o16 mov eax,ebx
+o16 nop
+o32 nop
+o16 add ax,1
+o16 add eax,1
+o16 push eax
+o16 push ax
+o32 push ax
+o16 iret
+o16 pushf
+o16 ret
+o16 movzx eax,bl
+o16 lea eax,[ebx]
+o16 cpuid
+o16 fld dword [eax]
+o16 int 3
+o16 in al,dx
+o16 in eax,dx
+o16 cmpxchg8b [eax]
+x:
+#--- os2.asm
+bits 32
+o16 iret
+o16 iretw
+o16 iretd
+o16 pushf
+o16 pushfw
+o16 pushfd
+o16 popf
+o16 popfw
+o16 popfd
+o16 pusha
+o16 pushaw
+o16 pushad
+o16 popa
+o16 popaw
+o16 popad
+o16 ret
+o16 retn
+o16 retf
+o16 ret 4
+o16 retf 4
+o16 leave
+o16 enter 4,0
+o16 lodsd
+o16 lodsw
+o16 stosd
+o16 insd
+o16 outsd
+o16 cwde
+o16 cdq
+o16 cbw
+o16 cwd
+o16 xlatb
+o16 push 1
+o16 push word 1
+o16 push dword 1
+o16 push es
+o16 pop es
+o16 push fs
+o16 pop fs
+o16 call eax
+o16 jmp eax
+o16 call [eax]
+o16 jmp [eax]
+o16 call far [eax]
+o16 jmp far [eax]
+o16 lgdt [eax]
+o16 sgdt [eax]
+o16 sysexit
+o16 sysret
+o16 mov eax,cr0
+o16 mov es,ax
+o16 mov ax,es
+o16 mov eax,es
+o16 str eax
+o16 smsw eax
+o16 in eax,dx
+o16 out dx,eax
+o16 bswap eax
+o16 lar eax,ebx
+o16 lsl eax,ebx
+o16 loop $
+o16 jecxz $
+o16 jcxz $
+o16 movd mm0,eax
+o32 iret
+o32 pushf
+o32 popf
+o32 ret
+o32 leave
+o32 push 1
+o32 lodsw
+o32 cbw
+o32 call ax
+o32 jmp ax
+o32 mov ax,es
+o32 push es
+o32 lar ax,bx
+#--- os64.asm
+bits 64
+o32 push 1
+o16 push 1
+o64 push 1
+o32 call [rax]
+o16 call [rax]
+o32 jmp [rax]
+o32 lgdt [rax]
+o16 lgdt [rax]
+o32 call far [rax]
+o64 call far [rax]
+o16 push rax
+o32 push rax
+o64 push rax
+o64 mov eax,ebx
+o32 mov rax,rbx
+o16 ret
+o64 ret
+o64 movsd
+o16 movzx eax,bl
+o64 add eax,1
+#--- os64e.asm
+bits 64
+call word [rax]
+jmp word [rax]
+o16 jmp [rax]
+nop
+#--- h3.asm
+bits 64
+es
+{pt}
+cs
+lock {pt} mov [rax],ebx
+xacquire es add dword [rax],1
+es o16 mov eax,ebx
+{pt} o16 mov eax,ebx
+es lock mov [rax],ebx
+#--- hint.asm
+bits 64
+{pt} jz x
+{pn} jnz near x
+{pt} jmp x
+{pt} mov eax,ebx
+cs jz x
+ds jz x
+es jz x
+ss jz x
+cs mov eax,[rbx]
+ds mov eax,[rbx]
+fs mov eax,[rbx]
+{pt} {pt} jz x
+{pt} jecxz x
+{pt} loop x
+{pt} call x
+cs jmp x
+cs nop
+es movsb
+ds lea eax,[rbx]
+x:
+#--- pinv.asm
+bits 32
+repne pause
+rep pause
+repne movdqu xmm0,xmm1
+rep movdqu xmm0,xmm1
+rep addps xmm0,xmm1
+repne addss xmm0,xmm1
+rep popcnt eax,ebx
+repne lzcnt eax,ebx
+repne crc32 eax,ebx
+rep crc32 eax,ebx
+xacquire pause
+repne tzcnt eax,ebx
+#--- repnejcc.asm
+bits 16
+repne jz x
+repnz jc x
+bits 32
+repne jz x
+repne jz short x
+repne jz near x
+repne jz 0x100
+fs repne jo x
+bits 64
+repne jnz x
+repnz jle x
+x:
+#--- cr8.asm
+bits 32
+mov eax,cr8
+mov cr8,eax
+mov ebx,cr15
+lock mov eax,cr0
+bits 16
+mov eax,cr8
+bits 64
+mov rax,cr8
+#--- cr8e.asm
+bits 32
+lock mov eax,cr8
+lock mov cr9,ebx
+#--- relorder.asm
+bits 32
+repne jmp far1
+repne call far1
+repne jmp short near1
+near1:
+repne jmp near1
+rep rep nop
+repnz jmp far1
+times 200 nop
+far1:
+#--- relsyn.asm
+bits 32
+repne jmp far1
+repne call far1
+times 200 nop
+far1:
+foo bar
+#--- cls.asm
+bits 64
+o32 push 1
+es mov eax,ebx
+{pt} mov eax,ebx
+rep addps xmm0,xmm1
