@@ -265,6 +265,12 @@ public:
   /// NASM: the prefix written in NASM's REP slot before the instruction
   /// ("rep", "repne", "xacquire", "bnd", ...), in lower case, or empty.
   virtual StringRef getNasmRepPrefix() const { return {}; }
+  /// NASM: the prefix written in NASM's segment slot ("es", ..., "{pt}",
+  /// "{pn}"), in lower case, or empty.
+  virtual StringRef getNasmSegPrefix() const { return {}; }
+  /// NASM reports a relaxed branch's errors in line order with the others:
+  /// hold the diagnostics from here until the layout is done.
+  virtual void holdNasmDiagnostics() {}
 
   /// NASM: whether NASM 3's checks of prefix use apply (not in YASM mode).
   virtual bool checksNasmPrefixUse() const { return false; }

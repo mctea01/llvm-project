@@ -89,11 +89,16 @@ struct Config {
     bool On = true;
     bool Error = false;
   };
-  WarnClass Classes[5] = {{"number-overflow", nullptr},
-                          {"other", nullptr},
-                          {"prefix-hle", "hle"},
-                          {"prefix-lock-error", "lock"},
-                          {"prefix-lock-xchg", nullptr}};
+  WarnClass Classes[10] = {{"implicit-abs-deprecated", nullptr},
+                           {"number-overflow", nullptr},
+                           {"other", nullptr},
+                           {"prefix-hint-dropped", nullptr},
+                           {"prefix-hle", "hle"},
+                           {"prefix-invalid", nullptr},
+                           {"prefix-lock-error", "lock"},
+                           {"prefix-lock-xchg", nullptr},
+                           {"prefix-opsize", nullptr},
+                           {"prefix-seg", nullptr}};
   WarnClass *findClass(StringRef Name) {
     for (WarnClass &W : Classes)
       if (Name == W.Name)
@@ -136,6 +141,17 @@ struct Messages {
       return "prefix-lock-error";
     if (Msg == "superfluous LOCK prefix on XCHG instruction")
       return "prefix-lock-xchg";
+    if (Msg == "implicit DEFAULT ABS is deprecated")
+      return "implicit-abs-deprecated";
+    if (Msg == "invalid branch hint prefix dropped")
+      return "prefix-hint-dropped";
+    if (Msg.starts_with("invalid prefix ") &&
+        Msg.ends_with(" for instruction, result may be unexpected"))
+      return "prefix-invalid";
+    if (Msg.starts_with("invalid operand size prefix "))
+      return "prefix-opsize";
+    if (Msg.ends_with(" segment override will be ignored in 64-bit mode"))
+      return "prefix-seg";
     return {};
   }
 
@@ -226,9 +242,13 @@ void printNasmHelp(const Config &C) {
             "(also -Wx,\n"
             "                   -Wno-x, -Werror=x); llvm-nasm reports the "
             "classes\n"
-            "                   number-overflow, other, prefix-hle, "
-            "prefix-lock-error\n"
-            "                   and prefix-lock-xchg\n"
+            "                   implicit-abs-deprecated, number-overflow, "
+            "other,\n"
+            "                   prefix-hint-dropped, prefix-hle, "
+            "prefix-invalid,\n"
+            "                   prefix-lock-error, prefix-lock-xchg, "
+            "prefix-opsize\n"
+            "                   and prefix-seg\n"
             "    --pragma str   pre-executes a specific %pragma\n"
             "    --before str   add line (usually a preprocessor statement) "
             "before the input\n"

@@ -142,6 +142,20 @@ class NasmParser : public MCAsmParser {
   std::vector<std::string> CommandLineUndefines;
   unsigned PPBuffer = 0;
   std::vector<SMLoc> LineMap;
+  // Diagnostics held so that those of the layout go in source order; each
+  // with its offset in the preprocessed text, and whether layout gave it.
+  struct HeldDiag {
+    size_t Key;
+    bool Late;
+    SMDiagnostic D;
+  };
+  std::vector<HeldDiag> HeldDiags;
+  bool HoldDiags = false, InLayout = false;
+  size_t LastDiagKey = 0;
+  // Errors so far, and those NASM gives only in its final pass, which do
+  // not keep it from the layout.
+  unsigned NumErrors = 0, NumFinalPassErrors = 0;
+  void flushHeldDiags();
   bool ParsingMSInlineAsm = false;
   bool PreprocessOnly = false;
   // YASM mode: YASM's predefined macros and Win64 SEH directives.
@@ -275,7 +289,9 @@ public:
   bool hasNasmNoBndPrefix() const override { return PendingNoBnd; }
   bool isNasmDefaultBnd() const override { return DefaultBnd; }
   StringRef getNasmRepPrefix() const override { return PendingSlot[SlotRep]; }
+  StringRef getNasmSegPrefix() const override { return PendingSlot[SlotSeg]; }
   bool checksNasmPrefixUse() const override { return !Yasm; }
+  void holdNasmDiagnostics() override { HoldDiags = PPBuffer != 0; }
   void clearPendingPrefixes() {
     PendingAddrPrefix = false;
     PendingOpSize = 0;
@@ -493,14 +509,19 @@ bool NasmParser::addCommandLineOption(StringRef Option) {
 void NasmParser::DiagHandler(const SMDiagnostic &Diag, void *Context) {
   auto *P = static_cast<NasmParser *>(Context);
   const SourceMgr &SM = *Diag.getSourceMgr();
+  unsigned Buf =
+      Diag.getLoc().isValid() ? SM.FindBufferContainingLoc(Diag.getLoc()) : 0;
+  if (P->PPBuffer && Buf == P->PPBuffer)
+    P->LastDiagKey =
+        Diag.getLoc().getPointer() - SM.getMemoryBuffer(Buf)->getBufferStart();
   auto Forward = [&](const SMDiagnostic &D) {
-    if (P->SavedDiagHandler)
+    if (P->HoldDiags)
+      P->HeldDiags.push_back({P->LastDiagKey, P->InLayout, D});
+    else if (P->SavedDiagHandler)
       P->SavedDiagHandler(D, P->SavedDiagContext);
     else
       D.print(nullptr, errs());
   };
-  unsigned Buf =
-      Diag.getLoc().isValid() ? SM.FindBufferContainingLoc(Diag.getLoc()) : 0;
   if (!P->PPBuffer || Buf != P->PPBuffer || Diag.getLineNo() <= 0 ||
       unsigned(Diag.getLineNo()) > P->LineMap.size()) {
     Forward(Diag);
@@ -536,7 +557,15 @@ bool NasmParser::Warning(SMLoc L, const Twine &Msg, SMRange Range) {
 
 bool NasmParser::printError(SMLoc L, const Twine &Msg, SMRange Range) {
   HadError = true;
-  printMessage(L, SourceMgr::DK_Error, Msg, Range);
+  ++NumErrors;
+  std::string Text = Msg.str();
+  StringRef T = Text;
+  if ((T.starts_with("repn") && T.ends_with(" prefix is not allowed")) ||
+      (T.starts_with("instruction not supported in ") &&
+       T.ends_with("-bit mode")) ||
+      T.ends_with(" is only available in 64-bit mode"))
+    ++NumFinalPassErrors;
+  printMessage(L, SourceMgr::DK_Error, Text, Range);
   return true;
 }
 
@@ -1696,7 +1725,13 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
   if (IStruc)
     printError(IStruc->Loc, "`istruc' without matching `iend'");
 
-  if (!HadError && !NoFinalize) {
+  // NASM's errors that only its final pass gives leave it the layout, which
+  // can add the errors of the relaxed branches.
+  bool LayoutAnyway = HoldDiags && !PPFailed && !InStruc && !IStruc &&
+                      NumErrors == NumFinalPassErrors &&
+                      !getContext().hadError();
+  if ((!HadError || LayoutAnyway) && !NoFinalize) {
+    InLayout = true;
     if (auto *TS = Out.getTargetStreamer())
       TS->emitConstantPools();
     if (BinMode)
@@ -1711,8 +1746,39 @@ bool NasmParser::Run(bool NoInitialTextSection, bool NoFinalize) {
     C.setDiagnosticHandler(
         [](const SMDiagnostic &D, bool, const SourceMgr &,
            std::vector<const MDNode *> &) { D.print(nullptr, errs()); });
+    InLayout = false;
   }
+  flushHeldDiags();
   return HadError || getContext().hadError();
+}
+
+// Gives the held diagnostics, each from the layout before the first
+// diagnostic of the parse that comes after it in the source.
+void NasmParser::flushHeldDiags() {
+  HoldDiags = false;
+  std::vector<HeldDiag> Late, Out;
+  for (HeldDiag &H : HeldDiags)
+    if (H.Late)
+      Late.push_back(std::move(H));
+  llvm::stable_sort(
+      Late, [](const HeldDiag &A, const HeldDiag &B) { return A.Key < B.Key; });
+  auto L = Late.begin();
+  for (HeldDiag &H : HeldDiags) {
+    if (H.Late)
+      continue;
+    for (; L != Late.end() && L->Key < H.Key; ++L)
+      Out.push_back(std::move(*L));
+    Out.push_back(std::move(H));
+  }
+  for (; L != Late.end(); ++L)
+    Out.push_back(std::move(*L));
+  HeldDiags.clear();
+  for (HeldDiag &H : Out) {
+    if (SavedDiagHandler)
+      SavedDiagHandler(H.D, SavedDiagContext);
+    else
+      H.D.print(nullptr, errs());
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -1828,6 +1894,18 @@ bool NasmParser::parseInstructionStatement() {
   std::string Opcode =
       ID.is(AsmToken::LCurly) ? std::string("{") : ID.getIdentifier().lower();
   Lex();
+  // NASM's branch hints {pt} and {pn} are prefixes of the segment slot.
+  uint8_t HintByte = 0;
+  if (Opcode == "{" && !Yasm && getTok().is(AsmToken::Identifier) &&
+      getLexer().peekTok().is(AsmToken::RCurly)) {
+    std::string Hint = getTok().getIdentifier().lower();
+    if (Hint == "pt" || Hint == "pn") {
+      HintByte = Hint == "pt" ? 0x3e : 0x2e;
+      Opcode = "{" + Hint + "}";
+      Lex();
+      Lex();
+    }
+  }
   // Instruction prefixes, in any order. The bytes are kept for the target,
   // which merges them with the instruction's own prefixes.
   uint8_t PrefixByte = StringSwitch<uint8_t>(Opcode)
@@ -1842,7 +1920,7 @@ bool NasmParser::parseInstructionStatement() {
                            .Case("ds", 0x3e)
                            .Case("fs", 0x64)
                            .Case("gs", 0x65)
-                           .Default(0);
+                           .Default(HintByte);
   bool SizePrefix = Opcode.size() == 3 && (Opcode[0] == 'o' || Opcode[0] == 'a') &&
                     (Opcode.substr(1) == "16" || Opcode.substr(1) == "32" ||
                      Opcode.substr(1) == "64");
@@ -1856,8 +1934,33 @@ bool NasmParser::parseInstructionStatement() {
     std::string &Prev = PendingSlot[Slot];
     // YASM mode keeps the earlier behavior outside the REP slot.
     if (!Prev.empty() && Prev != Opcode && (Slot == SlotRep || !Yasm)) {
-      clearPendingPrefixes();
-      return Error(IDLoc, "instruction has conflicting prefixes");
+      if (Yasm) {
+        clearPendingPrefixes();
+        return Error(IDLoc, "instruction has conflicting prefixes");
+      }
+      // NASM goes on with the later prefix in the slot, so the checks of
+      // the instruction still apply.
+      printError(IDLoc, "instruction has conflicting prefixes");
+      llvm::erase_if(PendingPrefixBytes, [&](uint8_t B) {
+        switch (Slot) {
+        case SlotLock:
+          return B == 0xf0;
+        case SlotRep:
+          return B == 0xf2 || B == 0xf3;
+        case SlotSeg:
+          return B == 0x26 || B == 0x2e || B == 0x36 || B == 0x3e ||
+                 B == 0x64 || B == 0x65;
+        default:
+          return false;
+        }
+      });
+      if (Slot == SlotRep)
+        PendingBnd = PendingNoBnd = false;
+      if (Slot == SlotOSize)
+        PendingOpSize = 0;
+      if (Slot == SlotASize)
+        PendingAddrPrefix = false;
+      Prev.clear();
     }
     if (!Prev.empty() && !Yasm)
       Warning(IDLoc, "instruction has redundant prefixes");
@@ -1901,6 +2004,15 @@ bool NasmParser::parseInstructionStatement() {
         StringRef Rep = PendingSlot[SlotRep];
         if (Rep == "xacquire" || Rep == "xrelease")
           Warning(IDLoc, Rep + " invalid with this instruction");
+        StringRef Seg = PendingSlot[SlotSeg];
+        if (Seg == "{pt}" || Seg == "{pn}") {
+          Warning(IDLoc, "invalid branch hint prefix dropped");
+          llvm::erase(PendingPrefixBytes, Seg == "{pt}" ? 0x3e : 0x2e);
+        } else if (CurBits == 64 &&
+                   (Seg == "es" || Seg == "cs" || Seg == "ss" || Seg == "ds")) {
+          Warning(IDLoc, Seg + " segment override will be ignored in 64-bit "
+                               "mode");
+        }
       }
       if (PendingAddrPrefix)
         PendingPrefixBytes.push_back(0x67);
@@ -1918,7 +2030,8 @@ bool NasmParser::parseInstructionStatement() {
       Lex();
       return false;
     }
-    if (getTok().isNot(AsmToken::Identifier)) {
+    if (getTok().isNot(AsmToken::Identifier) &&
+        (Yasm || getTok().isNot(AsmToken::LCurly))) {
       clearPendingPrefixes();
       return TokError("instruction expected after prefix");
     }
