@@ -75,7 +75,13 @@ h:
 ; CHECK-SAME: encoding: [0x0f,0x01,0x17]
 ; CHECK: jmp h
 ; CHECK-SAME: encoding: [0xeb,A]
-; CHECK: movw 4660, %ax
-; CHECK-SAME: encoding: [0x67,0xa1,0x34,0x12,0x00,0x00]
+; A moffs operand with a 32-bit address has no printed form in 16-bit mode
+; (GNU as and llvm-mc read it back as the 16-bit one).
+; CHECK: .byte 103 # a32 mov ax, [0x1234]
+; CHECK-NEXT: .byte 161
+; CHECK-NEXT: .byte 52
+; CHECK-NEXT: .byte 18
+; CHECK-NEXT: .byte 0
+; CHECK-NEXT: .byte 0
 ; CHECK: movw 4660, %ax
 ; CHECK-SAME: encoding: [0xa1,0x34,0x12]

@@ -223,6 +223,9 @@ static unsigned getRelaxedOpcodeBranch(unsigned Opcode,
 
 static unsigned getRelaxedOpcode(const MCInst &MI, bool Is16BitMode) {
   unsigned Opcode = MI.getOpcode();
+  // A branch of the other operand size takes that size's displacement.
+  if (MI.getFlags() & X86::IP_BRANCH_OTHER_OP_SIZE)
+    Is16BitMode = !Is16BitMode;
   return isRelaxableBranch(Opcode) ? getRelaxedOpcodeBranch(Opcode, Is16BitMode)
                                    : X86::getOpcodeForLongImmediateForm(Opcode);
 }

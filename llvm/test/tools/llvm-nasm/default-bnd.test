@@ -75,34 +75,31 @@
 # TEXTERR-NOT: error
 # TEXT:      jmp x
 # TEXT-NEXT: {disp32} jmp x
-# TEXT-NEXT: repne jmp x
-# TEXT-NEXT: repne callq x
+# TEXT-NEXT: .byte 242
+# TEXT-NEXT: jmp x
+# TEXT-NEXT: .byte 242
+# TEXT-NEXT: callq x
 # TEXT:      repne retq
 
 ## BND and NOBND keep a JMP near. Assembly output says so with {disp32}, so
-## the text assembles back to the same bytes as NASM 3.02 gives.
+## the text assembles back to the same bytes as NASM 3.02 gives. BND on a
+## branch is written as a byte before it: GNU as takes REPNE only on string
+## instructions and RET.
 # RUN: llvm-nasm -f bin %t/nearjmp.asm -o %t/nearjmp.bin
 # RUN: od -An -tx1 -v %t/nearjmp.bin | FileCheck %s --check-prefix=NEAR
 # NEAR:      e9 fb ff ff ff f2 e9 f5 ff ff ff e9 06 00 00 00
 # NEAR-NEXT: f2 e9 00 00 00 00 c3 e9 fd ff f2 e9 f9 ff c3
 # RUN: llvm-mc --nasm -triple=x86_64 %t/nearjmp.asm -o %t/nearjmp.s
 # RUN: FileCheck %s --check-prefix=NEARTEXT < %t/nearjmp.s
-# RUN: llvm-mc -triple=x86_64 -show-encoding %t/nearjmp.s | FileCheck %s --check-prefix=NEARENC
+# RUN: llvm-mc -triple=x86_64 -filetype=obj %t/nearjmp.s -o %t/nearjmp.o
+# RUN: llvm-objcopy -O binary --only-section=.text %t/nearjmp.o %t/nearjmp.rt.bin
+# RUN: od -An -tx1 -v %t/nearjmp.rt.bin | FileCheck %s --check-prefix=NEAR
 # NEARTEXT:      {disp32} jmp back
-# NEARTEXT-NEXT: {disp32} repne jmp back
+# NEARTEXT-NEXT: .byte 242
+# NEARTEXT-NEXT: {disp32} jmp back
 # NEARTEXT-NEXT: {disp32} jmp fwd
-# NEARTEXT-NEXT: {disp32} repne jmp fwd
-# NEARENC:       encoding: [0xe9,A,A,A,A]
-# NEARENC-NEXT:  fixup
-# NEARENC-NEXT:  encoding: [0xf2,0xe9,A,A,A,A]
-# NEARENC-NEXT:  fixup
-# NEARENC-NEXT:  encoding: [0xe9,A,A,A,A]
-# NEARENC-NEXT:  fixup
-# NEARENC-NEXT:  encoding: [0xf2,0xe9,A,A,A,A]
-# NEARENC:       encoding: [0xc3]
-# NEARENC:       encoding: [0xe9,A,A]
-# NEARENC-NEXT:  fixup
-# NEARENC-NEXT:  encoding: [0xf2,0xe9,A,A]
+# NEARTEXT-NEXT: .byte 242
+# NEARTEXT-NEXT: {disp32} jmp fwd
 
 #--- default.asm
 bits 64

@@ -904,6 +904,17 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
   if ((MI.getFlags() & X86::IP_HAS_XRELEASE) &&
       !(MI.getFlags() & X86::IP_HAS_REPEAT))
     emitByte(0xF3, CB);
+  unsigned Flags = MI.getFlags();
+  bool NasmOrder = Flags & X86::IP_NASM_PREFIX_ORDER;
+  bool Needs66 =
+      (TSFlags & X86II::OpSizeMask) ==
+      (STI.hasFeature(X86::Is16Bit) ? X86II::OpSize32 : X86II::OpSize16);
+  // A branch of the other operand size: 0x66 comes first, where the data16
+  // or data32 written before it would have put it, in the short form and the
+  // near form alike.
+  bool Branch66 = Flags & X86::IP_BRANCH_OTHER_OP_SIZE;
+  if (Branch66 && !NasmOrder)
+    emitByte(0x66, CB);
   // Determine where the memory operand starts, if present.
   int MemoryOperand = X86II::getMemoryOperandNo(TSFlags);
   // Emit segment override opcode prefix as needed.
@@ -913,19 +924,31 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
   }
 
   // Emit the repeat opcode prefix as needed.
-  unsigned Flags = MI.getFlags();
   // NASM DEFAULT BND on a JMP relaxed to its near form: BND replaces REP.
   bool NasmBnd =
       Flags & X86::IP_NASM_BND_IF_NEAR && MI.getOpcode() != X86::JMP_1;
-  if ((TSFlags & X86II::REP || Flags & X86::IP_HAS_REPEAT) && !NasmBnd)
-    emitByte(0xF3, CB);
-  if (Flags & X86::IP_HAS_REPEAT_NE || NasmBnd)
-    emitByte(0xF2, CB);
+  auto EmitRep = [&] {
+    if ((TSFlags & X86II::REP || Flags & X86::IP_HAS_REPEAT) && !NasmBnd)
+      emitByte(0xF3, CB);
+    if (Flags & X86::IP_HAS_REPEAT_NE || NasmBnd)
+      emitByte(0xF2, CB);
+  };
+  if (!NasmOrder)
+    EmitRep();
 
   // Emit the address size opcode prefix as needed.
   if (X86_MC::needsAddressSizeOverride(MI, STI, MemoryOperand, TSFlags) ||
       Flags & X86::IP_HAS_AD_SIZE)
     emitByte(0x67, CB);
+
+  // NASM's order: LOCK, then the operand size, then REP.
+  if (NasmOrder) {
+    if (TSFlags & X86II::LOCK || Flags & X86::IP_HAS_LOCK)
+      emitByte(0xF0, CB);
+    if (Needs66 || Branch66 || Flags & X86::IP_HAS_OP_SIZE)
+      emitByte(0x66, CB);
+    EmitRep();
+  }
 
   uint64_t Form = TSFlags & X86II::FormMask;
   switch (Form) {
@@ -1486,13 +1509,15 @@ PrefixKind X86MCCodeEmitter::emitOpcodePrefix(int MemOperand, const MCInst &MI,
   const MCInstrDesc &Desc = MCII.get(MI.getOpcode());
   uint64_t TSFlags = Desc.TSFlags;
 
-  // Emit the operand size opcode prefix as needed.
-  if ((TSFlags & X86II::OpSizeMask) ==
-      (STI.hasFeature(X86::Is16Bit) ? X86II::OpSize32 : X86II::OpSize16))
+  // Emit the operand size opcode prefix and LOCK as needed, unless they went
+  // in NASM's order.
+  bool NasmOrder = MI.getFlags() & X86::IP_NASM_PREFIX_ORDER;
+  if (!NasmOrder && !(MI.getFlags() & X86::IP_BRANCH_OTHER_OP_SIZE) &&
+      (TSFlags & X86II::OpSizeMask) ==
+          (STI.hasFeature(X86::Is16Bit) ? X86II::OpSize32 : X86II::OpSize16))
     emitByte(0x66, CB);
 
-  // Emit the LOCK opcode prefix.
-  if (TSFlags & X86II::LOCK || MI.getFlags() & X86::IP_HAS_LOCK)
+  if (!NasmOrder && (TSFlags & X86II::LOCK || MI.getFlags() & X86::IP_HAS_LOCK))
     emitByte(0xF0, CB);
 
   // Emit the NOTRACK opcode prefix.

@@ -11,7 +11,8 @@
 ; in. A prefix the printed instruction would put elsewhere is written as a
 ; byte; LOCK stays on the instruction where it can, and REP or REPNE only
 ; where GNU as also takes it. An instruction without fixups whose prefixes
-; no printed form can order is written as its bytes.
+; no printed form can order is written as its bytes, with the source line
+; as a comment.
 
 bits 64
 rep lock add [rbx], eax
@@ -41,7 +42,7 @@ lock add [rbx], eax
 rep movsb
 ; ASM-NEXT: rep movsb (%rsi), %es:(%rdi)
 rep movsw
-; ASM-NEXT: .byte 102
+; ASM-NEXT: .byte 102 # rep movsw
 ; ASM-NEXT: .byte 243
 ; ASM-NEXT: .byte 165
 o64 rep movsb
