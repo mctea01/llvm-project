@@ -48,3 +48,9 @@ xrelease mov [0x1234],eax
 ; OBJ: 15: f3 xrelease
 ; OBJ-NEXT: 16: 89 05 34 12 00 00 movl %eax, 0x1234
 x:
+
+; REP written the same as the mandatory prefix is that prefix.
+rep addss xmm0,xmm1
+; ASM: {{^}}	addss	%xmm1, %xmm0
+; RT: {{^}}	addss	%xmm1, %xmm0 # encoding: [0xf3,0x0f,0x58,0xc1]
+; OBJ: 1c: f3 0f 58 c1

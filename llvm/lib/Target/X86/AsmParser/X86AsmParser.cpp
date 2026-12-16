@@ -6840,6 +6840,14 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
                                           getSTI())) {
     if (Want66 && !Has66)
       Pre.push_back(0x66);
+    // A REP prefix written the same as the mandatory one is that one.
+    if (NasmRepOverride) {
+      uint8_t Need = (TS & X86II::OpPrefixMask) == X86II::XS ? 0xf3 : 0xf2;
+      if (llvm::is_contained(Pre, Need)) {
+        llvm::erase(Pre, Need);
+        NasmRepOverride = false;
+      }
+    }
     if (!Asm) {
       // Assembly output: print LOCK and REP as the instruction's prefixes.
       unsigned Flags = Inst.getFlags();
@@ -6870,8 +6878,11 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
       }
       Inst.setFlags(Flags);
     }
-    if (NasmOpcodeByte >= 0) {
+    // A replaced opcode byte or mandatory prefix has no assembly form: the
+    // printed instruction would keep its own.
+    if (NasmOpcodeByte >= 0 || NasmRepOverride) {
       NasmOpcodeByte = NasmModRMReg = -1;
+      NasmRepOverride = false;
       return Error(Inst.getLoc(), "instruction is only supported in object "
                                   "output");
     }
