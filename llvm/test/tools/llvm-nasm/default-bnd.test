@@ -22,6 +22,22 @@
 # B16:      90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 f2
 # B16-NEXT: c3
 
+# RUN: llvm-nasm -f bin %t/bits32.asm -o %t/bits32.bin
+# RUN: od -An -tx1 -v %t/bits32.bin | FileCheck %s --check-prefix=B32
+# B32:      f2 e8 fa ff ff ff eb f8 f2 e9 92 00 00 00 f2 74
+# B32-NEXT: ef f2 75 ec f2 ff e0 f2 ff 10 f2 c2 04 00 e3 e0
+# B32:      f2 c3
+
+## In an ELF object, branches to an external symbol or another section are
+## near and get BND.
+# RUN: llvm-nasm -f elf64 %t/elf.asm -o %t/elf.o
+# RUN: llvm-objdump -d --section=.text %t/elf.o | FileCheck %s --check-prefix=ELF
+# ELF:      0: f2 e8 00 00 00 00
+# ELF-NEXT: 6: f2 e9 00 00 00 00
+# ELF-NEXT: c: f2 0f 84 00 00 00 00
+# ELF-NEXT: 13: f2 e9 00 00 00 00
+# ELF-NEXT: 19: f2 c3
+
 ## NOBND is refused where BND would be, and together with BND.
 # RUN: not llvm-nasm -f bin %t/err.asm -o %t/err.bin 2>&1 | FileCheck %s --check-prefix=ERR
 # ERR:      err.asm:2: error: nobnd prefix is not allowed
@@ -31,6 +47,24 @@
 # ERR-NEXT: err.asm:6: error: instruction has conflicting prefixes
 # ERR-NEXT: err.asm:7: error: instruction has conflicting prefixes
 # ERR-NOT:  error
+
+## A JMP that already has 0xF2 (XACQUIRE) keeps one 0xF2 in either form.
+# RUN: llvm-nasm -f bin %t/xacq.asm -o %t/xacq.bin
+# RUN: od -An -tx1 -v %t/xacq.bin | FileCheck %s --check-prefix=XACQ
+# XACQ:      f2 eb fd f2 e9 84 00 00 00 f2 c3 f2 c3 90 90 90
+# XACQ:      90 90 90 90 90 90 90 90 90 90 90 90 90 f2 c3
+
+## Two different prefixes in NASM's REP slot (REP, REPE, REPZ, REPNE, REPNZ,
+## XACQUIRE, XRELEASE, BND, NOBND) conflict.
+# RUN: not llvm-nasm -f bin %t/conflict.asm -o %t/conflict.bin 2>&1 | FileCheck %s --check-prefix=CONF
+# CONF:      conflict.asm:2: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:3: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:4: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:5: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:6: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:7: error: instruction has conflicting prefixes
+# CONF-NEXT: conflict.asm:8: error: instruction has conflicting prefixes
+# CONF-NOT:  error
 
 #--- default.asm
 bits 64
@@ -91,3 +125,54 @@ nobnd bnd call x
 default bnd
 jmp short x
 x: ret
+#--- xacq.asm
+bits 64
+default bnd
+back:
+  xacquire jmp back
+  xacquire jmp fwd
+  rep rep ret
+  bnd bnd ret
+  times 128 nop
+fwd:
+  ret
+#--- conflict.asm
+bits 64
+rep nobnd call x
+nobnd rep ret
+xrelease nobnd ret
+rep bnd ret
+xacquire bnd call x
+rep repne movsb
+repe repz cmpsb
+x: ret
+#--- bits32.asm
+bits 32
+default bnd
+back:
+  call back
+  jmp back
+  jmp far2
+  je short back
+  jne back
+  jmp eax
+  call [eax]
+  ret 4
+  jecxz back
+  times 128 nop
+far2:
+  ret
+#--- elf.asm
+bits 64
+default bnd
+extern ext
+section .text
+f:
+  call ext
+  jmp ext
+  je ext
+  jmp other
+  ret
+section .text.other progbits alloc exec
+other:
+  ret

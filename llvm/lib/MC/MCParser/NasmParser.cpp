@@ -198,6 +198,9 @@ class NasmParser : public MCAsmParser {
   SmallVector<uint8_t, 4> PendingPrefixBytes;
   bool PendingBnd = false;
   bool PendingNoBnd = false;
+  // The prefix written in NASM's REP slot (REP, REPE, REPNE, XACQUIRE,
+  // BND, ...): two different ones conflict.
+  std::string PendingRepSlot;
   // DEFAULT BND: eligible branches, calls and returns get the prefix.
   bool DefaultBnd = false;
   // The FLOAT directive: rounding mode and denormals-are-zero.
@@ -257,6 +260,7 @@ public:
     PendingPrefixBytes.clear();
     PendingBnd = false;
     PendingNoBnd = false;
+    PendingRepSlot.clear();
   }
   bool hasNasmBndPrefix() const override { return PendingBnd; }
   bool hasNasmNoBndPrefix() const override { return PendingNoBnd; }
@@ -1825,15 +1829,18 @@ bool NasmParser::parseInstructionStatement() {
                      Opcode.substr(1) == "64");
   bool NoBndPrefix = Opcode == "nobnd";
   if (PrefixByte || SizePrefix || NoBndPrefix) {
-    if (Opcode == "bnd" || NoBndPrefix) {
-      if (NoBndPrefix ? PendingBnd : PendingNoBnd) {
+    bool RepSlot = PrefixByte == 0xf2 || PrefixByte == 0xf3 || NoBndPrefix;
+    if (RepSlot) {
+      if (!PendingRepSlot.empty() && PendingRepSlot != Opcode) {
         PendingAddrPrefix = false;
         PendingOpSize = 0;
         PendingPrefixBytes.clear();
         PendingBnd = PendingNoBnd = false;
+        PendingRepSlot.clear();
         return Error(IDLoc, "instruction has conflicting prefixes");
       }
-      PendingBnd |= !NoBndPrefix;
+      PendingRepSlot = Opcode;
+      PendingBnd |= Opcode == "bnd";
       PendingNoBnd |= NoBndPrefix;
     }
     if (NoBndPrefix) {
@@ -1865,6 +1872,7 @@ bool NasmParser::parseInstructionStatement() {
         PendingPrefixBytes.clear();
         PendingBnd = false;
         PendingNoBnd = false;
+        PendingRepSlot.clear();
         Error(IDLoc,
               No ? "nobnd prefix is not allowed" : "bnd prefix is not allowed");
         Lex();
@@ -1887,6 +1895,7 @@ bool NasmParser::parseInstructionStatement() {
       PendingPrefixBytes.clear();
       PendingBnd = false;
       PendingNoBnd = false;
+      PendingRepSlot.clear();
       Lex();
       return false;
     }
@@ -1896,6 +1905,7 @@ bool NasmParser::parseInstructionStatement() {
       PendingPrefixBytes.clear();
       PendingBnd = false;
       PendingNoBnd = false;
+      PendingRepSlot.clear();
       return TokError("instruction expected after prefix");
     }
     return parseInstructionStatement();
@@ -1923,6 +1933,7 @@ bool NasmParser::parseInstructionStatement() {
     PendingPrefixBytes.clear();
     PendingBnd = false;
     PendingNoBnd = false;
+    PendingRepSlot.clear();
     return true;
   }
   if (PendingAddrPrefix) {
@@ -1939,6 +1950,7 @@ bool NasmParser::parseInstructionStatement() {
   PendingPrefixBytes.clear();
   PendingBnd = false;
   PendingNoBnd = false;
+  PendingRepSlot.clear();
   if (MatchError)
     return true;
   // A prefix such as "lock" or a segment override parsed as a separate

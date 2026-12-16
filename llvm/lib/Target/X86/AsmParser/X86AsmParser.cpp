@@ -5937,11 +5937,15 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     }
     getParser().takeNasmPrefixBytes(Pre);
     // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
-    // XRELEASE. On a relaxable JMP that is known only after layout.
-    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
-        llvm::is_contained(Pre, 0xf3)) {
-      llvm::erase(Pre, 0xf3);
-      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
+    // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
+    // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
+    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR) {
+      if (llvm::is_contained(Pre, 0xf2)) {
+        Inst.setFlags(Inst.getFlags() & ~X86::IP_NASM_BND_IF_NEAR);
+      } else if (llvm::is_contained(Pre, 0xf3)) {
+        llvm::erase(Pre, 0xf3);
+        Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
+      }
     }
     if (AddBnd) {
       llvm::erase(Pre, 0xf3);
