@@ -67,6 +67,10 @@ enum IPREFIXES {
   // NASM DEFAULT BND on a relaxable JMP: emit 0xF2 only if the JMP ends up
   // in its near form.
   IP_NASM_BND_IF_NEAR = 1U << 14,
+  // NASM: a relaxable JMP written with REPNE (or REPNZ): an error if the
+  // JMP ends up in its near form, which does not take the prefix.
+  IP_NASM_REPNE_IF_NEAR = 1U << 15,
+  IP_NASM_REPNZ_IF_NEAR = 1U << 16,
 };
 
 enum OperandType : unsigned {

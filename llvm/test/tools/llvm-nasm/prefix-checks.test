@@ -1,0 +1,219 @@
+## NASM 3.02's checks of prefix use: redundant and conflicting prefixes,
+## HLE (xacquire/xrelease), LOCK, and repne/repnz on near branches, with the
+## -w classes that control them. The expected output is that of NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## The same prefix twice warns, in every prefix slot.
+# RUN: llvm-nasm -f bin dup.asm -o dup.bin 2>&1 | FileCheck %s --check-prefix=DUP --implicit-check-not=warning:
+# DUP:      dup.asm:2: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:3: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:4: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:5: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:6: warning: instruction has redundant prefixes [-w+other]
+# DUP-NEXT: dup.asm:7: warning: instruction has redundant prefixes [-w+other]
+# RUN: od -An -tx1 -v dup.bin | FileCheck %s --check-prefix=DUPBYTES
+# DUPBYTES:      f3 a4 f0 83 00 01 66 90 67 90 2e 90 f0 f2 83 00
+# DUPBYTES-NEXT: 01
+
+## Two different prefixes in one slot are an error.
+# RUN: not llvm-nasm -f bin conf.asm -o conf.bin 2>&1 | FileCheck %s --check-prefix=CONF --implicit-check-not=error:
+# CONF:      conf.asm:2: error: instruction has conflicting prefixes
+# CONF-NEXT: conf.asm:4: error: instruction has conflicting prefixes
+
+## xacquire/xrelease need a memory destination and, except on MOV (xrelease)
+## and XCHG, a LOCK prefix. LOCK needs a lockable instruction with a memory
+## destination, and is superfluous on XCHG. A prefix-only line is checked
+## too. xrelease keeps a store to an absolute address off the moffs form.
+# RUN: llvm-nasm -f bin hle.asm -o hle.bin 2>&1 | FileCheck %s --check-prefix=HLE --implicit-check-not=warning:
+# HLE:      hle.asm:4: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# HLE-NEXT: hle.asm:7: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:9: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:11: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:12: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:13: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# HLE-NEXT: hle.asm:14: warning: superfluous LOCK prefix on XCHG instruction [-w+prefix-lock-xchg]
+# HLE-NEXT: hle.asm:15: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:16: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:18: warning: superfluous LOCK prefix on XCHG instruction [-w+prefix-lock-xchg]
+# HLE-NEXT: hle.asm:19: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:20: warning: instruction is not lockable [-w+prefix-lock-error]
+# HLE-NEXT: hle.asm:21: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# RUN: od -An -tx1 -v hle.bin | FileCheck %s --check-prefix=HLEBYTES
+# HLEBYTES:      f0 f2 83 00 01 f0 f3 0f c1 18 f2 83 00 01 f3 89
+# HLEBYTES-NEXT: 18 f3 c7 00 01 00 00 00 f2 89 18 f2 87 18 f3 87
+# HLEBYTES-NEXT: 18 f3 89 05 10 00 00 00 f2 83 c0 01 f2 90 f2 ff
+# HLEBYTES-NEXT: d0 f0 87 18 f0 89 18 f0 83 c0 01 f0 0f ba 28 01
+# HLEBYTES-NEXT: f0 f2 87 18 f0 8b 00 f0 f3
+
+## The same in 16-bit and 64-bit code.
+# RUN: llvm-nasm -f bin w16.asm -o w16.bin 2>&1 | FileCheck %s --check-prefix=W16 --implicit-check-not=warning:
+# W16:      w16.asm:2: warning: instruction has redundant prefixes [-w+other]
+# W16-NEXT: w16.asm:5: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# W16-NEXT: w16.asm:6: warning: instruction is not lockable [-w+prefix-lock-error]
+# RUN: od -An -tx1 -v w16.bin | FileCheck %s --check-prefix=W16BYTES
+# W16BYTES:      f0 ff 07 f3 89 06 10 00 f3 88 06 10 00 f3 a1 10
+# W16BYTES-NEXT: 00 f0 83 c0 01
+# RUN: llvm-nasm -f bin w64.asm -o w64.bin 2>&1 | FileCheck %s --check-prefix=W64 --implicit-check-not=warning:
+# W64: w64.asm:3: warning: instruction is not lockable [-w+prefix-lock-error]
+# RUN: od -An -tx1 -v w64.bin | FileCheck %s --check-prefix=W64BYTES
+# W64BYTES:      f0 48 0f c7 08 f0 48 83 c0 01 f0 f2 48 ff 00 f2
+# W64BYTES-NEXT: eb fd
+
+## repne/repnz is an error on a near CALL, JMP and RET.
+# RUN: not llvm-nasm -f bin repne.asm -o repne.bin 2>&1 | FileCheck %s --check-prefix=REPNE --implicit-check-not=error:
+# REPNE:      repne.asm:2: error: repne prefix is not allowed
+# REPNE-NEXT: repne.asm:3: error: repnz prefix is not allowed
+# REPNE-NEXT: repne.asm:4: error: repne prefix is not allowed
+# REPNE-NEXT: repne.asm:5: error: repnz prefix is not allowed
+# REPNE-NEXT: repne.asm:6: error: repne prefix is not allowed
+# REPNE-NEXT: repne.asm:7: error: repnz prefix is not allowed
+# RUN: not llvm-nasm -f bin r16.asm -o r16.bin 2>&1 | FileCheck %s --check-prefix=R16 --implicit-check-not=error:
+# R16: r16.asm:2: error: repne prefix is not allowed
+# RUN: not llvm-nasm -f bin dbnd.asm -o dbnd.bin 2>&1 | FileCheck %s --check-prefix=DBND --implicit-check-not=error:
+# DBND: dbnd.asm:6: error: repne prefix is not allowed
+
+## A JMP that relaxes to the near form is an error too, also to a symbol in
+## another section or an external one.
+# RUN: not llvm-nasm -f bin relax.asm -o relax.bin 2>&1 | FileCheck %s --check-prefix=RELAX --implicit-check-not=error:
+# RELAX:      relax.asm:2: error: repne prefix is not allowed
+# RELAX-NEXT: relax.asm:3: error: repnz prefix is not allowed
+# RUN: not llvm-nasm -f elf64 ext.asm -o ext.o 2>&1 | FileCheck %s --check-prefix=EXT --implicit-check-not=error:
+# EXT:      ext.asm:3: error: repne prefix is not allowed
+# EXT-NEXT: ext.asm:4: error: repnz prefix is not allowed
+
+## Short and far branches, LOOP and RETF take repne, and so does a JMP that
+## stays short.
+# RUN: llvm-nasm -f bin ok.asm -o ok.bin 2>&1 | count 0
+# RUN: od -An -tx1 -v ok.bin | FileCheck %s --check-prefix=OK
+# OK:      f2 eb fd f2 eb fa f2 e2 f7 f2 cb f2 ff 28 f2 ea
+# OK-NEXT: 20 00 00 00 10 00 f2 e9 e4 ff ff ff f2 e8 de ff
+# OK-NEXT: ff ff f3 c3
+
+## The -w options apply in order, by class, group (prefix, prefix-lock, all)
+## and old name (hle, lock).
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-other 2>&1 | FileCheck %s --check-prefixes=M3,M4,M5 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-prefix 2>&1 | FileCheck %s --check-prefixes=M2 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-prefix-lock 2>&1 | FileCheck %s --check-prefixes=M2,M3 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-hle 2>&1 | FileCheck %s --check-prefixes=M2,M4,M5 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-lock 2>&1 | FileCheck %s --check-prefixes=M2,M3,M5 --implicit-check-not=warning:
+# RUN: llvm-nasm -f bin mix.asm -o mix.bin -w-all -w+lock 2>&1 | FileCheck %s --check-prefixes=M4 --implicit-check-not=warning:
+# M2: mix.asm:2: warning: instruction has redundant prefixes [-w+other]
+# M3: mix.asm:3: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# M4: mix.asm:4: warning: instruction is not lockable [-w+prefix-lock-error]
+# M5: mix.asm:5: warning: superfluous LOCK prefix on XCHG instruction [-w+prefix-lock-xchg]
+
+# RUN: not llvm-nasm -f bin mix.asm -o mix.bin -w+error=prefix-lock 2>&1 | FileCheck %s --check-prefix=EL
+# EL:      mix.asm:2: warning: instruction has redundant prefixes [-w+other]
+# EL-NEXT: mix.asm:3: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# EL-NEXT: mix.asm:4: error: instruction is not lockable [-w+error=prefix-lock-error]
+# EL-NEXT: mix.asm:5: error: superfluous LOCK prefix on XCHG instruction [-w+error=prefix-lock-xchg]
+# RUN: not llvm-nasm -f bin mix.asm -o mix.bin -Werror -Wno-error=lock 2>&1 | FileCheck %s --check-prefix=EA
+# EA:      mix.asm:2: error: instruction has redundant prefixes [-w+error=other]
+# EA-NEXT: mix.asm:3: error: xacquire with this instruction requires lock [-w+error=prefix-hle]
+# EA-NEXT: mix.asm:4: warning: instruction is not lockable [-w+prefix-lock-error]
+# EA-NEXT: mix.asm:5: error: superfluous LOCK prefix on XCHG instruction [-w+error=prefix-lock-xchg]
+
+## The yasm command line keeps its earlier behaviour: none of these checks.
+# RUN: llvm-nasm --yasm-cli -f bin hle.asm -o yhle.bin 2>&1 | count 0
+# RUN: llvm-nasm --yasm-cli -f bin repne.asm -o yrepne.bin 2>&1 | count 0
+
+#--- dup.asm
+bits 32
+rep rep movsb
+lock lock add dword [eax],1
+o16 o16 nop
+a16 a16 nop
+cs cs nop
+xacquire xacquire lock add dword [eax],1
+#--- conf.asm
+bits 32
+rep repne movsb
+lock add dword [eax],1
+cs ds nop
+#--- hle.asm
+bits 32
+xacquire lock add dword [eax],1
+xrelease lock xadd [eax],ebx
+xacquire add dword [eax],1
+xrelease mov [eax],ebx
+xrelease mov dword [eax],1
+xacquire mov [eax],ebx
+xacquire xchg [eax],ebx
+xrelease xchg ebx,[eax]
+xrelease mov [0x10],eax
+xacquire add eax,1
+xacquire nop
+xacquire call eax
+lock xchg [eax],ebx
+lock mov [eax],ebx
+lock add eax,1
+lock bts dword [eax],1
+xacquire lock xchg [eax],ebx
+lock mov eax,[eax]
+lock
+xrelease
+#--- w16.asm
+bits 16
+lock lock inc word [bx]
+xrelease mov [0x10],ax
+xrelease mov [0x10],al
+xrelease mov ax,[0x10]
+lock add ax,1
+#--- w64.asm
+bits 64
+lock cmpxchg16b [rax]
+lock add rax,1
+xacquire lock inc qword [rax]
+repne jmp short $
+#--- repne.asm
+bits 32
+repne call x
+repnz call [eax]
+repne jmp near x
+repnz jmp eax
+repne ret
+repnz retn 4
+x:
+#--- r16.asm
+bits 16
+repne call x
+x:
+#--- dbnd.asm
+bits 64
+default bnd
+y:
+repne jmp y
+nobnd jmp y
+repne call y
+#--- relax.asm
+bits 32
+repne jmp z
+repnz jmp z
+times 200 nop
+z:
+#--- ext.asm
+extern e
+section .text
+repne jmp e
+repnz jmp o
+section .other
+o:
+#--- ok.asm
+bits 32
+y:
+repne jmp short y
+repne jmp y
+repne loop y
+repne retf
+repne jmp far [eax]
+repne jmp 0x10:0x20
+bnd jmp y
+bnd call y
+rep ret
+#--- mix.asm
+bits 32
+rep rep movsb
+xacquire add dword [eax],1
+lock mov [eax],ebx
+lock xchg [eax],ebx

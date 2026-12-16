@@ -692,6 +692,17 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
     IsResolved = false;
   maybeAddReloc(F, Fixup, Target, Value, IsResolved);
 
+  // NASM: REPNE is refused on a near JMP, so a relaxable JMP written with it
+  // is an error once it has been relaxed.
+  if (F.getKind() == MCFragment::FT_Relaxable && F.getOpcode() != X86::JMP_1) {
+    unsigned Flags = F.getInst().getFlags();
+    if (Flags & (X86::IP_NASM_REPNE_IF_NEAR | X86::IP_NASM_REPNZ_IF_NEAR))
+      getContext().reportError(
+          Fixup.getLoc(),
+          Twine(Flags & X86::IP_NASM_REPNZ_IF_NEAR ? "repnz" : "repne") +
+              " prefix is not allowed");
+  }
+
   auto Kind = Fixup.getKind();
   if (mc::isRelocation(Kind))
     return;

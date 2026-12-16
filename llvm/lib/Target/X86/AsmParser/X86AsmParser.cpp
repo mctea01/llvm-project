@@ -1412,6 +1412,8 @@ private:
   /// MASM /FPi: emit a floating-point instruction with the fixups that let an
   /// emulator library replace it. Returns false if Inst is not affected.
   bool emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out);
+  void checkNasmLockAndHle(MCInst &Inst, OperandVector &Operands,
+                           ArrayRef<uint8_t> Pre, StringRef RepPfx);
   bool emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
                         SmallVectorImpl<uint8_t> &Pre, unsigned OpSize);
   std::unique_ptr<MCCodeEmitter> FPEmitter;
@@ -5918,6 +5920,26 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       Error(Inst.getLoc(), "nobnd prefix is not allowed");
       return;
     }
+    // NASM refuses REPNE and REPNZ (but not XACQUIRE or BND, which are the
+    // same byte) where BND would be accepted: a near JMP, CALL or RET. A
+    // JMP that may stay short is checked once its form is known. Jcc is
+    // left alone: NASM 3.02 assembles "repne jz" as a jump around a JMP.
+    std::string RepPfx = getParser().getNasmRepPrefix().str();
+    bool CheckPfx = getParser().checksNasmPrefixUse();
+    bool Repne = CheckPfx && (RepPfx == "repne" || RepPfx == "repnz");
+    bool Jcc = Inst.getOpcode() == X86::JCC_1 ||
+               Inst.getOpcode() == X86::JCC_2 || Inst.getOpcode() == X86::JCC_4;
+    if (Repne && BndOk && !Jcc) {
+      if (Inst.getOpcode() != X86::JMP_1) {
+        getParser().takeNasmPrefixBytes(Pre);
+        Error(Inst.getLoc(), RepPfx + " prefix is not allowed");
+        return;
+      }
+      if (!NasmShortBranch)
+        Inst.setFlags(Inst.getFlags() |
+                      (RepPfx == "repnz" ? X86::IP_NASM_REPNZ_IF_NEAR
+                                         : X86::IP_NASM_REPNE_IF_NEAR));
+    }
     // DEFAULT BND adds the prefix where BND would be accepted, unless NOBND
     // was written. A JMP that may stay short gets it only if it is relaxed
     // to the near form: NASM drops BND from a short JMP.
@@ -5938,6 +5960,8 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       return;
     }
     getParser().takeNasmPrefixBytes(Pre);
+    if (CheckPfx)
+      checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
     // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
     // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
     // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
@@ -5996,6 +6020,111 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
   if (LVIInlineAsmHardening &&
       getSTI().hasFeature(X86::FeatureLVILoadHardening))
     applyLVILoadHardeningMitigation(Inst, Out);
+}
+
+// NASM 3's checks of LOCK, XACQUIRE and XRELEASE, with its warning text.
+// LOCK goes with a memory destination of the instructions that take it
+// (and either operand of XCHG). XACQUIRE and XRELEASE go with a memory
+// destination of those that take HLE, most of them only together with
+// LOCK. A store of the accumulator to a direct address takes no HLE, so it
+// is given the ModRM form, as NASM does.
+void X86AsmParser::checkNasmLockAndHle(MCInst &Inst, OperandVector &Operands,
+                                       ArrayRef<uint8_t> Pre,
+                                       StringRef RepPfx) {
+  bool Hle = RepPfx == "xacquire" || RepPfx == "xrelease";
+  unsigned Opc = Inst.getOpcode();
+  if (Hle && Inst.getNumOperands() == 2) {
+    unsigned Mode = is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
+    unsigned NewOpc = 0, Reg = 0;
+    switch (Opc) {
+    case X86::MOV8o32a:
+    case X86::MOV8o16a:
+      NewOpc = X86::MOV8mr, Reg = X86::AL;
+      break;
+    case X86::MOV16o32a:
+    case X86::MOV16o16a:
+      NewOpc = X86::MOV16mr, Reg = X86::AX;
+      break;
+    case X86::MOV32o32a:
+    case X86::MOV32o16a:
+      NewOpc = X86::MOV32mr, Reg = X86::EAX;
+      break;
+    }
+    bool Ad16 =
+        Opc == X86::MOV8o16a || Opc == X86::MOV16o16a || Opc == X86::MOV32o16a;
+    if (NewOpc && Mode != 64 && Ad16 == (Mode == 16)) {
+      MCOperand Disp = Inst.getOperand(0), Seg = Inst.getOperand(1);
+      MCInst New;
+      New.setOpcode(NewOpc);
+      New.setLoc(Inst.getLoc());
+      New.setFlags(Inst.getFlags());
+      New.addOperand(MCOperand::createReg(0));
+      New.addOperand(MCOperand::createImm(1));
+      New.addOperand(MCOperand::createReg(0));
+      New.addOperand(Disp);
+      New.addOperand(Seg);
+      New.addOperand(MCOperand::createReg(Reg));
+      Inst = New;
+      Opc = NewOpc;
+    }
+  }
+  bool Lock = llvm::is_contained(Pre, 0xf0);
+  if (!Lock && !Hle)
+    return;
+  StringRef Mnemonic;
+  if (!Operands.empty() && static_cast<X86Operand &>(*Operands[0]).isToken())
+    Mnemonic = static_cast<X86Operand &>(*Operands[0]).getToken();
+  std::string M = Mnemonic.lower();
+  auto IsMem = [&](unsigned I) {
+    return I < Operands.size() && Operands[I]->isMem();
+  };
+  bool Xchg = M == "xchg";
+  if (Lock) {
+    bool Lockable = StringSwitch<bool>(M)
+                        .Cases({"adc", "add", "and", "btc", "btr", "bts"}, true)
+                        .Cases({"cmpxchg", "cmpxchg8b", "cmpxchg16b"}, true)
+                        .Cases({"dec", "inc", "neg", "not", "or", "sbb"}, true)
+                        .Cases({"sub", "xadd", "xchg", "xor"}, true)
+                        .Default(false);
+    if (!Lockable || !(IsMem(1) || (Xchg && IsMem(2))))
+      Warning(Inst.getLoc(), "instruction is not lockable");
+    else if (Xchg)
+      Warning(Inst.getLoc(), "superfluous LOCK prefix on XCHG instruction");
+  }
+  if (!Hle)
+    return;
+  // What NASM's table allows: none, XRELEASE only (MOV), both without LOCK
+  // (XCHG), or both with LOCK.
+  enum { HleNone, HleRelease, HleNoLock, HleLock } Kind = HleNone;
+  switch (Opc) {
+  case X86::MOV8mr:
+  case X86::MOV16mr:
+  case X86::MOV32mr:
+  case X86::MOV64mr:
+  case X86::MOV8mi:
+  case X86::MOV16mi:
+  case X86::MOV32mi:
+  case X86::MOV64mi32:
+    Kind = HleRelease;
+    break;
+  default:
+    if (Xchg)
+      Kind = HleNoLock;
+    else if (StringSwitch<bool>(M)
+                 .Cases({"adc", "add", "and", "cmp", "cmpxchg", "cmpxchg8b"},
+                        true)
+                 .Cases({"dec", "inc", "neg", "not", "or", "sbb", "sub"}, true)
+                 .Cases({"xadd", "xor"}, true)
+                 .Default(false))
+      Kind = HleLock;
+  }
+  bool Release = RepPfx == "xrelease";
+  bool Invalid =
+      !IsMem(1) || Kind == HleNone || (Kind == HleRelease && !Release);
+  if (Invalid)
+    Warning(Inst.getLoc(), RepPfx + " invalid with this instruction");
+  else if (Kind == HleLock && !Lock)
+    Warning(Inst.getLoc(), RepPfx + " with this instruction requires lock");
 }
 
 // NASM: instructions whose operand size is 64 bits by default in 64-bit

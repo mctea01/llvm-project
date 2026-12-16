@@ -79,10 +79,37 @@ struct Config {
   std::optional<std::string> DepTarget;
   // Messages.
   bool VCStyle = false, NoWarnings = false, Werror = false;
-  // NASM's number-overflow warning class. As in NASM, whether it is on and
-  // whether it is an error are kept apart: -w+error=number-overflow does not
-  // turn on a class that -w-number-overflow turned off.
-  bool NumberOverflowOn = true, NumberOverflowError = false;
+  // The NASM warning classes that llvm-nasm reports, with NASM's older name
+  // for some. As in NASM, whether a class is on and whether it is an error
+  // are kept apart: -w+error=number-overflow does not turn on a class that
+  // -w-number-overflow turned off.
+  struct WarnClass {
+    const char *Name;
+    const char *Alias;
+    bool On = true;
+    bool Error = false;
+  };
+  WarnClass Classes[5] = {{"number-overflow", nullptr},
+                          {"other", nullptr},
+                          {"prefix-hle", "hle"},
+                          {"prefix-lock-error", "lock"},
+                          {"prefix-lock-xchg", nullptr}};
+  WarnClass *findClass(StringRef Name) {
+    for (WarnClass &W : Classes)
+      if (Name == W.Name)
+        return &W;
+    return nullptr;
+  }
+  // Apply F to the classes that a -w name selects: the class, its older
+  // name, a group such as "prefix" or "prefix-lock", or "all".
+  template <typename Fn> void forClasses(StringRef Name, Fn F) {
+    for (WarnClass &W : Classes) {
+      StringRef N = W.Name;
+      if (Name == "all" || N == Name || (W.Alias && Name == W.Alias) ||
+          (N.starts_with(Name) && N.substr(Name.size()).starts_with("-")))
+        F(W);
+    }
+  }
   bool MsgStdout = false;
   std::string MsgFile;
   bool HadOptionError = false;
@@ -96,21 +123,36 @@ struct Messages {
   const Config *C = nullptr;
   unsigned Errors = 0, Warnings = 0;
 
+  // The NASM warning class of a message, which NASM names after it.
+  static StringRef classOf(StringRef Msg) {
+    if (Msg.ends_with("exceeds bounds"))
+      return "number-overflow";
+    if (Msg == "instruction has redundant prefixes")
+      return "other";
+    if (Msg.ends_with(" invalid with this instruction") ||
+        Msg.ends_with(" with this instruction requires lock"))
+      return "prefix-hle";
+    if (Msg == "instruction is not lockable")
+      return "prefix-lock-error";
+    if (Msg == "superfluous LOCK prefix on XCHG instruction")
+      return "prefix-lock-xchg";
+    return {};
+  }
+
   void print(const SMDiagnostic &D) {
     SourceMgr::DiagKind K = D.getKind();
-    // "byte exceeds bounds" and the like are NASM's number-overflow class,
-    // which NASM names after the message.
     StringRef Class;
-    if (K == SourceMgr::DK_Warning && !C->Yasm &&
-        D.getMessage().ends_with("exceeds bounds")) {
-      Class = "number-overflow";
-      if (!C->NumberOverflowOn)
+    Config::WarnClass *W = nullptr;
+    if (K == SourceMgr::DK_Warning && !C->Yasm) {
+      Class = classOf(D.getMessage());
+      W = Class.empty() ? nullptr : const_cast<Config *>(C)->findClass(Class);
+      if (W && !W->On)
         return;
     }
     if (K == SourceMgr::DK_Warning) {
       if (C->NoWarnings)
         return;
-      if (Class.empty() ? C->Werror : C->NumberOverflowError)
+      if (W ? W->Error : C->Werror)
         K = SourceMgr::DK_Error;
     }
     if (K == SourceMgr::DK_Error)
@@ -179,14 +221,23 @@ void printNasmHelp(const Config &C) {
             "    -Umacro        undefine a macro\n"
             "    -w[+-]error    promote all warnings to errors (also "
             "-Werror)\n"
+            "    -w[+-]x, -w[+-]error=x\n"
+            "                   enable, disable or promote warning class x "
+            "(also -Wx,\n"
+            "                   -Wno-x, -Werror=x); llvm-nasm reports the "
+            "classes\n"
+            "                   number-overflow, other, prefix-hle, "
+            "prefix-lock-error\n"
+            "                   and prefix-lock-xchg\n"
             "    --pragma str   pre-executes a specific %pragma\n"
             "    --before str   add line (usually a preprocessor statement) "
             "before the input\n"
             "    --bits nn      set bits to nn (equivalent to --before "
             "\"BITS nn\")\n"
-            "  Accepted and ignored: -O..., -w+x/-w-x, -L..., -g, -F, -l, "
-            "-t, -a,\n"
-            "    --no-line, --reproducible, --limit-* (except --limit-rep\n"
+            "  Accepted and ignored: -O..., -w for other classes, -L..., -g, "
+            "-F, -l,\n"
+            "    -t, -a, --no-line, --reproducible, --limit-* (except "
+            "--limit-rep\n"
             "    and --limit-macro-tokens), --info, --debug\n"
             "  llvm-nasm writes object files with LLVM's object writers; "
             "the formats\n"
@@ -454,30 +505,28 @@ bool parseNasmArgs(ArrayRef<std::string> Args, Config &C, bool &Exit) {
       // Applied in order, as NASM does. -w+error makes every class an error,
       // and a later -w-error=number-overflow takes that back for one class.
       // NASM takes the -W spellings (no-, error=, a bare name) after -w too.
-      auto Is = [&](StringRef Plus, StringRef Minus, StringRef Name) {
-        return W == (Plus + Name).str() || W == (Minus + Name).str();
+      // Names of classes that llvm-nasm does not report are ignored.
+      auto SetError = [&](bool E) {
+        return [E](Config::WarnClass &X) { X.Error = E; };
       };
-      auto IsClass = [&](StringRef Plus, StringRef Minus) {
-        return Is(Plus, Minus, "number-overflow") || Is(Plus, Minus, "number");
+      auto SetOn = [&](bool On) {
+        return [On](Config::WarnClass &X) { X.On = On; };
       };
       if (W == "+error" || W == "error") {
         C.Werror = true;
-        C.NumberOverflowError = true;
+        C.forClasses("all", SetError(true));
       } else if (W == "-error" || W == "no-error") {
         C.Werror = false;
-        C.NumberOverflowError = false;
-      } else if (W == "+all" || W == "all") {
-        C.NumberOverflowOn = true;
-      } else if (W == "-all" || W == "no-all") {
-        C.NumberOverflowOn = false;
-      } else if (IsClass("+", "")) {
-        C.NumberOverflowOn = true;
-      } else if (IsClass("-", "no-")) {
-        C.NumberOverflowOn = false;
-      } else if (IsClass("+error=", "error=")) {
-        C.NumberOverflowError = true;
-      } else if (IsClass("-error=", "no-error=")) {
-        C.NumberOverflowError = false;
+        C.forClasses("all", SetError(false));
+      } else if (W.consume_front("+error=") || W.consume_front("error=")) {
+        C.forClasses(W, SetError(true));
+      } else if (W.consume_front("-error=") || W.consume_front("no-error=")) {
+        C.forClasses(W, SetError(false));
+      } else if (W.consume_front("-") || W.consume_front("no-")) {
+        C.forClasses(W, SetOn(false));
+      } else {
+        W.consume_front("+");
+        C.forClasses(W, SetOn(true));
       }
       break;
     }

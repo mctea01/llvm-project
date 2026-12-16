@@ -198,9 +198,18 @@ class NasmParser : public MCAsmParser {
   SmallVector<uint8_t, 4> PendingPrefixBytes;
   bool PendingBnd = false;
   bool PendingNoBnd = false;
-  // The prefix written in NASM's REP slot (REP, REPE, REPNE, XACQUIRE,
-  // BND, ...): two different ones conflict.
-  std::string PendingRepSlot;
+  // The prefix written in each of NASM's prefix slots (LOCK; REP, REPE,
+  // REPNE, XACQUIRE, BND, ...; segment; operand size; address size): two
+  // different ones in a slot conflict, the same one twice is redundant.
+  enum PrefixSlot {
+    SlotLock,
+    SlotRep,
+    SlotSeg,
+    SlotOSize,
+    SlotASize,
+    NumSlots
+  };
+  std::string PendingSlot[NumSlots];
   // DEFAULT BND: eligible branches, calls and returns get the prefix.
   bool DefaultBnd = false;
   // The FLOAT directive: rounding mode and denormals-are-zero.
@@ -260,11 +269,21 @@ public:
     PendingPrefixBytes.clear();
     PendingBnd = false;
     PendingNoBnd = false;
-    PendingRepSlot.clear();
+    PendingSlot[SlotRep].clear();
   }
   bool hasNasmBndPrefix() const override { return PendingBnd; }
   bool hasNasmNoBndPrefix() const override { return PendingNoBnd; }
   bool isNasmDefaultBnd() const override { return DefaultBnd; }
+  StringRef getNasmRepPrefix() const override { return PendingSlot[SlotRep]; }
+  bool checksNasmPrefixUse() const override { return !Yasm; }
+  void clearPendingPrefixes() {
+    PendingAddrPrefix = false;
+    PendingOpSize = 0;
+    PendingPrefixBytes.clear();
+    PendingBnd = PendingNoBnd = false;
+    for (std::string &S : PendingSlot)
+      S.clear();
+  }
   bool takeNasmAddressSizePrefix() override {
     bool P = PendingAddrPrefix;
     PendingAddrPrefix = false;
@@ -1829,20 +1848,22 @@ bool NasmParser::parseInstructionStatement() {
                      Opcode.substr(1) == "64");
   bool NoBndPrefix = Opcode == "nobnd";
   if (PrefixByte || SizePrefix || NoBndPrefix) {
-    bool RepSlot = PrefixByte == 0xf2 || PrefixByte == 0xf3 || NoBndPrefix;
-    if (RepSlot) {
-      if (!PendingRepSlot.empty() && PendingRepSlot != Opcode) {
-        PendingAddrPrefix = false;
-        PendingOpSize = 0;
-        PendingPrefixBytes.clear();
-        PendingBnd = PendingNoBnd = false;
-        PendingRepSlot.clear();
-        return Error(IDLoc, "instruction has conflicting prefixes");
-      }
-      PendingRepSlot = Opcode;
-      PendingBnd |= Opcode == "bnd";
-      PendingNoBnd |= NoBndPrefix;
+    PrefixSlot Slot = SizePrefix ? (Opcode[0] == 'o' ? SlotOSize : SlotASize)
+                      : PrefixByte == 0xf0 ? SlotLock
+                      : PrefixByte == 0xf2 || PrefixByte == 0xf3 || NoBndPrefix
+                          ? SlotRep
+                          : SlotSeg;
+    std::string &Prev = PendingSlot[Slot];
+    // YASM mode keeps the earlier behavior outside the REP slot.
+    if (!Prev.empty() && Prev != Opcode && (Slot == SlotRep || !Yasm)) {
+      clearPendingPrefixes();
+      return Error(IDLoc, "instruction has conflicting prefixes");
     }
+    if (!Prev.empty() && !Yasm)
+      Warning(IDLoc, "instruction has redundant prefixes");
+    Prev = Opcode;
+    PendingBnd |= Opcode == "bnd";
+    PendingNoBnd |= NoBndPrefix;
     if (NoBndPrefix) {
       // No byte: it only keeps DEFAULT BND off this instruction.
     } else if (PrefixByte) {
@@ -1867,16 +1888,19 @@ bool NasmParser::parseInstructionStatement() {
       // needs a branch.
       if (PendingBnd || PendingNoBnd) {
         bool No = PendingNoBnd;
-        PendingAddrPrefix = false;
-        PendingOpSize = 0;
-        PendingPrefixBytes.clear();
-        PendingBnd = false;
-        PendingNoBnd = false;
-        PendingRepSlot.clear();
+        clearPendingPrefixes();
         Error(IDLoc,
               No ? "nobnd prefix is not allowed" : "bnd prefix is not allowed");
         Lex();
         return false;
+      }
+      // NASM checks such a line as an instruction without operands.
+      if (!Yasm) {
+        if (!PendingSlot[SlotLock].empty())
+          Warning(IDLoc, "instruction is not lockable");
+        StringRef Rep = PendingSlot[SlotRep];
+        if (Rep == "xacquire" || Rep == "xrelease")
+          Warning(IDLoc, Rep + " invalid with this instruction");
       }
       if (PendingAddrPrefix)
         PendingPrefixBytes.push_back(0x67);
@@ -1890,22 +1914,12 @@ bool NasmParser::parseInstructionStatement() {
           Out.emitIntValue(O, 1);
       if (PendingOpSize == 64)
         Out.emitIntValue(0x48, 1);
-      PendingAddrPrefix = false;
-      PendingOpSize = 0;
-      PendingPrefixBytes.clear();
-      PendingBnd = false;
-      PendingNoBnd = false;
-      PendingRepSlot.clear();
+      clearPendingPrefixes();
       Lex();
       return false;
     }
     if (getTok().isNot(AsmToken::Identifier)) {
-      PendingAddrPrefix = false;
-      PendingOpSize = 0;
-      PendingPrefixBytes.clear();
-      PendingBnd = false;
-      PendingNoBnd = false;
-      PendingRepSlot.clear();
+      clearPendingPrefixes();
       return TokError("instruction expected after prefix");
     }
     return parseInstructionStatement();
@@ -1928,12 +1942,7 @@ bool NasmParser::parseInstructionStatement() {
     printMessage(IDLoc, SourceMgr::DK_Note, OS.str());
   }
   if (ParseError || hasPendingError()) {
-    PendingAddrPrefix = false;
-    PendingOpSize = 0;
-    PendingPrefixBytes.clear();
-    PendingBnd = false;
-    PendingNoBnd = false;
-    PendingRepSlot.clear();
+    clearPendingPrefixes();
     return true;
   }
   if (PendingAddrPrefix) {
@@ -1946,11 +1955,7 @@ bool NasmParser::parseInstructionStatement() {
   unsigned Opc = 0;
   bool MatchError = getTargetParser().matchAndEmitInstruction(
       IDLoc, Opc, Operands, Out, ErrorInfo, false);
-  PendingOpSize = 0;
-  PendingPrefixBytes.clear();
-  PendingBnd = false;
-  PendingNoBnd = false;
-  PendingRepSlot.clear();
+  clearPendingPrefixes();
   if (MatchError)
     return true;
   // A prefix such as "lock" or a segment override parsed as a separate
