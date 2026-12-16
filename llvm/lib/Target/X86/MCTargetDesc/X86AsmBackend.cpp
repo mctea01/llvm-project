@@ -697,7 +697,11 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // of the same section itself, so the JMP is short there whenever the
   // target is in reach, also where it is relaxed here only to take a
   // relocation (a global symbol in ELF).
-  if (F.getKind() == MCFragment::FT_Relaxable && F.getOpcode() != X86::JMP_1) {
+  // Only the fixup of the relaxable JMP itself counts: the fixed part of the
+  // fragment holds the fixups of the instructions before it.
+  ArrayRef<MCFixup> VarFixups = F.getVarFixups();
+  if (F.getKind() == MCFragment::FT_Relaxable && F.getOpcode() != X86::JMP_1 &&
+      &Fixup >= VarFixups.begin() && &Fixup < VarFixups.end()) {
     unsigned Flags = F.getInst().getFlags();
     const MCSymbol *Sym = Target.getAddSym();
     bool InReach = false;

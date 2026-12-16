@@ -208,6 +208,8 @@ class NasmParser : public MCAsmParser {
   bool InAbsolute = false;
   unsigned CurBits = 32;
   bool PendingAddrPrefix = false;
+  // A64 written outside 64-bit mode.
+  bool PendingBadA64 = false;
   unsigned PendingOpSize = 0;
   SmallVector<uint8_t, 4> PendingPrefixBytes;
   bool PendingBnd = false;
@@ -294,11 +296,17 @@ public:
   void holdNasmDiagnostics() override { HoldDiags = PPBuffer != 0; }
   void clearPendingPrefixes() {
     PendingAddrPrefix = false;
+    PendingBadA64 = false;
     PendingOpSize = 0;
     PendingPrefixBytes.clear();
     PendingBnd = PendingNoBnd = false;
     for (std::string &S : PendingSlot)
       S.clear();
+  }
+  bool takeNasmBadAddr64() override {
+    bool B = PendingBadA64;
+    PendingBadA64 = false;
+    return B;
   }
   bool takeNasmAddressSizePrefix() override {
     bool P = PendingAddrPrefix;
@@ -1973,14 +1981,22 @@ bool NasmParser::parseInstructionStatement() {
       PendingPrefixBytes.push_back(PrefixByte);
     } else {
       unsigned Size = std::stoi(Opcode.substr(1));
-      if (Size == 64 && CurBits != 64)
+      // O64 outside 64-bit mode is refused by the target with the
+      // instruction, as NASM does.
+      if (Size == 64 && CurBits != 64 && Yasm) {
+        clearPendingPrefixes();
         return Error(IDLoc, "`" + Opcode + "' is only valid in 64-bit mode");
-      if (Opcode[0] == 'o') {
+      }
+      if (Size == 64 && CurBits != 64 && Opcode[0] == 'a') {
+        PendingBadA64 = true;
+      } else if (Opcode[0] == 'o') {
         PendingOpSize = Size;
       } else if (Size != 64 && Size != CurBits) {
-        if (CurBits == 64 && Size == 16)
+        if (CurBits == 64 && Size == 16) {
+          clearPendingPrefixes();
           return Error(IDLoc, "16-bit addressing is not available in 64-bit "
                               "mode");
+        }
         // A memory operand with registers of that size already gets the
         // prefix from the encoder; emit it only for implicit operands.
         PendingAddrPrefix = true;
@@ -1998,6 +2014,22 @@ bool NasmParser::parseInstructionStatement() {
         return false;
       }
       // NASM checks such a line as an instruction without operands.
+      if (!Yasm && PendingOpSize == 64 && CurBits != 64) {
+        clearPendingPrefixes();
+        Error(IDLoc, "invalid operands in " + Twine(CurBits) + "-bit mode");
+        Lex();
+        return false;
+      }
+      if (!Yasm && PendingBadA64) {
+        bool Lock = !PendingSlot[SlotLock].empty();
+        clearPendingPrefixes();
+        printError(IDLoc, "impossible combination of address sizes");
+        if (Lock)
+          Warning(IDLoc, "instruction is not lockable");
+        Error(IDLoc, "64-bit addressing is only supported in 64-bit mode");
+        Lex();
+        return false;
+      }
       if (!Yasm) {
         if (!PendingSlot[SlotLock].empty())
           Warning(IDLoc, "instruction is not lockable");

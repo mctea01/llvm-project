@@ -426,6 +426,8 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
 
   if (Flags & X86::IP_HAS_REPEAT_NE)
     O << "\trepne\t";
+  else if (Flags & X86::IP_HAS_XRELEASE)
+    O << "\txrelease\t";
   else if (Flags & X86::IP_HAS_REPEAT)
     O << "\trep\t";
 

@@ -108,6 +108,50 @@
 # RUN: not llvm-nasm -f elf32 glob16far.asm -o glob16far.o 2>&1 | FileCheck %s --check-prefix=GLOB16FAR --implicit-check-not=error:
 # GLOB16FAR: glob16far.asm:6: error: repne prefix is not allowed
 
+## Only the relaxable JMP's own fixup decides: the fixups of the
+## instructions before it in its fragment do not.
+# RUN: llvm-nasm -f elf64 frag.asm -o frag.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf64 fragfar.asm -o fragfar.o 2>&1 | FileCheck %s --check-prefix=FRAGFAR --implicit-check-not=error:
+# FRAGFAR: fragfar.asm:5: error: repne prefix is not allowed
+# RUN: not llvm-nasm -f elf32 mixrel.asm -o mixrel.o 2>&1 | FileCheck %s --check-prefix=MIXREL --implicit-check-not=error: --implicit-check-not=warning:
+# MIXREL:      mixrel.asm:4: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# MIXREL-NEXT: mixrel.asm:7: error: repne prefix is not allowed
+
+## O64 and A64 outside 64-bit mode, with NASM's messages; the slot is left
+## clear for the next line.
+# RUN: not llvm-nasm -f bin oa.asm -o oa.bin 2>&1 | FileCheck %s --check-prefix=OA --implicit-check-not=error: --implicit-check-not=warning:
+# OA:      oa.asm:2: error: invalid operands in 32-bit mode
+# OA-NEXT: oa.asm:4: warning: invalid operand size prefix o64, must be o32 [-w+prefix-opsize]
+# OA-NEXT: oa.asm:4: error: invalid operands in 32-bit mode
+# OA-NEXT: oa.asm:5: error: instruction not supported in 32-bit mode
+# OA-NEXT: oa.asm:6: error: instruction not supported in 32-bit mode
+# OA-NEXT: oa.asm:7: error: invalid operand sizes for instruction
+# OA-NEXT: oa.asm:8: error: invalid operands in 32-bit mode
+# OA-NEXT: oa.asm:9: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:9: error: 64-bit addressing is only supported in 64-bit mode
+# OA-NEXT: oa.asm:10: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:10: error: 64-bit addressing is only supported in 64-bit mode
+# OA-NEXT: oa.asm:11: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:11: warning: instruction is not lockable [-w+prefix-lock-error]
+# OA-NEXT: oa.asm:11: error: 64-bit addressing is only supported in 64-bit mode
+# OA-NEXT: oa.asm:14: error: impossible combination of address sizes
+# OA-NEXT: oa.asm:14: error: invalid 16-bit effective address
+
+## The emulation of REPNE Jcc takes O32 and O64 in 64-bit mode quietly.
+# RUN: llvm-nasm -f bin oj64.asm -o oj64.bin 2>&1 | FileCheck %s --check-prefix=OJ64 --implicit-check-not=warning:
+# OJ64: oj64.asm:4: warning: invalid operand size prefix o32, must be o64 [-w+prefix-opsize]
+# RUN: od -An -tx1 -v oj64.bin | FileCheck %s --check-prefix=OJ64BYTES
+# OJ64BYTES:      f2 75 05 e9 0d 00 00 00 f2 48 75 05 e9 04 00 00
+# OJ64BYTES-NEXT: 00 74 02 74 00
+
+## BTC, BTR and BTS take XACQUIRE and XRELEASE with LOCK (Intel SDM), which
+## NASM 3.02 warns about; without LOCK they warn as the others do.
+# RUN: llvm-nasm -f bin hbt.asm -o hbt.bin 2>&1 | FileCheck %s --check-prefix=HBT --implicit-check-not=warning:
+# HBT: hbt.asm:5: warning: xacquire with this instruction requires lock [-w+prefix-hle]
+# RUN: od -An -tx1 -v hbt.bin | FileCheck %s --check-prefix=HBTBYTES
+# HBTBYTES:      f0 f2 48 0f ba 28 01 f0 f3 0f b3 08 f0 66 f2 0f
+# HBTBYTES-NEXT: ba 38 01 f2 48 0f ba 28 01
+
 ## Short and far branches, LOOP and RETF take repne, and so does a JMP that
 ## stays short.
 # RUN: llvm-nasm -f bin ok.asm -o ok.bin 2>&1 | count 0
@@ -480,6 +524,66 @@ global b
 b: ret
 times 125 nop
 repne jmp b
+#--- frag.asm
+bits 64
+section .text
+extern ext, ext2
+global g, b
+x: call ext
+repne jmp g
+dd ext2
+repne jmp g
+mov eax,[rel h]
+repne jmp g
+g: ret
+section .data
+h: dd 0
+#--- fragfar.asm
+bits 64
+section .text
+extern ext
+x: call ext
+repne jmp far2
+times 200 nop
+far2: ret
+#--- mixrel.asm
+bits 32
+x: repne jmp short x
+repne loop x
+xacquire call x
+bnd call x
+repne jz far2
+repne jmp far2
+times 200 nop
+far2: ret
+#--- oa.asm
+bits 32
+o64 nop
+o16 nop
+o64 mov eax,ebx
+o64 push 1
+o64 jecxz x
+o64 jcxz x
+lock o64
+a64 nop
+a64 mov eax,[ebx]
+lock a64
+x:
+bits 16
+a64 mov ax,[ebx]
+#--- oj64.asm
+bits 64
+o32 repne je x
+o64 repne je x
+o32 je x
+o64 je x
+x:
+#--- hbt.asm
+bits 64
+xacquire lock bts qword [rax],1
+xrelease lock btr dword [rax],ecx
+xacquire lock btc word [rax],1
+xacquire bts qword [rax],1
 #--- ok.asm
 bits 32
 y:

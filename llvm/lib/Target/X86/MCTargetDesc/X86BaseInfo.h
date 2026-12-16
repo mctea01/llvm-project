@@ -74,6 +74,9 @@ enum IPREFIXES {
   // NASM A16/A32 on a memory operand without registers in 16- or 32-bit
   // mode: it takes the other addressing form (with IP_HAS_AD_SIZE).
   IP_NASM_OTHER_AD_SIZE = 1U << 17,
+  // XRELEASE written before a MOV store: printed in place of REP. Without
+  // IP_HAS_REPEAT it also emits 0xF3, ahead of every other prefix.
+  IP_HAS_XRELEASE = 1U << 18,
 };
 
 enum OperandType : unsigned {

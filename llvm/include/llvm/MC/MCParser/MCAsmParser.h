@@ -241,6 +241,10 @@ public:
   /// encoder.
   virtual bool takeNasmAddressSizePrefix() { return false; }
 
+  /// NASM: returns true, and clears it, when A64 was written outside 64-bit
+  /// mode for the instruction being parsed.
+  virtual bool takeNasmBadAddr64() { return false; }
+
   /// NASM: returns, and clears, the operand size (16, 32 or 64) set by an
   /// O16/O32/O64 prefix for the instruction being parsed, or 0. The target
   /// adds or removes the operand-size prefix and REX.W to match.

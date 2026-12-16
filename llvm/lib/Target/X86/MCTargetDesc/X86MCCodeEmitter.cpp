@@ -899,6 +899,11 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
                                             const MCSubtargetInfo &STI,
                                             SmallVectorImpl<char> &CB) const {
   uint64_t TSFlags = MCII.get(MI.getOpcode()).TSFlags;
+  // XRELEASE written before the instruction comes first, as it did when it
+  // was emitted on its own.
+  if ((MI.getFlags() & X86::IP_HAS_XRELEASE) &&
+      !(MI.getFlags() & X86::IP_HAS_REPEAT))
+    emitByte(0xF3, CB);
   // Determine where the memory operand starts, if present.
   int MemoryOperand = X86II::getMemoryOperandNo(TSFlags);
   // Emit segment override opcode prefix as needed.
