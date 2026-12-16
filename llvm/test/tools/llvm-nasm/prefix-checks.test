@@ -125,6 +125,9 @@
 # RUN: llvm-nasm -f elf64 addendok.asm -o addendok.o 2>&1 | count 0
 # RUN: not llvm-nasm -f elf32 addendloc.asm -o addendloc.o 2>&1 | FileCheck %s --check-prefix=ADDENDLOC --implicit-check-not=error:
 # ADDENDLOC: addendloc.asm:4: error: repne prefix is not allowed
+# RUN: not llvm-nasm -f elf32 dollar.asm -o dollar.o 2>&1 | FileCheck %s --check-prefix=DOLLAR --implicit-check-not=error:
+# DOLLAR:      dollar.asm:3: error: repne prefix is not allowed
+# DOLLAR-NEXT: dollar.asm:4: error: repne prefix is not allowed
 
 ## O64 and A64 outside 64-bit mode, with NASM's messages; the slot is left
 ## clear for the next line.
@@ -610,6 +613,13 @@ bits 32
 b: ret
 times 200 nop
 repne jmp b+2
+#--- dollar.asm
+bits 32
+times 10 nop
+repne jmp $+200
+repne jmp $$+300
+repne jmp $+2
+times 300 nop
 #--- ok.asm
 bits 32
 y:

@@ -1391,10 +1391,10 @@ bool NasmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
       MCSymbol *Begin = getStreamer().getCurrentSectionOnly()->getBeginSymbol();
       if (!Begin)
         return Error(Loc, "`$$' is not supported in this section");
-      Res = MCSymbolRefExpr::create(Begin, C);
+      Res = MCSymbolRefExpr::create(Begin, C, Loc);
       return false;
     }
-    Res = MCSymbolRefExpr::create(currentLocationSymbol(), C);
+    Res = MCSymbolRefExpr::create(currentLocationSymbol(), C, Loc);
     return false;
   }
   case AsmToken::LParen:
