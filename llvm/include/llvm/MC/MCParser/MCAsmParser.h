@@ -255,6 +255,13 @@ public:
   /// parsed. NASM keeps a BND JMP in its near form.
   virtual bool hasNasmBndPrefix() const { return false; }
 
+  /// NASM: whether a NOBND prefix was written before the instruction.
+  virtual bool hasNasmNoBndPrefix() const { return false; }
+
+  /// NASM: whether DEFAULT BND is in effect, so that branches, calls and
+  /// returns that take BND get the prefix without writing it.
+  virtual bool isNasmDefaultBnd() const { return false; }
+
   /// NASM: build "L Op R" with NASM operator semantics for an operand whose
   /// value is known only after layout (for example the unsigned "/" and "%").
   /// Returns null if this is not a NASM parser.

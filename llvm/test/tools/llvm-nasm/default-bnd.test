@@ -1,0 +1,93 @@
+## DEFAULT BND gives BND to each later near JMP, CALL, Jcc and RET, as an
+## explicit BND prefix would, until DEFAULT NOBND. A JMP that may stay short
+## gets it only if relaxed to the near form; NOBND keeps it off one
+## instruction and, like BND, keeps a JMP near. BND replaces REP and REPE.
+## The bytes and messages match NASM 3.02.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llvm-nasm -f bin %t/default.asm -o %t/default.bin
+# RUN: od -An -tx1 -v %t/default.bin | FileCheck %s
+# CHECK:      f2 e8 d5 00 00 00 eb f8 f2 e9 f2 ff ff ff eb f0
+# CHECK-NEXT: f2 e9 c5 00 00 00 f2 74 e7 f2 0f 84 bb 00 00 00
+# CHECK-NEXT: f2 ff e0 f2 ff 10 f2 c2 08 00 e8 d1 ff ff ff e9
+# CHECK-NEXT: cc ff ff ff ff e0 f2 e8 c4 ff ff ff f2 e8 be ff
+# CHECK-NEXT: ff ff f2 c3 f3 eb b9 f2 e9 8e 00 00 00 e2 b1 e3
+# CHECK-NEXT: af 48 ff 28 cb c7 f8 a5 ff ff ff 90 90 90 90 90
+# CHECK:      90 90 90 90 90 90 90 90 90 90 90 f2 c3 e8 1e ff
+# CHECK-NEXT: ff ff c3 f2 c3
+
+# RUN: llvm-nasm -f bin %t/bits16.asm -o %t/bits16.bin
+# RUN: od -An -tx1 -v %t/bits16.bin | FileCheck %s --check-prefix=B16
+# B16:      f2 e8 fc ff eb fa f2 e9 85 00 f2 75 f3 f2 c3 90
+# B16:      90 90 90 90 90 90 90 90 90 90 90 90 90 90 90 f2
+# B16-NEXT: c3
+
+## NOBND is refused where BND would be, and together with BND.
+# RUN: not llvm-nasm -f bin %t/err.asm -o %t/err.bin 2>&1 | FileCheck %s --check-prefix=ERR
+# ERR:      err.asm:2: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:3: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:4: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:5: error: nobnd prefix is not allowed
+# ERR-NEXT: err.asm:6: error: instruction has conflicting prefixes
+# ERR-NEXT: err.asm:7: error: instruction has conflicting prefixes
+# ERR-NOT:  error
+
+#--- default.asm
+bits 64
+default bnd
+back:
+  call fwd
+  jmp back
+  jmp near back
+  jmp short back
+  jmp far2
+  je back
+  je near far2
+  jmp rax
+  call [rax]
+  ret 8
+  nobnd call back
+  nobnd jmp back
+  nobnd jmp rax
+  bnd call back
+  rep call back
+  repe ret
+  rep jmp back
+  rep jmp far2
+  loop back
+  jrcxz back
+  jmp far [rax]
+  retf
+  xbegin back
+  times 128 nop
+far2:
+fwd:
+  ret
+default nobnd
+  call back
+  ret
+default bnd,rel
+  ret
+#--- bits16.asm
+bits 16
+default bnd
+back:
+  call back
+  jmp back
+  jmp far2
+  jne back
+  ret
+  times 128 nop
+far2:
+  ret
+#--- err.asm
+bits 64
+nobnd
+nobnd nop
+nobnd jmp short x
+nobnd loop x
+bnd nobnd call x
+nobnd bnd call x
+default bnd
+jmp short x
+x: ret

@@ -904,9 +904,12 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
 
   // Emit the repeat opcode prefix as needed.
   unsigned Flags = MI.getFlags();
-  if (TSFlags & X86II::REP || Flags & X86::IP_HAS_REPEAT)
+  // NASM DEFAULT BND on a JMP relaxed to its near form: BND replaces REP.
+  bool NasmBnd =
+      Flags & X86::IP_NASM_BND_IF_NEAR && MI.getOpcode() != X86::JMP_1;
+  if ((TSFlags & X86II::REP || Flags & X86::IP_HAS_REPEAT) && !NasmBnd)
     emitByte(0xF3, CB);
-  if (Flags & X86::IP_HAS_REPEAT_NE)
+  if (Flags & X86::IP_HAS_REPEAT_NE || NasmBnd)
     emitByte(0xF2, CB);
 
   // Emit the address size opcode prefix as needed.
