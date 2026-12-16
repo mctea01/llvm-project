@@ -67,9 +67,6 @@ enum IPREFIXES {
   // NASM DEFAULT BND on a relaxable JMP: emit 0xF2 only if the JMP ends up
   // in its near form.
   IP_NASM_BND_IF_NEAR = 1U << 14,
-  // NASM assembly output: print pseudo prefixes such as {disp32} before
-  // LOCK and REP, the only order that assembles back.
-  IP_NASM_PSEUDO_FIRST = 1U << 15,
 };
 
 enum OperandType : unsigned {

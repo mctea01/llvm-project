@@ -391,35 +391,17 @@ void X86InstPrinterCommon::printOptionalSegReg(const MCInst *MI, unsigned OpNo,
   }
 }
 
-static void printLockRep(uint64_t TSFlags, unsigned Flags, raw_ostream &O) {
-  if ((TSFlags & X86II::LOCK) || (Flags & X86::IP_HAS_LOCK))
-    O << "\tlock\t";
-
-  if ((TSFlags & X86II::NOTRACK) || (Flags & X86::IP_HAS_NOTRACK))
-    O << "\tnotrack\t";
-
-  if (Flags & X86::IP_HAS_REPEAT_NE)
-    O << "\trepne\t";
-  else if (Flags & X86::IP_HAS_REPEAT)
-    O << "\trep\t";
-}
-
 void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
                                           const MCSubtargetInfo &STI) {
   const MCInstrDesc &Desc = MII.get(MI->getOpcode());
   uint64_t TSFlags = Desc.TSFlags;
   unsigned Flags = MI->getFlags();
 
-  // NASM assembly output puts pseudo prefixes first, so that the text
-  // assembles back; other output keeps LOCK and REP first.
-  bool PseudoFirst = Flags & X86::IP_NASM_PSEUDO_FIRST;
-  if (!PseudoFirst)
-    printLockRep(TSFlags, Flags, O);
-
+  // Pseudo prefixes come first: the parser takes them only at the start
+  // of the statement, before LOCK or REP.
   if (TSFlags & X86II::EVEX_NF && !X86::isCFCMOVCC(MI->getOpcode()))
     O << "\t{nf}";
 
-  // These all require a pseudo prefix
   if ((Flags & X86::IP_USE_VEX) ||
       (TSFlags & X86II::ExplicitOpPrefixMask) == X86II::ExplicitVEXPrefix)
     O << "\t{vex}";
@@ -436,8 +418,16 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
   else if (Flags & X86::IP_USE_DISP32)
     O << "\t{disp32}";
 
-  if (PseudoFirst)
-    printLockRep(TSFlags, Flags, O);
+  if ((TSFlags & X86II::LOCK) || (Flags & X86::IP_HAS_LOCK))
+    O << "\tlock\t";
+
+  if ((TSFlags & X86II::NOTRACK) || (Flags & X86::IP_HAS_NOTRACK))
+    O << "\tnotrack\t";
+
+  if (Flags & X86::IP_HAS_REPEAT_NE)
+    O << "\trepne\t";
+  else if (Flags & X86::IP_HAS_REPEAT)
+    O << "\trep\t";
 
   // Determine where the memory operand starts, if present
   int MemoryOperand = X86II::getMemoryOperandNo(TSFlags);
