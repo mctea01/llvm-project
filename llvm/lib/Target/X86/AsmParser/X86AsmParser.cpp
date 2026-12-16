@@ -6109,8 +6109,9 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
     if (Want66 && !Has66)
       Pre.push_back(0x66);
     if (!Asm) {
-      // Assembly output: print LOCK and REP as the instruction's prefixes.
-      unsigned Flags = Inst.getFlags();
+      // Assembly output: print LOCK and REP as the instruction's prefixes,
+      // after any pseudo prefix.
+      unsigned Flags = Inst.getFlags() | X86::IP_NASM_PSEUDO_FIRST;
       llvm::erase_if(Pre, [&](uint8_t B) {
         unsigned F = B == 0xf0   ? X86::IP_HAS_LOCK
                      : B == 0xf3 ? X86::IP_HAS_REPEAT
