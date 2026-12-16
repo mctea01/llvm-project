@@ -66,6 +66,19 @@
 # CONF-NEXT: conflict.asm:8: error: instruction has conflicting prefixes
 # CONF-NOT:  error
 
+## Assembly output cannot express BND on only the near form of a JMP that
+## may be relaxed, so llvm-mc rejects it there. Other forms still print.
+# RUN: not llvm-mc --nasm -triple=x86_64 %t/text.asm 2>%t/text.err | FileCheck %s --check-prefix=TEXT
+# RUN: FileCheck %s --check-prefix=TEXTERR < %t/text.err
+# TEXTERR:     text.asm:3:1: error: instruction is only supported in object output
+# TEXTERR:     text.asm:4:1: error: instruction is only supported in object output
+# TEXTERR-NOT: error
+# TEXT:      jmp x
+# TEXT-NEXT: jmp x
+# TEXT-NEXT: repne jmp x
+# TEXT-NEXT: repne callq x
+# TEXT:      repne retq
+
 #--- default.asm
 bits 64
 default bnd
@@ -176,3 +189,14 @@ f:
 section .text.other progbits alloc exec
 other:
   ret
+
+#--- text.asm
+default bnd
+extern ext
+jmp ext
+jmp x
+jmp short x
+nobnd jmp x
+xacquire jmp x
+call x
+x: ret

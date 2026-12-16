@@ -5946,6 +5946,13 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
         llvm::erase(Pre, 0xf3);
         Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
       }
+      // Assembly output cannot say "BND only if near", so the JMP would
+      // lose the prefix in one of its forms.
+      if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
+          !Out.getAssemblerPtr()) {
+        Error(Inst.getLoc(), "instruction is only supported in object output");
+        return;
+      }
     }
     if (AddBnd) {
       llvm::erase(Pre, 0xf3);
