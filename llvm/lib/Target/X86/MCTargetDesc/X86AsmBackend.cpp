@@ -693,10 +693,27 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   maybeAddReloc(F, Fixup, Target, Value, IsResolved);
 
   // NASM: REPNE is refused on a near JMP, so a relaxable JMP written with it
-  // is an error once it has been relaxed.
+  // is an error once it has been relaxed. NASM resolves a jump to a symbol
+  // of the same section itself, so the JMP is short there whenever the
+  // target is in reach, also where it is relaxed here only to take a
+  // relocation (a global symbol in ELF).
   if (F.getKind() == MCFragment::FT_Relaxable && F.getOpcode() != X86::JMP_1) {
     unsigned Flags = F.getInst().getFlags();
-    if (Flags & (X86::IP_NASM_REPNE_IF_NEAR | X86::IP_NASM_REPNZ_IF_NEAR))
+    const MCSymbol *Sym = Target.getAddSym();
+    bool InReach = false;
+    if (!IsResolved && Sym && !Target.getSubSym() && !Target.getSpecifier() &&
+        Sym->isInSection() && !Sym->isVariable() &&
+        &Sym->getSection() == F.getParent()) {
+      // The displacement of the near form, and that of the short form, which
+      // is 3 bytes shorter: a backward target is that much further.
+      int64_t Disp = int64_t(Asm->getSymbolOffset(*Sym)) +
+                     Target.getConstant() -
+                     int64_t(Asm->getFragmentOffset(F) + Fixup.getOffset());
+      int64_t Short = Disp >= 0 ? Disp : Disp + 3;
+      InReach = Short >= -128 && Short <= 127;
+    }
+    if (!InReach &&
+        (Flags & (X86::IP_NASM_REPNE_IF_NEAR | X86::IP_NASM_REPNZ_IF_NEAR)))
       getContext().reportError(
           Fixup.getLoc(),
           Twine(Flags & X86::IP_NASM_REPNZ_IF_NEAR ? "repnz" : "repne") +

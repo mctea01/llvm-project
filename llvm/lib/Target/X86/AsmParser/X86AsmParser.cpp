@@ -6049,15 +6049,24 @@ void X86AsmParser::checkNasmLockAndHle(MCInst &Inst, OperandVector &Operands,
     case X86::MOV32o16a:
       NewOpc = X86::MOV32mr, Reg = X86::EAX;
       break;
+    case X86::MOV64o32a:
+      NewOpc = X86::MOV64mr, Reg = X86::RAX;
+      break;
     }
+    // An address size other than the mode's takes the address-size prefix.
     bool Ad16 =
         Opc == X86::MOV8o16a || Opc == X86::MOV16o16a || Opc == X86::MOV32o16a;
-    if (NewOpc && Mode != 64 && Ad16 == (Mode == 16)) {
+    bool OtherAdSize = Mode == 64 || Ad16 != (Mode == 16);
+    if (NewOpc) {
       MCOperand Disp = Inst.getOperand(0), Seg = Inst.getOperand(1);
       MCInst New;
       New.setOpcode(NewOpc);
       New.setLoc(Inst.getLoc());
-      New.setFlags(Inst.getFlags());
+      if (OtherAdSize)
+        New.setFlags(Inst.getFlags() | X86::IP_HAS_AD_SIZE |
+                     X86::IP_NASM_OTHER_AD_SIZE);
+      else
+        New.setFlags(Inst.getFlags());
       New.addOperand(MCOperand::createReg(0));
       New.addOperand(MCOperand::createImm(1));
       New.addOperand(MCOperand::createReg(0));
@@ -6105,6 +6114,12 @@ void X86AsmParser::checkNasmLockAndHle(MCInst &Inst, OperandVector &Operands,
   case X86::MOV16mi:
   case X86::MOV32mi:
   case X86::MOV64mi32:
+  // A store to a 64-bit direct address keeps the moffs form; it takes
+  // XRELEASE too.
+  case X86::MOV8o64a:
+  case X86::MOV16o64a:
+  case X86::MOV32o64a:
+  case X86::MOV64o64a:
     Kind = HleRelease;
     break;
   default:

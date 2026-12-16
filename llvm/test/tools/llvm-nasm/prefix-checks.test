@@ -46,6 +46,20 @@
 # HLEBYTES-NEXT: d0 f0 87 18 f0 89 18 f0 83 c0 01 f0 0f ba 28 01
 # HLEBYTES-NEXT: f0 f2 87 18 f0 8b 00 f0 f3
 
+## With xacquire/xrelease, a store to a direct address takes the ModRM form
+## in every mode and address size, also with A16/A32.
+# RUN: llvm-nasm -f bin hlead.asm -o hlead.bin 2>&1 | FileCheck %s --check-prefix=HLEAD --implicit-check-not=warning:
+# HLEAD:      hlead.asm:5: warning: xrelease invalid with this instruction [-w+prefix-hle]
+# HLEAD-NEXT: hlead.asm:6: warning: xacquire invalid with this instruction [-w+prefix-hle]
+# RUN: od -An -tx1 -v hlead.bin | FileCheck %s --check-prefix=HLEADBYTES
+# HLEADBYTES:      67 f3 89 06 10 00 67 f3 88 06 10 00 67 66 f3 89
+# HLEADBYTES-NEXT: 06 10 00 67 66 f3 a1 10 00 67 f2 89 06 10 00 64
+# HLEADBYTES-NEXT: 67 f3 89 06 10 00 f3 89 05 10 00 00 00 67 66 f3
+# HLEADBYTES-NEXT: 89 05 10 00 00 00 67 f3 89 05 10 00 00 00 26 67
+# HLEADBYTES-NEXT: f3 88 05 78 56 34 12 f3 89 06 10 00 67 f3 89 04
+# HLEADBYTES-NEXT: 25 10 00 00 00 67 f3 88 04 25 10 00 00 00 67 f3
+# HLEADBYTES-NEXT: 48 89 04 25 10 00 00 00 f3 89 04 25 10 00 00 00
+
 ## The same in 16-bit and 64-bit code.
 # RUN: llvm-nasm -f bin w16.asm -o w16.bin 2>&1 | FileCheck %s --check-prefix=W16 --implicit-check-not=warning:
 # W16:      w16.asm:2: warning: instruction has redundant prefixes [-w+other]
@@ -81,6 +95,13 @@
 # RUN: not llvm-nasm -f elf64 ext.asm -o ext.o 2>&1 | FileCheck %s --check-prefix=EXT --implicit-check-not=error:
 # EXT:      ext.asm:3: error: repne prefix is not allowed
 # EXT-NEXT: ext.asm:4: error: repnz prefix is not allowed
+
+## A JMP to a global symbol of the same section is relaxed here for its
+## relocation, but NASM resolves it and keeps it short when the target is
+## in reach, so it takes repne. Out of reach, it is an error.
+# RUN: llvm-nasm -f elf64 glob.asm -o glob.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf64 globfar.asm -o globfar.o 2>&1 | FileCheck %s --check-prefix=GLOBFAR --implicit-check-not=error:
+# GLOBFAR: globfar.asm:6: error: repnz prefix is not allowed
 
 ## Short and far branches, LOOP and RETF take repne, and so does a JMP that
 ## stays short.
@@ -153,6 +174,26 @@ xacquire lock xchg [eax],ebx
 lock mov eax,[eax]
 lock
 xrelease
+#--- hlead.asm
+bits 32
+xrelease a16 mov [0x10],eax
+xrelease a16 mov [0x10],al
+xrelease a16 mov [0x10],ax
+xrelease a16 mov ax,[0x10]
+xacquire a16 mov [0x10],eax
+xrelease a16 mov [fs:0x10],eax
+xrelease mov [0x10],eax
+bits 16
+xrelease a32 mov [0x10],eax
+xrelease a32 mov [0x10],ax
+xrelease a32 mov [es:0x12345678],al
+xrelease mov [0x10],ax
+bits 64
+default abs
+xrelease a32 mov [0x10],eax
+xrelease a32 mov [0x10],al
+xrelease a32 mov [0x10],rax
+xrelease mov [0x10],eax
 #--- w16.asm
 bits 16
 lock lock inc word [bx]
@@ -199,6 +240,22 @@ repne jmp e
 repnz jmp o
 section .other
 o:
+#--- glob.asm
+bits 64
+section .text
+global g, b
+b: ret
+times 124 nop
+repnz jmp b
+x: repne jmp g
+g: ret
+#--- globfar.asm
+bits 64
+section .text
+global b
+b: ret
+times 125 nop
+repnz jmp b
 #--- ok.asm
 bits 32
 y:

@@ -707,7 +707,12 @@ void X86MCCodeEmitter::emitMemModRMByte(
 
   // 16-bit addressing forms of the ModR/M byte have a different encoding for
   // the R/M field and are far more limited in which registers can be used.
-  if (IsAdSize16 || X86_MC::is16BitMemOperand(MI, Op, STI)) {
+  // NASM's A16/A32 on a memory operand without registers gives it the other
+  // addressing form of 16- and 32-bit modes.
+  bool OtherAdSize = !STI.hasFeature(X86::Is64Bit) && !BaseReg &&
+                     !IndexReg.getReg() &&
+                     (MI.getFlags() & X86::IP_NASM_OTHER_AD_SIZE);
+  if (IsAdSize16 || X86_MC::is16BitMemOperand(MI, Op, STI) != OtherAdSize) {
     if (BaseReg) {
       // For 32-bit addressing, the row and column values in Table 2-2 are
       // basically the same. It's AX/CX/DX/BX/SP/BP/SI/DI in that order, with

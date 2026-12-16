@@ -71,6 +71,9 @@ enum IPREFIXES {
   // JMP ends up in its near form, which does not take the prefix.
   IP_NASM_REPNE_IF_NEAR = 1U << 15,
   IP_NASM_REPNZ_IF_NEAR = 1U << 16,
+  // NASM A16/A32 on a memory operand without registers in 16- or 32-bit
+  // mode: it takes the other addressing form (with IP_HAS_AD_SIZE).
+  IP_NASM_OTHER_AD_SIZE = 1U << 17,
 };
 
 enum OperandType : unsigned {
