@@ -1865,8 +1865,8 @@ bool NasmParser::parseInstructionStatement() {
         PendingPrefixBytes.clear();
         PendingBnd = false;
         PendingNoBnd = false;
-        Error(IDLoc, No ? "nobnd prefix is not allowed"
-                        : "bnd prefix is not allowed");
+        Error(IDLoc,
+              No ? "nobnd prefix is not allowed" : "bnd prefix is not allowed");
         Lex();
         return false;
       }
