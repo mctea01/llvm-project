@@ -103,6 +103,10 @@
 # RUN: llvm-nasm -f elf64 glob.asm -o glob.o 2>&1 | count 0
 # RUN: not llvm-nasm -f elf64 globfar.asm -o globfar.o 2>&1 | FileCheck %s --check-prefix=GLOBFAR --implicit-check-not=error:
 # GLOBFAR: globfar.asm:6: error: repnz prefix is not allowed
+## In 16-bit code the near form is only 1 byte longer than the short one.
+# RUN: llvm-nasm -f elf32 glob16.asm -o glob16.o 2>&1 | count 0
+# RUN: not llvm-nasm -f elf32 glob16far.asm -o glob16far.o 2>&1 | FileCheck %s --check-prefix=GLOB16FAR --implicit-check-not=error:
+# GLOB16FAR: glob16far.asm:6: error: repne prefix is not allowed
 
 ## Short and far branches, LOOP and RETF take repne, and so does a JMP that
 ## stays short.
@@ -462,6 +466,20 @@ global b
 b: ret
 times 125 nop
 repnz jmp b
+#--- glob16.asm
+bits 16
+section .text
+global b
+b: ret
+times 124 nop
+repne jmp b
+#--- glob16far.asm
+bits 16
+section .text
+global b
+b: ret
+times 125 nop
+repne jmp b
 #--- ok.asm
 bits 32
 y:

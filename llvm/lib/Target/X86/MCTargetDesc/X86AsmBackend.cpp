@@ -705,11 +705,13 @@ void X86AsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
         Sym->isInSection() && !Sym->isVariable() &&
         &Sym->getSection() == F.getParent()) {
       // The displacement of the near form, and that of the short form, which
-      // is 3 bytes shorter: a backward target is that much further.
+      // is shorter by the size of rel16/rel32 less one byte: a backward
+      // target is that much further.
       int64_t Disp = int64_t(Asm->getSymbolOffset(*Sym)) +
                      Target.getConstant() -
                      int64_t(Asm->getFragmentOffset(F) + Fixup.getOffset());
-      int64_t Short = Disp >= 0 ? Disp : Disp + 3;
+      int64_t Grow = int64_t(getFixupKindSize(Fixup.getKind())) - 1;
+      int64_t Short = Disp >= 0 ? Disp : Disp + Grow;
       InReach = Short >= -128 && Short <= 127;
     }
     if (!InReach &&
