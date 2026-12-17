@@ -77,6 +77,18 @@ enum IPREFIXES {
   // XRELEASE written before a MOV store: printed in place of REP. Without
   // IP_HAS_REPEAT it also emits 0xF3, ahead of every other prefix.
   IP_HAS_XRELEASE = 1U << 18,
+  // A relaxable JMP or Jcc with the operand size that is not the mode's
+  // (data16 in 32-bit mode, data32 in 16-bit mode): it gets 0x66, and its
+  // near form takes a displacement of that size.
+  IP_BRANCH_OTHER_OP_SIZE = 1U << 19,
+  // NASM: the legacy prefixes go in NASM's order (segment, 0x67, LOCK, 0x66,
+  // REP); IP_HAS_OP_SIZE adds a 0x66 the instruction does not need.
+  IP_NASM_PREFIX_ORDER = 1U << 20,
+  // GNU as syntax: the legacy prefixes written on the line go in GNU as's
+  // order (segment, 0x67, 0x66, REP, LOCK; XRELEASE still comes first, as
+  // upstream puts it and llvm-objdump reads it); IP_HAS_OP_SIZE adds
+  // a 0x66 the instruction does not need.
+  IP_GAS_PREFIX_ORDER = 1U << 21,
 };
 
 enum OperandType : unsigned {

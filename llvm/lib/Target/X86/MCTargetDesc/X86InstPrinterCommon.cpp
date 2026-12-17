@@ -397,6 +397,45 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
   uint64_t TSFlags = Desc.TSFlags;
   unsigned Flags = MI->getFlags();
 
+  // A branch of the other operand size. DATA16 is a statement of its own,
+  // written ahead of the pseudo prefixes; DATA32 takes the next mnemonic into
+  // its statement, so it comes last.
+  bool OtherSize = Flags & X86::IP_BRANCH_OTHER_OP_SIZE;
+  bool In16 = STI.hasFeature(X86::Is16Bit);
+  if (OtherSize && !In16)
+    O << "\tdata16\t";
+
+  // XRELEASE with DATA16 (see IP_GAS_PREFIX_ORDER) comes first, so that the
+  // DATA16 after it reads back as going with the instruction.
+  bool GasOpSize =
+      Flags & X86::IP_GAS_PREFIX_ORDER && Flags & X86::IP_HAS_OP_SIZE && !In16;
+  bool XReleaseFirst = GasOpSize && Flags & X86::IP_HAS_XRELEASE &&
+                       !(Flags & X86::IP_HAS_REPEAT_NE);
+  if (XReleaseFirst)
+    O << "\txrelease\t";
+
+  // Determine where the memory operand starts, if present
+  int MemoryOperand = X86II::getMemoryOperandNo(TSFlags);
+  if (MemoryOperand != -1)
+    MemoryOperand += X86II::getOperandBias(Desc);
+
+  // Address-Size override prefix, a statement of its own as well, so that
+  // the prefixes after it stay with the instruction. A moffs operand of the
+  // other address size has it too: the instruction is written the same
+  // either way.
+  bool NeedsAdSize =
+      X86_MC::needsAddressSizeOverride(*MI, STI, MemoryOperand, TSFlags);
+  if ((Flags & X86::IP_HAS_AD_SIZE && !NeedsAdSize) ||
+      ((TSFlags & X86II::FormMask) == X86II::RawFrmMemOffs && NeedsAdSize)) {
+    if (STI.hasFeature(X86::Is16Bit) || STI.hasFeature(X86::Is64Bit))
+      O << "\taddr32\t";
+    else if (STI.hasFeature(X86::Is32Bit))
+      O << "\taddr16\t";
+  }
+  // DATA16 written with ADDR16 (see IP_GAS_PREFIX_ORDER), after it.
+  if (GasOpSize)
+    O << "\tdata16\t";
+
   // Pseudo prefixes come first: the parser takes them only at the start
   // of the statement, before LOCK or REP.
   if (TSFlags & X86II::EVEX_NF && !X86::isCFCMOVCC(MI->getOpcode()))
@@ -413,9 +452,12 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
            (TSFlags & X86II::ExplicitOpPrefixMask) == X86II::ExplicitEVEXPrefix)
     O << "\t{evex}";
 
+  // The near form of a branch of the other operand size.
+  unsigned Opc = MI->getOpcode();
+  bool OtherSizeNear = OtherSize && Opc != X86::JMP_1 && Opc != X86::JCC_1;
   if (Flags & X86::IP_USE_DISP8)
     O << "\t{disp8}";
-  else if (Flags & X86::IP_USE_DISP32)
+  else if (Flags & X86::IP_USE_DISP32 || OtherSizeNear)
     O << "\t{disp32}";
 
   if ((TSFlags & X86II::LOCK) || (Flags & X86::IP_HAS_LOCK))
@@ -426,24 +468,13 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
 
   if (Flags & X86::IP_HAS_REPEAT_NE)
     O << "\trepne\t";
-  else if (Flags & X86::IP_HAS_XRELEASE)
+  else if (Flags & X86::IP_HAS_XRELEASE && !XReleaseFirst)
     O << "\txrelease\t";
   else if (Flags & X86::IP_HAS_REPEAT)
     O << "\trep\t";
 
-  // Determine where the memory operand starts, if present
-  int MemoryOperand = X86II::getMemoryOperandNo(TSFlags);
-  if (MemoryOperand != -1)
-    MemoryOperand += X86II::getOperandBias(Desc);
-
-  // Address-Size override prefix
-  if (Flags & X86::IP_HAS_AD_SIZE &&
-      !X86_MC::needsAddressSizeOverride(*MI, STI, MemoryOperand, TSFlags)) {
-    if (STI.hasFeature(X86::Is16Bit) || STI.hasFeature(X86::Is64Bit))
-      O << "\taddr32\t";
-    else if (STI.hasFeature(X86::Is32Bit))
-      O << "\taddr16\t";
-  }
+  if (OtherSize && In16)
+    O << "\tdata32\t";
 }
 
 void X86InstPrinterCommon::printVKPair(const MCInst *MI, unsigned OpNo,

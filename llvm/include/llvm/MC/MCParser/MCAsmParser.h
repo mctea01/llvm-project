@@ -245,6 +245,14 @@ public:
   /// mode for the instruction being parsed.
   virtual bool takeNasmBadAddr64() { return false; }
 
+  /// NASM: returns true, and clears it, when A16 was written in 64-bit mode
+  /// for the instruction being parsed.
+  virtual bool takeNasmBadAddr16() { return false; }
+
+  /// NASM: the address size (16, 32 or 64) of an A16/A32/A64 prefix written
+  /// for the instruction being parsed, or 0.
+  virtual unsigned getNasmAddrPrefixSize() const { return 0; }
+
   /// NASM: returns, and clears, the operand size (16, 32 or 64) set by an
   /// O16/O32/O64 prefix for the instruction being parsed, or 0. The target
   /// adds or removes the operand-size prefix and REX.W to match.

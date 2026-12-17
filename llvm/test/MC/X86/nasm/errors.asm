@@ -19,8 +19,6 @@ section .text
   do 1
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: integer supplied as 128-bit data
 bits 32
-  a16 mov ecx, [0x1234]
-; CHECK-DAG: errors.asm:[[#@LINE-1]]:{{[0-9]+}}: error: an address size override on a memory operand without registers is only supported for moffs forms
 %error custom message
 ; CHECK-DAG: errors.asm:[[#@LINE-1]]:1: error: custom message
 + 1

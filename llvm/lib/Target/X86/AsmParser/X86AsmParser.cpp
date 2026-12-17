@@ -157,8 +157,18 @@ class X86AsmParser : public MCTargetAsmParser {
   // RETW, and the last size keyword on an operand: each 0 when absent. They
   // decide NASM's "invalid operand size prefix" warning.
   unsigned NasmPrefixOpSize = 0;
-  // O64 and A64 written outside 64-bit mode.
-  bool NasmBadO64 = false, NasmBadA64 = false;
+  // O64 and A64 written outside 64-bit mode, A16 in 64-bit mode.
+  bool NasmBadO64 = false, NasmBadA64 = false, NasmBadA16 = false;
+  // NASM: no address size suits a memory operand and the prefix written;
+  // "impossible combination of address sizes" has been reported.
+  bool NasmAddrImpossible = false;
+  // NASM: a register-less memory operand written with a displacement size
+  // its address size ignores; warned of unless a moffs form takes it.
+  SMLoc NasmDispSizeLoc;
+  bool NasmDispSizeMoffs = false;
+  // NASM: the registers of a memory reference are being parsed, where
+  // 64-bit ones are checked with the address size.
+  bool InNasmEA = false;
   unsigned NasmMnemonicSize = 0;
   unsigned NasmKeywordSize = 0;
   std::string NasmWrittenMnemonic;
@@ -178,13 +188,125 @@ class X86AsmParser : public MCTargetAsmParser {
   bool HeldGasXRelease = false;
   // NASM: XRELEASE was the REP-group prefix written.
   bool NasmXRelease = false;
+  // NASM: LOCK is written on an instruction GNU as does not take it on.
+  bool NasmLockNotLockable = false;
+  // NASM: the instruction failed to match after all; nothing else about it
+  // is reported.
+  bool NasmNoMatch = false;
+  // GNU as syntax: DATA16 written before the instruction on its line, held
+  // back the same way: a relaxable branch takes it as its operand size.
+  bool PendingGasData16 = false, HeldGasData16 = false;
+  // GNU as syntax: ADDR16 or ADDR32 written before the instruction on its
+  // line, held back too: a MOV with a moffs operand takes it as its address
+  // size, which decides the size of the offset.
+  bool PendingGasAddr = false, HeldGasAddr = false;
+  // GNU as syntax: XACQUIRE written before the instruction on its line, held
+  // back the same way, so that ADDR16 or ADDR32 after it still reaches the
+  // instruction. It is emitted as a statement of its own before it.
+  bool PendingGasXAcquire = false, HeldGasXAcquire = false;
+  // The held prefixes, in the order written.
+  SmallVector<bool *, 4> HeldGasOrder;
+  void holdGasPrefix(bool &Held) {
+    Held = true;
+    HeldGasOrder.push_back(&Held);
+  }
   void flushHeldGasXRelease(MCStreamer &Out) {
-    if (!HeldGasXRelease)
+    // The prefixes the instruction did not take, in the order written, as
+    // when each was emitted on its own.
+    SmallVector<bool *, 4> Order;
+    std::swap(Order, HeldGasOrder);
+    for (bool *Held : Order) {
+      if (!*Held)
+        continue;
+      *Held = false;
+      MCInst P;
+      P.setOpcode(Held == &HeldGasData16 ? X86::DATA16_PREFIX
+                  : Held == &HeldGasAddr ? (is32BitMode() ? X86::ADDR16_PREFIX
+                                                          : X86::ADDR32_PREFIX)
+                  : Held == &HeldGasXAcquire ? X86::XACQUIRE_PREFIX
+                                             : X86::XRELEASE_PREFIX);
+      Out.emitInstruction(P, getSTI());
+    }
+  }
+  // A MOV with a moffs operand of the mode's address size: the same MOV with
+  // the other address size (16 and 32 bits in 32-bit mode, 32 and 16 bits
+  // in 16-bit mode, 32 and 64 bits in 64-bit mode). Returns false for any
+  // other instruction.
+  bool setMoffsOtherAddrSize(MCInst &Inst) {
+    static const unsigned Moffs[][3] = {
+        {X86::MOV8o16a, X86::MOV8o32a, X86::MOV8o64a},
+        {X86::MOV16o16a, X86::MOV16o32a, X86::MOV16o64a},
+        {X86::MOV32o16a, X86::MOV32o32a, X86::MOV32o64a},
+        {0, X86::MOV64o32a, X86::MOV64o64a},
+        {X86::MOV8ao16, X86::MOV8ao32, X86::MOV8ao64},
+        {X86::MOV16ao16, X86::MOV16ao32, X86::MOV16ao64},
+        {X86::MOV32ao16, X86::MOV32ao32, X86::MOV32ao64},
+        {0, X86::MOV64ao32, X86::MOV64ao64}};
+    unsigned From = is16BitMode() ? 0 : is32BitMode() ? 1 : 2;
+    unsigned To = From == 1 ? 0 : 1;
+    for (const auto &Row : Moffs) {
+      if (Row[From] == Inst.getOpcode() && Row[To]) {
+        Inst.setOpcode(Row[To]);
+        return true;
+      }
+    }
+    return false;
+  }
+  // An instruction whose ModRM memory operand has no registers, outside
+  // 64-bit mode: the operand takes the other address size's displacement
+  // (disp16 after 0x67 in 32-bit mode, disp32 in 16-bit mode). Returns
+  // false for any other instruction.
+  // NASM: the displacement size of a register-less operand is ignored,
+  // except by a moffs form (which NASM takes only when the displacement
+  // size is the address size).
+  void warnNasmDispSize(const MCInst &Inst) {
+    if (!NasmDispSizeLoc.isValid())
       return;
-    HeldGasXRelease = false;
-    MCInst P;
-    P.setOpcode(X86::XRELEASE_PREFIX);
-    Out.emitInstruction(P, getSTI());
+    SMLoc L = NasmDispSizeLoc;
+    NasmDispSizeLoc = SMLoc();
+    if (!NasmDispSizeMoffs || (MII.get(Inst.getOpcode()).TSFlags &
+                               X86II::FormMask) != X86II::RawFrmMemOffs)
+      Warning(L, "displacement size ignored on absolute address");
+  }
+  bool setModRMOtherAddrSize(MCInst &Inst) {
+    if (is64BitMode())
+      return false;
+    const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+    int MemOp = X86II::getMemoryOperandNo(Desc.TSFlags);
+    if (MemOp < 0)
+      return false;
+    MemOp += X86II::getOperandBias(Desc);
+    if (Inst.getOperand(MemOp + X86::AddrBaseReg).getReg() ||
+        Inst.getOperand(MemOp + X86::AddrIndexReg).getReg())
+      return false;
+    Inst.setFlags(Inst.getFlags() | X86::IP_HAS_AD_SIZE |
+                  X86::IP_NASM_OTHER_AD_SIZE);
+    return true;
+  }
+  // A JMP or Jcc given the operand size that is not the mode's (outside
+  // 64-bit mode): the relaxable form keeps it, the near form takes that
+  // size's displacement. Returns false for any other instruction.
+  bool setBranchOtherOpSize(MCInst &Inst) {
+    if (is64BitMode())
+      return false;
+    bool In16 = is16BitMode();
+    switch (Inst.getOpcode()) {
+    case X86::JMP_1:
+    case X86::JCC_1:
+      break;
+    case X86::JMP_2:
+    case X86::JMP_4:
+      Inst.setOpcode(In16 ? X86::JMP_4 : X86::JMP_2);
+      break;
+    case X86::JCC_2:
+    case X86::JCC_4:
+      Inst.setOpcode(In16 ? X86::JCC_4 : X86::JCC_2);
+      break;
+    default:
+      return false;
+    }
+    Inst.setFlags(Inst.getFlags() | X86::IP_BRANCH_OTHER_OP_SIZE);
+    return true;
   }
   // NASM "mov sreg, reg": the size of the register written, or 0.
   unsigned NasmMovSregSize = 0;
@@ -1329,6 +1451,7 @@ private:
   unsigned getMasmCodeSize() const override {
     return is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
   }
+  uint16_t getNasmSymSpecifier() const override { return X86::S_NASM_SYM; }
   bool UsedMasm16BitCode = false;
   bool usedMasm16BitCode() const override { return UsedMasm16BitCode; }
   void setMasmCodeSize(unsigned Bits) override {
@@ -1363,6 +1486,8 @@ private:
   };
   bool parseNasmAddressTerm(bool Negate, SmallVectorImpl<NasmEARegister> &Regs,
                             const MCExpr *&Disp, SMLoc &End);
+  bool checkNasmAddressSize(MCRegister Base, MCRegister Index,
+                            unsigned DispSize, SMLoc Loc);
   bool parseNasmAddressSum(SmallVectorImpl<NasmEARegister> &Regs,
                            const MCExpr *&Disp, SMLoc &End);
   bool isNasmRegisterGroup();
@@ -1460,6 +1585,17 @@ private:
                            unsigned OpSize) const;
   bool emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
                         SmallVectorImpl<uint8_t> &Pre, unsigned OpSize);
+  bool nasmPrefixFlags(const MCInst &Inst, ArrayRef<uint8_t> Pre, bool Has66,
+                       unsigned &F, SmallVectorImpl<uint8_t> &Segs);
+  bool emitNasmPrefixedText(
+      MCInst &Inst, MCStreamer &Out, SmallVectorImpl<uint8_t> &Pre, bool Relax,
+      bool Has66, bool Want66, bool HasW, bool WantW,
+      function_ref<void(SmallVectorImpl<uint8_t> &)> SeparatePrefixes);
+  int64_t mergeNasmPrefixes(const MCInst &Inst, ArrayRef<uint8_t> Pre,
+                            const SmallVectorImpl<char> &Code, bool Has66,
+                            bool Want66, bool HasW, bool WantW, bool DropRep,
+                            SmallVectorImpl<uint8_t> &P,
+                            SmallVectorImpl<char> &Rest);
   std::unique_ptr<MCCodeEmitter> FPEmitter;
   MCCodeEmitter *getEmitter();
   bool needsVEX3(const MCInst &Inst);
@@ -1689,7 +1825,10 @@ bool X86AsmParser::MatchRegisterByName(MCRegister &RegNo, StringRef RegName,
   // NASM gives CR8 to CR15 outside 64-bit mode with LOCK in place of REX.R.
   bool NasmLockCR = getParser().checksNasmPrefixUse() && RegNo >= X86::CR8 &&
                     RegNo <= X86::CR15;
-  if (!is64BitMode() && !NasmLockCR) {
+  // In a NASM memory reference they give an invalid effective address.
+  bool NasmEA64 = InNasmEA && getParser().checksNasmPrefixUse() &&
+                  getX86MCRegisterClass(X86::GR64RegClassID).contains(RegNo);
+  if (!is64BitMode() && !NasmLockCR && !NasmEA64) {
     // FIXME: This should be done using Requires<Not64BitMode> and
     // Requires<In64BitMode> so "eiz" usage in 64-bit instructions can be also
     // checked.
@@ -3466,6 +3605,72 @@ bool X86AsmParser::parseNasmAddressTerm(bool Negate,
 }
 
 // Parse "term +/- term ..." of an effective address.
+// NASM: the address size that the registers of a memory reference, its
+// displacement size and an A16/A32/A64 prefix allow, as NASM 3.02 works it
+// out. When none does, "impossible combination of address sizes" is
+// reported and the reference is checked at the mode's address size, where
+// it may be an invalid effective address. True on that error.
+bool X86AsmParser::checkNasmAddressSize(MCRegister Base, MCRegister Index,
+                                        unsigned DispSize, SMLoc Loc) {
+  if (Base == X86::RIP || Base == X86::EIP)
+    return false;
+  unsigned Mode = is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
+  auto SizeOf = [](MCRegister R) -> unsigned {
+    if (!R)
+      return 0;
+    if (getX86MCRegisterClass(X86::GR16RegClassID).contains(R))
+      return 16;
+    if (getX86MCRegisterClass(X86::GR32RegClassID).contains(R))
+      return 32;
+    if (getX86MCRegisterClass(X86::GR64RegClassID).contains(R))
+      return 64;
+    return 0;
+  };
+  unsigned BS = SizeOf(Base), IS = SizeOf(Index);
+  if ((Base && !BS) || (Index && !IS))
+    return false; // a vector index; checked elsewhere
+  unsigned Valid = Mode == 64 ? (64 | 32) : (32 | 16);
+  if (unsigned Pfx = getParser().getNasmAddrPrefixSize())
+    Valid &= Pfx;
+  if (!BS && !IS) {
+    if ((Mode != 64 && DispSize > 8) || (Mode == 64 && DispSize == 16))
+      Valid &= DispSize;
+  } else {
+    Valid &= (BS ? BS : 0xff) & (IS ? IS : 0xff);
+  }
+  unsigned Other = Mode == 32 ? 16 : 32;
+  if (!BS && !IS) {
+    // The address size NASM picks (the mode's if nothing allows any), whose
+    // displacement is 16 bits for a 16-bit address and 32 bits otherwise.
+    unsigned AddrBits = (Valid & Mode) ? Mode : (Valid & Other) ? Other : Mode;
+    if (DispSize == 8 ||
+        (DispSize && DispSize != (AddrBits == 16 ? 16u : 32u))) {
+      NasmDispSizeLoc = Loc;
+      NasmDispSizeMoffs = DispSize == AddrBits;
+    }
+  }
+  if (Valid & (Mode | Other))
+    return false;
+  if (!NasmAddrImpossible)
+    getParser().printError(Loc, "impossible combination of address sizes");
+  NasmAddrImpossible = true;
+  // At the mode's address size: 16-bit registers only outside 64-bit mode,
+  // 32-bit or 64-bit ones of the mode's size, all of one size.
+  bool Bad = false;
+  if (BS || IS) {
+    unsigned S = BS ? BS : IS;
+    if (BS && IS && BS != IS)
+      Bad = true;
+    else if (S == 16)
+      Bad = Mode == 64;
+    else
+      Bad = S != Mode;
+  }
+  if (Bad)
+    return Error(Loc, "invalid " + Twine(Mode) + "-bit effective address");
+  return false;
+}
+
 bool X86AsmParser::parseNasmAddressSum(SmallVectorImpl<NasmEARegister> &Regs,
                                        const MCExpr *&Disp, SMLoc &End) {
   bool Negate = false;
@@ -3566,7 +3771,10 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   SmallVector<NasmEARegister, 4> Regs;
   const MCExpr *Disp = nullptr;
   SMLoc End;
-  if (parseNasmAddressSum(Regs, Disp, End))
+  InNasmEA = true;
+  bool SumFailed = parseNasmAddressSum(Regs, Disp, End);
+  InNasmEA = false;
+  if (SumFailed)
     return true;
   if (getTok().isNot(AsmToken::RBrac))
     return TokError("expected `]' at end of memory reference");
@@ -3632,6 +3840,12 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   if (IndexReg == X86::RIP || IndexReg == X86::EIP)
     return Error(Start, "rip can only be used as a base register");
 
+  // NASM checks a register-less operand's address size after it warns of
+  // an implicit DEFAULT ABS.
+  if (getParser().checksNasmPrefixUse() && (BaseReg || IndexReg) &&
+      checkNasmAddressSize(BaseReg, IndexReg, DispSize, Start))
+    return true;
+
   StringRef ErrMsg;
   if ((BaseReg || IndexReg) &&
       CheckBaseRegAndIndexRegAndScale(BaseReg, IndexReg, Scale, is64BitMode(),
@@ -3666,6 +3880,8 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
   if (is64BitMode() && !BaseReg && !IndexReg && !Abs && !Rel && !SegKind &&
       !Parser.isNasmDefaultRel())
     Parser.noteNasmImplicitAbs(Start);
+  if (getParser().checksNasmPrefixUse() && !BaseReg && !IndexReg)
+    checkNasmAddressSize(BaseReg, IndexReg, DispSize, Start);
   if (is64BitMode() && !BaseReg && !IndexReg && !Abs &&
       (Rel || Parser.isNasmDefaultRel(SegKind))) {
     int64_t V;
@@ -3693,6 +3909,11 @@ bool X86AsmParser::parseNasmMemory(OperandVector &Operands, StringRef Name,
       }
     }
   }
+  // Without registers a displacement size only picks the address size;
+  // the displacement is the address size's either way, and GNU as takes no
+  // {disp32} on a 16-bit address.
+  if (!BaseReg && !IndexReg && DispSize)
+    ForcedDispEncoding = DispEncoding_Default;
   // Without registers the operand itself carries the address size: moffs
   // forms are selected by it, and processInstruction checks the rest.
   unsigned ModeSize = getPointerWidth();
@@ -4511,8 +4732,13 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   ForcedOpcodePrefix = OpcodePrefix_Default;
   ForcedDispEncoding = DispEncoding_Default;
   ForcedLongImmediate = false;
-  GasXRelease = PendingGasXRelease;
+  // XRELEASE stays with the line's instruction across the prefixes after it.
+  GasXRelease = PendingGasXRelease ||
+                (GasXRelease && (PendingGasData16 || PendingGasAddr));
   PendingGasXRelease = false;
+  PendingGasXAcquire = false;
+  PendingGasData16 = false;
+  PendingGasAddr = false;
   NasmPushSize = 0;
   NasmAddressSize = 0;
   NasmShortBranch = false;
@@ -4528,6 +4754,9 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   // it is checked like any other size prefix, then refused.
   NasmBadO64 = NasmOpSize == 64 && !is64BitMode();
   NasmBadA64 = Parser.takeNasmBadAddr64();
+  NasmBadA16 = Parser.takeNasmBadAddr16();
+  NasmAddrImpossible = false;
+  NasmDispSizeLoc = SMLoc();
   if (NasmBadO64)
     NasmOpSize = 0;
   NasmMnemonicSize = NasmKeywordSize = NasmMovSregSize = 0;
@@ -4889,6 +5118,15 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   if (Name == "xrelease" && !Parser.isParsingNasm() &&
       getLexer().isNot(AsmToken::EndOfStatement))
     PendingGasXRelease = true;
+  if (Name == "xacquire" && !Parser.isParsingNasm() &&
+      getLexer().isNot(AsmToken::EndOfStatement))
+    PendingGasXAcquire = true;
+  if (Name == "data16" && !Parser.isParsingNasm() && is32BitMode() &&
+      getLexer().isNot(AsmToken::EndOfStatement))
+    PendingGasData16 = true;
+  if (Name == (is32BitMode() ? "addr16" : "addr32") &&
+      !Parser.isParsingNasm() && getLexer().isNot(AsmToken::EndOfStatement))
+    PendingGasAddr = true;
 
   auto isLockRepeatNtPrefix = [](StringRef N) {
     return StringSwitch<bool>(N)
@@ -5302,9 +5540,14 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
   // "Hardware Lock Elision"), so GNU as gives XRELEASE on the same line as a
   // store of the accumulator to a direct address that form, not the moffs
   // form, which would take the prefix as REP.
-  if (GasXRelease) {
+  // DATA16, ADDR16 or ADDR32 written after it leaves it for the instruction.
+  unsigned PfxOpc = Inst.getOpcode();
+  if (GasXRelease && PfxOpc != X86::DATA16_PREFIX &&
+      PfxOpc != X86::ADDR16_PREFIX && PfxOpc != X86::ADDR32_PREFIX) {
     GasXRelease = false;
     unsigned NewOpc = 0, Reg = 0;
+    // The moffs form of the mode's address size; ADDR16 or ADDR32 written
+    // on the line gives the ModRM form the other one later.
     bool Ad16 = is16BitMode();
     switch (Inst.getOpcode()) {
     case X86::MOV8o32a:
@@ -5326,12 +5569,13 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
       NewOpc = Ad16 ? X86::MOV32mr : 0, Reg = X86::EAX;
       break;
     }
-    if (NewOpc && !is64BitMode()) {
+    // Only while XRELEASE is still held for it: a prefix written twice after
+    // it lets XRELEASE go as a statement of its own, and the moffs form stays.
+    if (NewOpc && !is64BitMode() && HeldGasXRelease) {
       MCInst New;
       New.setOpcode(NewOpc);
       New.setLoc(Inst.getLoc());
-      New.setFlags(Inst.getFlags() |
-                   (HeldGasXRelease ? unsigned(X86::IP_HAS_XRELEASE) : 0));
+      New.setFlags(Inst.getFlags() | X86::IP_HAS_XRELEASE);
       New.addOperand(MCOperand::createReg(0));
       New.addOperand(MCOperand::createImm(1));
       New.addOperand(MCOperand::createReg(0));
@@ -5416,10 +5660,11 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     if ((NasmOpSize == 16 && RelBranch) ||
         (NasmOpSize == 32 && NasmSizedMnemonic && isNasmDefault64(Opc))) {
       NasmOpSize = NasmPrefixOpSize = 0;
-      return Error(Ops[0]->getStartLoc(),
-                   Opc == X86::JRCXZ
-                       ? "invalid operand sizes for instruction"
-                       : "instruction not supported in 64-bit mode");
+      NasmNoMatch = true;
+      Error(Ops[0]->getStartLoc(),
+            Opc == X86::JRCXZ ? "invalid operand sizes for instruction"
+                              : "instruction not supported in 64-bit mode");
+      return false;
     }
   }
   // NASM assembles IRET, PUSHF, POPF and segment register pushes and pops in
@@ -5482,24 +5727,21 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     return true;
   }
   // NASM "jmp word label" in 32-bit code and the like: a branch with an
-  // operand size other than the mode's. The short form with a 0x66 prefix
-  // could not be relaxed, so the near form of that size is used unless
-  // SHORT was given.
+  // operand size other than the mode's. As in NASM it stays short where it
+  // can, and its near form takes a displacement of that size. SHORT is
+  // emitted as fixed bytes with the prefix.
   if (getParser().isParsingNasm() && !is64BitMode() && NasmOpSize &&
       NasmOpSize != (is16BitMode() ? 16u : 32u)) {
     unsigned Opc = Inst.getOpcode();
-    unsigned New = 0;
-    bool Word = NasmOpSize == 16;
-    if (Opc == X86::JMP_2 || Opc == X86::JMP_4 ||
-        (Opc == X86::JMP_1 && !NasmShortBranch))
-      New = Word ? X86::JMP_2 : X86::JMP_4;
-    else if (Opc == X86::JCC_2 || Opc == X86::JCC_4 ||
-             (Opc == X86::JCC_1 && !NasmShortBranch))
-      New = Word ? X86::JCC_2 : X86::JCC_4;
-    if (New && New != Opc) {
-      Inst.setOpcode(New);
+    bool Short = Opc == X86::JMP_1 || Opc == X86::JCC_1;
+    // The mode's own near form (NEAR is {disp32}) is turned to the other.
+    bool ModeNear = is16BitMode() ? Opc == X86::JMP_2 || Opc == X86::JCC_2
+                                  : Opc == X86::JMP_4 || Opc == X86::JCC_4;
+    if (((Short && !NasmShortBranch &&
+          !(Inst.getFlags() & X86::IP_BRANCH_OTHER_OP_SIZE)) ||
+         ModeNear) &&
+        setBranchOtherOpSize(Inst))
       return true;
-    }
   }
   // NASM gives "mov r64, symbol" a full 64-bit immediate, and turns
   // "mov r64, imm" with an unsigned 32-bit imm into "mov r32, imm".
@@ -5540,13 +5782,13 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     bool Selected = (Size == 16 && AdSize == X86II::AdSize16) ||
                     (Size == 32 && AdSize == X86II::AdSize32);
     if (!Selected) {
-      // A ModRM operand without registers is encoded in the mode's address
-      // size; in 64-bit mode the SIB form also works with a 32-bit address.
+      // A ModRM operand without registers takes the other address size's
+      // displacement form (disp16 or disp32); in 64-bit mode the SIB form
+      // also works with a 32-bit address.
+      unsigned F = Inst.getFlags() | X86::IP_HAS_AD_SIZE;
       if (!is64BitMode())
-        return Error(Ops[0]->getStartLoc(),
-                     "an address size override on a memory operand without "
-                     "registers is only supported for moffs forms");
-      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_AD_SIZE);
+        F |= X86::IP_NASM_OTHER_AD_SIZE;
+      Inst.setFlags(F);
     }
   }
   if (NasmPushSize) {
@@ -5946,20 +6188,80 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
   // GNU as syntax: hold XRELEASE written before an instruction on its line
   // (see processInstruction); emit it here otherwise.
   if (!getParser().isParsingNasm()) {
+    // The prefixes written before an instruction on its line are all held
+    // until it is known; one written twice lets the first go.
+    auto Hold = [&](bool &Held) {
+      if (Held)
+        flushHeldGasXRelease(Out);
+      holdGasPrefix(Held);
+    };
     if (Inst.getOpcode() == X86::XRELEASE_PREFIX && PendingGasXRelease) {
-      flushHeldGasXRelease(Out);
-      HeldGasXRelease = true;
+      Hold(HeldGasXRelease);
       return;
+    }
+    if (Inst.getOpcode() == X86::XACQUIRE_PREFIX && PendingGasXAcquire) {
+      Hold(HeldGasXAcquire);
+      return;
+    }
+    if (Inst.getOpcode() == X86::DATA16_PREFIX && PendingGasData16) {
+      Hold(HeldGasData16);
+      return;
+    }
+    if ((Inst.getOpcode() == X86::ADDR16_PREFIX ||
+         Inst.getOpcode() == X86::ADDR32_PREFIX) &&
+        PendingGasAddr) {
+      Hold(HeldGasAddr);
+      return;
+    }
+    // DATA16 before a JMP or Jcc gives it the 16-bit operand size, which its
+    // near form needs too: E9 with 0x66 takes a 16-bit displacement. A CALL
+    // takes its 16-bit form.
+    if (HeldGasData16 && setBranchOtherOpSize(Inst))
+      HeldGasData16 = false;
+    if (HeldGasData16 && Inst.getOpcode() == X86::CALLpcrel32) {
+      Inst.setOpcode(X86::CALLpcrel16);
+      HeldGasData16 = false;
+    }
+    // ADDR16 or ADDR32 before a moffs MOV: 0x67 changes the size of the
+    // offset that follows the opcode.
+    bool AddrTaken = HeldGasAddr && (setMoffsOtherAddrSize(Inst) ||
+                                     setModRMOtherAddrSize(Inst));
+    if (AddrTaken)
+      HeldGasAddr = false;
+    // DATA16 written after an XRELEASE that the instruction takes (a store
+    // in its ModRM form) goes with it too, after F3 as written.
+    bool Data16AfterXRelease = false;
+    if (Inst.getFlags() & X86::IP_HAS_XRELEASE && HeldGasXRelease &&
+        HeldGasData16) {
+      auto XR = llvm::find(HeldGasOrder, &HeldGasXRelease);
+      auto D16 = llvm::find(HeldGasOrder, &HeldGasData16);
+      Data16AfterXRelease = XR < D16 && D16 != HeldGasOrder.end();
     }
     if (Inst.getFlags() & X86::IP_HAS_XRELEASE)
       HeldGasXRelease = false;
-    else
-      flushHeldGasXRelease(Out);
+    // With the address size taken by the instruction, DATA16 goes with it
+    // too, in GNU as's order (0x67, then 0x66). XRELEASE stays first, in the
+    // upstream order that llvm-objdump reads.
+    if ((AddrTaken || Data16AfterXRelease) && HeldGasData16) {
+      Inst.setFlags(Inst.getFlags() | X86::IP_GAS_PREFIX_ORDER |
+                    X86::IP_HAS_OP_SIZE);
+      HeldGasData16 = false;
+    }
+    flushHeldGasXRelease(Out);
   }
   if (LVIInlineAsmHardening &&
       getSTI().hasFeature(X86::FeatureLVIControlFlowIntegrity))
     applyLVICFIMitigation(Inst, Out);
 
+  if (getParser().isParsingNasm() && NasmNoMatch) {
+    SmallVector<uint8_t, 4> Pre;
+    getParser().takeNasmPrefixBytes(Pre);
+    NasmNoMatch = NasmBadA64 = NasmBadA16 = NasmAddrImpossible = false;
+    NasmBadO64 = false;
+    NasmByteImm.reset();
+    NasmWideSByteWidth = 0;
+    return;
+  }
   if (getParser().isParsingNasm()) {
     // NASM warns about an immediate that does not fit; the encoder keeps
     // its low bytes.
@@ -6082,6 +6384,13 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     };
     bool BndOk = (Desc.isBranch() || Desc.isCall() || Desc.isReturn()) &&
                  !NoBnd(Inst.getOpcode());
+    // NASM: an address size that nothing allows is an error, reported
+    // with the memory operand (where an invalid effective address stops
+    // the instruction) or here, before the instruction's own checks.
+    bool NasmBadAddr = NasmBadA64 || NasmBadA16 || NasmAddrImpossible;
+    if (NasmBadAddr && !NasmAddrImpossible)
+      getParser().printError(Inst.getLoc(),
+                             "impossible combination of address sizes");
     if (getParser().hasNasmBndPrefix() && !BndOk) {
       getParser().takeNasmPrefixBytes(Pre);
       Error(Inst.getLoc(), "bnd prefix is not allowed");
@@ -6099,11 +6408,19 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     std::string RepPfx = getParser().getNasmRepPrefix().str();
     bool CheckPfx = getParser().checksNasmPrefixUse();
     NasmXRelease = RepPfx == "xrelease";
+    NasmLockNotLockable = false;
     std::string SegPfx = getParser().getNasmSegPrefix().str();
     bool Repne = CheckPfx && (RepPfx == "repne" || RepPfx == "repnz");
     bool Jcc = Inst.getOpcode() == X86::JCC_1 ||
                Inst.getOpcode() == X86::JCC_2 || Inst.getOpcode() == X86::JCC_4;
-    if (Repne && BndOk && !Jcc) {
+    // O64 outside 64-bit mode leaves no near JMP or CALL to match, which
+    // NASM reports first.
+    unsigned BrOpc = Inst.getOpcode();
+    bool NoO64Branch =
+        NasmBadO64 && NasmKeywordSize == 0 &&
+        (BrOpc == X86::CALLpcrel16 || BrOpc == X86::CALLpcrel32 ||
+         BrOpc == X86::JMP_1 || BrOpc == X86::JMP_2 || BrOpc == X86::JMP_4);
+    if (Repne && BndOk && !Jcc && !NoO64Branch) {
       if (Inst.getOpcode() != X86::JMP_1) {
         getParser().takeNasmPrefixBytes(Pre);
         Error(Inst.getLoc(), RepPfx + " prefix is not allowed");
@@ -6160,62 +6477,10 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
         LockCR = true;
       }
     }
-    // NASM: A64 outside 64-bit mode is two errors, around the LOCK and HLE
-    // checks; the second depends on the registers of a memory operand.
-    if (NasmBadA64) {
-      NasmBadA64 = false;
-      getParser().printError(Inst.getLoc(),
-                             "impossible combination of address sizes");
-      if (CheckPfx)
-        checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
-      unsigned Mode = is32BitMode() ? 32 : 16;
-      bool Wide = false;
-      int MemOp = X86II::getMemoryOperandNo(Desc.TSFlags);
-      if (MemOp >= 0) {
-        MemOp += X86II::getOperandBias(Desc);
-        for (unsigned I : {X86::AddrBaseReg, X86::AddrIndexReg}) {
-          MCRegister R = Inst.getOperand(MemOp + I).getReg();
-          if (R && ((Mode == 16 &&
-                     getX86MCRegisterClass(X86::GR32RegClassID).contains(R)) ||
-                    getX86MCRegisterClass(X86::GR64RegClassID).contains(R)))
-            Wide = true;
-        }
-      }
-      if (Wide)
-        Error(Inst.getLoc(),
-              "invalid " + Twine(Mode) + "-bit effective address");
-      else
-        Error(Inst.getLoc(),
-              "64-bit addressing is only supported in 64-bit mode");
-      return;
-    }
-    if (CheckPfx)
-      checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
-    if (LockCR)
-      Pre.push_back(0xf0);
-    // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
-    // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
-    // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
-    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR) {
-      if (llvm::is_contained(Pre, 0xf2)) {
-        Inst.setFlags(Inst.getFlags() & ~X86::IP_NASM_BND_IF_NEAR);
-      } else if (llvm::is_contained(Pre, 0xf3)) {
-        llvm::erase(Pre, 0xf3);
-        Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
-      }
-      // Assembly output cannot say "BND only if near", so the JMP would
-      // lose the prefix in one of its forms.
-      if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
-          !Out.getAssemblerPtr()) {
-        Error(Inst.getLoc(), "instruction is only supported in object output");
-        return;
-      }
-    }
-    if (AddBnd) {
-      llvm::erase(Pre, 0xf3);
-      if (!llvm::is_contained(Pre, 0xf2))
-        Pre.push_back(0xf2);
-    }
+    // NASM: after an address size that nothing allows come the operand
+    // size checks, the LOCK and HLE checks and the segment override
+    // warning, and A64 outside 64-bit mode or A16 in it is a second error.
+    warnNasmDispSize(Inst);
     // The operand size comes from O16, O32 or O64 or a sized mnemonic; only
     // the prefix is checked against the instruction's size.
     unsigned OpSize = NasmOpSize, PfxSize = NasmPrefixOpSize;
@@ -6302,6 +6567,66 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                Twine(is32BitMode() ? 32 : 16) + "-bit mode");
       return;
     }
+    if (NasmBadAddr) {
+      if (CheckPfx)
+        checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
+      StringRef Seg = SegPfx;
+      if (CheckPfx && is64BitMode() &&
+          (Seg == "es" || Seg == "ss" ||
+           ((Seg == "cs" || Seg == "ds") && !Jcc)))
+        Warning(Inst.getLoc(),
+                Seg + " segment override will be ignored in 64-bit mode");
+      if (NasmBadA16)
+        Error(Inst.getLoc(),
+              "16-bit addressing is not supported in 64-bit mode");
+      else if (NasmBadA64)
+        Error(Inst.getLoc(),
+              "64-bit addressing is only supported in 64-bit mode");
+      NasmBadA64 = NasmBadA16 = NasmAddrImpossible = false;
+      return;
+    }
+    if (CheckPfx)
+      checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
+    if (LockCR)
+      Pre.push_back(0xf0);
+    // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
+    // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
+    // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
+    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR) {
+      if (llvm::is_contained(Pre, 0xf2)) {
+        Inst.setFlags(Inst.getFlags() & ~X86::IP_NASM_BND_IF_NEAR);
+      } else if (llvm::is_contained(Pre, 0xf3)) {
+        llvm::erase(Pre, 0xf3);
+        Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
+      }
+      // Assembly output cannot say "BND only if near", so the JMP would
+      // lose the prefix in one of its forms.
+      if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
+          !Out.getAssemblerPtr()) {
+        Error(Inst.getLoc(), "instruction is only supported in object output");
+        return;
+      }
+    }
+    if (AddBnd) {
+      llvm::erase(Pre, 0xf3);
+      if (!llvm::is_contained(Pre, 0xf2))
+        Pre.push_back(0xf2);
+    }
+    // NASM: a branch hint on anything but Jcc is dropped; ES, CS, SS and DS
+    // do nothing in 64-bit mode, but CS and DS are hints on Jcc.
+    if (CheckPfx) {
+      StringRef Seg = SegPfx;
+      if (Seg == "{pt}" || Seg == "{pn}") {
+        if (!Jcc) {
+          Warning(Inst.getLoc(), "invalid branch hint prefix dropped");
+          llvm::erase(Pre, Seg == "{pt}" ? 0x3e : 0x2e);
+        }
+      } else if (is64BitMode() && (Seg == "es" || Seg == "ss" ||
+                                   ((Seg == "cs" || Seg == "ds") && !Jcc))) {
+        Warning(Inst.getLoc(),
+                Seg + " segment override will be ignored in 64-bit mode");
+      }
+    }
     // NASM: a REP-group prefix in place of the instruction's own mandatory
     // F2 or F3, or on an instruction that must have none, warns and is
     // emitted in place of the mandatory one.
@@ -6324,21 +6649,6 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
         NasmRepOverride = Need >= 0;
       }
     }
-    // NASM: a branch hint on anything but Jcc is dropped; ES, CS, SS and DS
-    // do nothing in 64-bit mode, but CS and DS are hints on Jcc.
-    if (CheckPfx) {
-      StringRef Seg = SegPfx;
-      if (Seg == "{pt}" || Seg == "{pn}") {
-        if (!Jcc) {
-          Warning(Inst.getLoc(), "invalid branch hint prefix dropped");
-          llvm::erase(Pre, Seg == "{pt}" ? 0x3e : 0x2e);
-        }
-      } else if (is64BitMode() && (Seg == "es" || Seg == "ss" ||
-                                   ((Seg == "cs" || Seg == "ds") && !Jcc))) {
-        Warning(Inst.getLoc(),
-                Seg + " segment override will be ignored in 64-bit mode");
-      }
-    }
     // NASM's Jcc forms all take BND, so with REPNE it falls back to its
     // emulation: the inverted condition jumping over a near JMP.
     unsigned Mode = is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
@@ -6351,7 +6661,17 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       emitNasmRepneJcc(Inst, Out, Pre, Mode);
       return;
     }
-    if ((OpSize || !Pre.empty() || NasmOpcodeByte >= 0 || NasmRepOverride) &&
+    // Assembly output: a moffs operand with a 32-bit address has no printed
+    // form outside 32-bit mode, nor a register-less operand with a 32-bit
+    // address in 16-bit mode (see emitNasmPrefixedText).
+    uint64_t InstTS = MII.get(Inst.getOpcode()).TSFlags;
+    bool NoMoffsForm =
+        !Out.getAssemblerPtr() &&
+        (((InstTS & X86II::FormMask) == X86II::RawFrmMemOffs &&
+          (InstTS & X86II::AdSizeMask) == X86II::AdSize32 && !is32BitMode()) ||
+         (is16BitMode() && (Inst.getFlags() & X86::IP_NASM_OTHER_AD_SIZE)));
+    if ((OpSize || !Pre.empty() || NasmOpcodeByte >= 0 || NasmRepOverride ||
+         NoMoffsForm) &&
         emitNasmPrefixed(Inst, Out, Pre, OpSize))
       return;
   }
@@ -6459,9 +6779,10 @@ void X86AsmParser::checkNasmLockAndHle(MCInst &Inst, OperandVector &Operands,
                         .Cases({"dec", "inc", "neg", "not", "or", "sbb"}, true)
                         .Cases({"sub", "xadd", "xchg", "xor"}, true)
                         .Default(false);
-    if (!Lockable || !(IsMem(1) || (Xchg && IsMem(2))))
+    if (!Lockable || !(IsMem(1) || (Xchg && IsMem(2)))) {
       Warning(Inst.getLoc(), "instruction is not lockable");
-    else if (Xchg)
+      NasmLockNotLockable = true;
+    } else if (Xchg)
       Warning(Inst.getLoc(), "superfluous LOCK prefix on XCHG instruction");
   }
   if (!Hle)
@@ -6640,12 +6961,6 @@ static void sortNasmPrefixes(SmallVectorImpl<uint8_t> &P) {
   P.erase(llvm::unique(P), P.end());
 }
 
-// NASM: emit Inst with the prefixes written before it (Pre) and the operand
-// size of O16/O32/O64 (OpSize, or 0). The operand-size prefix and REX.W are
-// added or removed so that the instruction gets that size, and all legacy
-// prefixes are written in NASM's order. Returns false when the instruction
-// still has to be emitted (assembly output or a relaxable branch); the
-// prefixes have then been emitted as separate bytes.
 /// The operand size NASM fixes for \p Opc in \p Mode, as O16, O32 or O64
 /// in its template, or 0 when the size follows the O16/O32/O64 prefix.
 unsigned X86AsmParser::nasmFixedOpSize(const MCInst &Inst, unsigned Mode,
@@ -6813,98 +7128,25 @@ unsigned X86AsmParser::nasmFixedOpSize(const MCInst &Inst, unsigned Mode,
   return 0;
 }
 
-bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
-                                    SmallVectorImpl<uint8_t> &Pre,
-                                    unsigned OpSize) {
+// The bytes the object output gives a non-relaxable Inst with the prefixes
+// Pre: all legacy prefixes in NASM's order (P), then the rest of the
+// encoding (Rest), whose fixups are shifted by the returned amount.
+int64_t X86AsmParser::mergeNasmPrefixes(const MCInst &Inst,
+                                        ArrayRef<uint8_t> Pre,
+                                        const SmallVectorImpl<char> &Code,
+                                        bool Has66, bool Want66, bool HasW,
+                                        bool WantW, bool DropRep,
+                                        SmallVectorImpl<uint8_t> &P,
+                                        SmallVectorImpl<char> &Rest) {
   unsigned Mode = is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
-  uint64_t TS = MII.get(Inst.getOpcode()).TSFlags;
-  uint64_t OpSz = TS & X86II::OpSizeMask;
-  bool Legacy = (TS & X86II::EncodingMask) == X86II::LEGACY;
-  bool Has66 = (OpSz == X86II::OpSize16 && Mode != 16) ||
-               (OpSz == X86II::OpSize32 && Mode == 16);
-  bool HasW = TS & X86II::REX_W;
-  bool Want66 = Has66, WantW = HasW;
-  if (OpSize && Legacy) {
-    Want66 = OpSize == 16 ? Mode != 16 : OpSize == 32 && Mode == 16;
-    // A mandatory 0x66 also gives the 16-bit operand size, and an
-    // instruction that must have no prefix drops O16 and O32.
-    if ((TS & X86II::OpPrefixMask) == X86II::PD ||
-        (isNasmNoPrefix(MII, Inst.getOpcode()) && !OpSz))
-      Want66 = Has66;
-    WantW = Mode == 64 && OpSize == 64 && !isNasmNoRexW(Inst.getOpcode());
-  }
-
-  MCAssembler *Asm = Out.getAssemblerPtr();
-  if (!Asm || !Asm->getEmitterPtr() || !Asm->getBackendPtr() ||
-      Asm->getBackend().mayNeedRelaxation(Inst.getOpcode(), Inst.getOperands(),
-                                          getSTI())) {
-    if (Want66 && !Has66)
-      Pre.push_back(0x66);
-    // A REP prefix written the same as the mandatory one is that one.
-    if (NasmRepOverride) {
-      uint8_t Need = (TS & X86II::OpPrefixMask) == X86II::XS ? 0xf3 : 0xf2;
-      if (llvm::is_contained(Pre, Need)) {
-        llvm::erase(Pre, Need);
-        NasmRepOverride = false;
-      }
-    }
-    if (!Asm) {
-      // Assembly output: print LOCK and REP as the instruction's prefixes.
-      unsigned Flags = Inst.getFlags();
-      llvm::erase_if(Pre, [&](uint8_t B) {
-        unsigned F = B == 0xf0   ? X86::IP_HAS_LOCK
-                     : B == 0xf3 ? X86::IP_HAS_REPEAT
-                     : B == 0xf2 ? X86::IP_HAS_REPEAT_NE
-                                 : 0;
-        Flags |= F;
-        return F != 0;
-      });
-      // XRELEASE on a MOV store is printed as such, so that GNU as gives
-      // the ModRM form back for a direct address.
-      switch (Inst.getOpcode()) {
-      case X86::MOV8mr:
-      case X86::MOV16mr:
-      case X86::MOV32mr:
-      case X86::MOV64mr:
-      case X86::MOV8mi:
-      case X86::MOV16mi:
-      case X86::MOV32mi:
-      case X86::MOV64mi32:
-        if (NasmXRelease && (Flags & X86::IP_HAS_REPEAT))
-          Flags |= X86::IP_HAS_XRELEASE;
-        break;
-      default:
-        break;
-      }
-      Inst.setFlags(Flags);
-    }
-    // A replaced opcode byte or mandatory prefix has no assembly form: the
-    // printed instruction would keep its own.
-    if (NasmOpcodeByte >= 0 || NasmRepOverride) {
-      NasmOpcodeByte = NasmModRMReg = -1;
-      NasmRepOverride = false;
-      return Error(Inst.getLoc(), "instruction is only supported in object "
-                                  "output");
-    }
-    sortNasmPrefixes(Pre);
-    for (uint8_t B : Pre)
-      Out.emitIntValue(B, 1);
-    if (WantW && !HasW)
-      Out.emitIntValue(0x48, 1);
-    return false;
-  }
-
-  SmallVector<char, 16> Code;
-  SmallVector<MCFixup, 4> Fixups;
-  Asm->getEmitter().encodeInstruction(Inst, Code, Fixups, getSTI());
+  bool Legacy = (MII.get(Inst.getOpcode()).TSFlags & X86II::EncodingMask) ==
+                X86II::LEGACY;
   size_t I = 0;
   while (I < Code.size() && isNasmLegacyPrefix(uint8_t(Code[I])))
     ++I;
 
-  SmallVector<uint8_t, 8> P(Pre.begin(), Pre.end());
+  P.assign(Pre.begin(), Pre.end());
   bool Drop66 = Has66 && !Want66;
-  bool DropRep = NasmRepOverride;
-  NasmRepOverride = false;
   for (size_t J = 0; J != I; ++J) {
     uint8_t B = uint8_t(Code[J]);
     if (B == 0x66 && Drop66) {
@@ -6921,7 +7163,7 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
     P.push_back(0x66);
   sortNasmPrefixes(P);
 
-  SmallVector<char, 16> Rest(Code.begin() + I, Code.end());
+  Rest.assign(Code.begin() + I, Code.end());
   if (Legacy && Mode == 64 && HasW != WantW && !Rest.empty() &&
       uint8_t(Rest[0]) != 0xd5) {
     uint8_t R = uint8_t(Rest[0]);
@@ -6950,11 +7192,188 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
       Rest[O] = char(NasmOpcodeByte);
     if (NasmModRMReg >= 0 && O + 1 < Rest.size())
       Rest[O + 1] = char((uint8_t(Rest[O + 1]) & 0xc7) | (NasmModRMReg << 3));
-    NasmOpcodeByte = NasmModRMReg = -1;
+  }
+  return int64_t(P.size()) + int64_t(Rest.size()) - int64_t(Code.size());
+}
+
+static bool isStringInstruction(unsigned Opc) {
+  switch (Opc) {
+  case X86::MOVSB:
+  case X86::MOVSW:
+  case X86::MOVSL:
+  case X86::MOVSQ:
+  case X86::STOSB:
+  case X86::STOSW:
+  case X86::STOSL:
+  case X86::STOSQ:
+  case X86::LODSB:
+  case X86::LODSW:
+  case X86::LODSL:
+  case X86::LODSQ:
+  case X86::CMPSB:
+  case X86::CMPSW:
+  case X86::CMPSL:
+  case X86::CMPSQ:
+  case X86::SCASB:
+  case X86::SCASW:
+  case X86::SCASL:
+  case X86::SCASQ:
+  case X86::INSB:
+  case X86::INSW:
+  case X86::INSL:
+  case X86::OUTSB:
+  case X86::OUTSW:
+  case X86::OUTSL:
+    return true;
+  }
+  return false;
+}
+
+// NASM: emit Inst with the prefixes written before it (Pre) and the operand
+// size of O16/O32/O64 (OpSize, or 0). The operand-size prefix and REX.W are
+// added or removed so that the instruction gets that size, and all legacy
+// prefixes are written in NASM's order. Returns false when the instruction
+// still has to be emitted (assembly output or a relaxable branch); the
+// prefixes have then been emitted as separate bytes.
+// The flags that put the prefixes Pre on Inst, to be emitted in NASM's
+// order (IP_NASM_PREFIX_ORDER), and the segment prefixes, which go before
+// it. False when a prefix cannot be a flag: a prefix written twice, or one
+// the instruction has of its own.
+bool X86AsmParser::nasmPrefixFlags(const MCInst &Inst, ArrayRef<uint8_t> Pre,
+                                   bool Has66, unsigned &F,
+                                   SmallVectorImpl<uint8_t> &Segs) {
+  uint64_t TS = MII.get(Inst.getOpcode()).TSFlags;
+  F = Inst.getFlags();
+  const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+  int Mem = X86II::getMemoryOperandNo(TS);
+  if (Mem >= 0)
+    Mem += X86II::getOperandBias(Desc);
+  bool Own67 = X86_MC::needsAddressSizeOverride(Inst, getSTI(), Mem, TS);
+  for (uint8_t B : Pre) {
+    unsigned Bit = B == 0xf0   ? X86::IP_HAS_LOCK
+                   : B == 0xf3 ? X86::IP_HAS_REPEAT
+                   : B == 0xf2 ? X86::IP_HAS_REPEAT_NE
+                   : B == 0x67 ? X86::IP_HAS_AD_SIZE
+                   : B == 0x66 ? X86::IP_HAS_OP_SIZE
+                               : 0;
+    if (B == 0x26 || B == 0x2e || B == 0x36 || B == 0x3e || B == 0x64 ||
+        B == 0x65) {
+      Segs.push_back(B);
+      continue;
+    }
+    bool Taken = (F & Bit) || (B == 0x67 && Own67) || (B == 0x66 && Has66) ||
+                 ((B == 0xf3 || B == 0xf2) &&
+                  (F & (X86::IP_HAS_REPEAT | X86::IP_HAS_REPEAT_NE)));
+    if (!Bit || Taken)
+      return false;
+    F |= Bit;
+  }
+  sortNasmPrefixes(Segs);
+  F |= X86::IP_NASM_PREFIX_ORDER;
+  return true;
+}
+
+bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
+                                    SmallVectorImpl<uint8_t> &Pre,
+                                    unsigned OpSize) {
+  unsigned Mode = is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
+  uint64_t TS = MII.get(Inst.getOpcode()).TSFlags;
+  uint64_t OpSz = TS & X86II::OpSizeMask;
+  bool Legacy = (TS & X86II::EncodingMask) == X86II::LEGACY;
+  bool Has66 = (OpSz == X86II::OpSize16 && Mode != 16) ||
+               (OpSz == X86II::OpSize32 && Mode == 16) ||
+               (Inst.getFlags() & X86::IP_BRANCH_OTHER_OP_SIZE);
+  bool HasW = TS & X86II::REX_W;
+  bool Want66 = Has66, WantW = HasW;
+  if (OpSize && Legacy) {
+    Want66 = OpSize == 16 ? Mode != 16 : OpSize == 32 && Mode == 16;
+    // A mandatory 0x66 also gives the 16-bit operand size, and an
+    // instruction that must have no prefix drops O16 and O32.
+    if ((TS & X86II::OpPrefixMask) == X86II::PD ||
+        (isNasmNoPrefix(MII, Inst.getOpcode()) && !OpSz))
+      Want66 = Has66;
+    WantW = Mode == 64 && OpSize == 64 && !isNasmNoRexW(Inst.getOpcode());
   }
 
-  int64_t Shift = int64_t(P.size()) + int64_t(Rest.size()) -
-                  int64_t(Code.size());
+  MCAssembler *Asm = Out.getAssemblerPtr();
+  bool Separate = !Asm || !Asm->getEmitterPtr() || !Asm->getBackendPtr();
+  bool Relax;
+  if (!Separate) {
+    Relax = Asm->getBackend().mayNeedRelaxation(Inst.getOpcode(),
+                                                Inst.getOperands(), getSTI());
+  } else {
+    // As X86AsmBackend::mayNeedRelaxation.
+    unsigned Opc = Inst.getOpcode();
+    unsigned Skip = X86::isCCMPCC(Opc) ? 2 : 0;
+    Relax = Opc == X86::JCC_1 || Opc == X86::JMP_1 ||
+            (X86::getOpcodeForLongImmediateForm(Opc) != Opc &&
+             Inst.getNumOperands() > Skip &&
+             Inst.getOperand(Inst.getNumOperands() - 1 - Skip).isExpr());
+  }
+  // The prefixes of the separate-bytes form: those written, the operand
+  // size, without a REP written the same as the mandatory prefix (which is
+  // that one).
+  auto SeparatePrefixes = [&](SmallVectorImpl<uint8_t> &Bytes) {
+    if (Want66 && !Has66)
+      Bytes.push_back(0x66);
+    if (NasmRepOverride) {
+      uint8_t Need = (TS & X86II::OpPrefixMask) == X86II::XS ? 0xf3 : 0xf2;
+      if (llvm::is_contained(Bytes, Need)) {
+        llvm::erase(Bytes, Need);
+        NasmRepOverride = false;
+      }
+    }
+  };
+
+  if (!Asm)
+    return emitNasmPrefixedText(Inst, Out, Pre, Relax, Has66, Want66, HasW,
+                                WantW, SeparatePrefixes);
+
+  if (Separate || Relax) {
+    SeparatePrefixes(Pre);
+    // A replaced opcode byte or mandatory prefix has no assembly form: the
+    // printed instruction would keep its own.
+    if (NasmOpcodeByte >= 0 || NasmRepOverride) {
+      NasmOpcodeByte = NasmModRMReg = -1;
+      NasmRepOverride = false;
+      return Error(Inst.getLoc(), "instruction is only supported in object "
+                                  "output");
+    }
+    // The instruction is relaxed later, with prefixes of its own (0x67 for
+    // its address, 0x66 for its size): LOCK, REP and the operand size go on
+    // it as flags, emitted in NASM's order with those. A segment comes first
+    // in that order anyway. Anything else (a prefix written twice, REX.W) is
+    // emitted ahead of it, as before, and so is a SHORT branch's, which is
+    // emitted as fixed bytes.
+    if (!Separate && !(WantW && !HasW) && !NasmShortBranch) {
+      SmallVector<uint8_t, 4> Segs;
+      unsigned F;
+      bool Ok = nasmPrefixFlags(Inst, Pre, Has66, F, Segs);
+      if (Ok) {
+        for (uint8_t B : Segs)
+          Out.emitIntValue(B, 1);
+        Inst.setFlags(F);
+        return false;
+      }
+    }
+    sortNasmPrefixes(Pre);
+    for (uint8_t B : Pre)
+      Out.emitIntValue(B, 1);
+    if (WantW && !HasW)
+      Out.emitIntValue(0x48, 1);
+    return false;
+  }
+
+  SmallVector<char, 16> Code;
+  SmallVector<MCFixup, 4> Fixups;
+  Asm->getEmitter().encodeInstruction(Inst, Code, Fixups, getSTI());
+  SmallVector<uint8_t, 8> P;
+  SmallVector<char, 16> Rest;
+  int64_t Shift = mergeNasmPrefixes(Inst, Pre, Code, Has66, Want66, HasW, WantW,
+                                    NasmRepOverride, P, Rest);
+  NasmRepOverride = false;
+  NasmOpcodeByte = NasmModRMReg = -1;
+
   auto &OS = static_cast<MCObjectStreamer &>(Out);
   for (const MCFixup &F : Fixups)
     OS.visitUsedExpr(*F.getValue());
@@ -6968,6 +7387,214 @@ bool X86AsmParser::emitNasmPrefixed(MCInst &Inst, MCStreamer &Out,
     OS.appendContents(1, char(B));
   OS.appendContents(ArrayRef<char>(Rest.data(), Rest.size()));
   return true;
+}
+
+// Assembly output of a NASM instruction with prefixes. The assembler that
+// reads the text writes the instruction's own prefixes (LOCK, REP and REPNE
+// among them) in its fixed order, after any ".byte" before it, which is not
+// always NASM's order. So each of LOCK, REP and REPNE is printed as part of
+// the instruction or as a byte before it, whichever gives the bytes of the
+// object output; if neither does, the instruction has no assembly form.
+bool X86AsmParser::emitNasmPrefixedText(
+    MCInst &Inst, MCStreamer &Out, SmallVectorImpl<uint8_t> &Pre, bool Relax,
+    bool Has66, bool Want66, bool HasW, bool WantW,
+    function_ref<void(SmallVectorImpl<uint8_t> &)> SeparatePrefixes) {
+  SmallVector<uint8_t, 8> Written(Pre.begin(), Pre.end());
+  bool RepOverride = NasmRepOverride;
+  SeparatePrefixes(Pre);
+  MCCodeEmitter *E = getEmitter();
+
+  // The bytes of the object output, and whether they need a fixup.
+  SmallVector<char, 32> Want;
+  bool HasFixups = true;
+  if (E) {
+    SmallVector<char, 16> Code;
+    SmallVector<MCFixup, 4> Fixups;
+    E->encodeInstruction(Inst, Code, Fixups, getSTI());
+    HasFixups = !Fixups.empty();
+    SmallVector<uint8_t, 4> Segs;
+    unsigned F;
+    if (Relax && !(WantW && !HasW) && !NasmShortBranch &&
+        nasmPrefixFlags(Inst, Pre, Has66, F, Segs)) {
+      // As the object output: the prefixes as flags, in NASM's order.
+      MCInst I = Inst;
+      I.setFlags(F);
+      Want.append(Segs.begin(), Segs.end());
+      Fixups.clear();
+      E->encodeInstruction(I, Want, Fixups, getSTI());
+    } else if (Relax) {
+      SmallVector<uint8_t, 8> Bytes(Pre.begin(), Pre.end());
+      sortNasmPrefixes(Bytes);
+      if (WantW && !HasW)
+        Bytes.push_back(0x48);
+      Want.append(Bytes.begin(), Bytes.end());
+      Want.append(Code.begin(), Code.end());
+    } else {
+      SmallVector<uint8_t, 8> P;
+      SmallVector<char, 16> Rest;
+      mergeNasmPrefixes(Inst, Written, Code, Has66, Want66, HasW, WantW,
+                        RepOverride, P, Rest);
+      Want.append(P.begin(), P.end());
+      Want.append(Rest.begin(), Rest.end());
+    }
+  }
+  bool Replaced = NasmOpcodeByte >= 0 || NasmRepOverride;
+  NasmOpcodeByte = NasmModRMReg = -1;
+  NasmRepOverride = false;
+  // When no printed form gives the bytes of the object output, an
+  // instruction without fixups is written as those bytes; any other has no
+  // assembly form.
+  auto Fallback = [&]() {
+    if (E && !Relax && !HasFixups) {
+      // Say which instruction the bytes are: the source line it came from.
+      const SourceMgr &SM = getSourceManager();
+      const char *P = Inst.getLoc().getPointer();
+      if (unsigned Buf = P ? SM.FindBufferContainingLoc(Inst.getLoc()) : 0) {
+        StringRef Text = SM.getMemoryBuffer(Buf)->getBuffer();
+        size_t Pos = P - Text.data();
+        size_t Begin = Text.rfind('\n', Pos);
+        Begin = Begin == StringRef::npos ? 0 : Begin + 1;
+        StringRef Line =
+            Text.slice(Begin, Text.find_first_of("\r\n", Pos)).trim();
+        if (!Line.empty())
+          Out.AddComment(Line);
+      }
+      for (char B : Want)
+        Out.emitIntValue(uint8_t(B), 1);
+      return true;
+    }
+    return Error(Inst.getLoc(), "instruction is only supported in object "
+                                "output");
+  };
+  // A replaced opcode byte or mandatory prefix has no printed form: the
+  // printed instruction would keep its own.
+  if (Replaced)
+    return Fallback();
+
+  auto FlagOf = [](uint8_t B) -> unsigned {
+    return B == 0xf0   ? X86::IP_HAS_LOCK
+           : B == 0xf3 ? X86::IP_HAS_REPEAT
+           : B == 0xf2 ? X86::IP_HAS_REPEAT_NE
+                       : 0;
+  };
+  SmallVector<uint8_t, 3> Flaggable;
+  for (uint8_t B : {0xf0, 0xf3, 0xf2})
+    if (llvm::is_contained(Pre, B))
+      Flaggable.push_back(B);
+
+  bool XReleaseStore = false;
+  switch (Inst.getOpcode()) {
+  case X86::MOV8mr:
+  case X86::MOV16mr:
+  case X86::MOV32mr:
+  case X86::MOV64mr:
+  case X86::MOV8mi:
+  case X86::MOV16mi:
+  case X86::MOV32mi:
+  case X86::MOV64mi32:
+    XReleaseStore = NasmXRelease;
+    break;
+  default:
+    break;
+  }
+
+  // Kept is the set of Flaggable prefixes printed as part of Inst; the rest
+  // of Pre goes before it as bytes.
+  auto Build = [&](unsigned Kept, MCInst &I, SmallVectorImpl<uint8_t> &Bytes) {
+    I = Inst;
+    unsigned Flags = Inst.getFlags();
+    Bytes.clear();
+    for (uint8_t B : Pre) {
+      unsigned K = llvm::find(Flaggable, B) - Flaggable.begin();
+      if (FlagOf(B) && (Kept >> K & 1))
+        Flags |= FlagOf(B);
+      else
+        Bytes.push_back(B);
+    }
+    // XRELEASE on a MOV store is printed as such, so that GNU as gives the
+    // ModRM form back for a direct address.
+    // As the printed XRELEASE is parsed back: the prefix goes first.
+    if (XReleaseStore && (Flags & X86::IP_HAS_REPEAT))
+      Flags = (Flags & ~X86::IP_HAS_REPEAT) | X86::IP_HAS_XRELEASE;
+    I.setFlags(Flags);
+    sortNasmPrefixes(Bytes);
+    if (WantW && !HasW)
+      Bytes.push_back(0x48);
+  };
+  auto Emit = [&](unsigned Kept) {
+    SmallVector<uint8_t, 8> Bytes;
+    MCInst I;
+    Build(Kept, I, Bytes);
+    for (uint8_t B : Bytes)
+      Out.emitIntValue(B, 1);
+    Inst = I;
+    return false;
+  };
+
+  unsigned All = (1u << Flaggable.size()) - 1;
+  if (!E)
+    return Emit(All);
+  // A store of the accumulator to a direct address outside 64-bit mode is
+  // parsed back as the moffs form, unless printed with XRELEASE.
+  bool ParsedAsMoffs = false;
+  switch (Inst.getOpcode()) {
+  case X86::MOV8mr:
+  case X86::MOV16mr:
+  case X86::MOV32mr: {
+    unsigned Reg = Inst.getOperand(X86::AddrNumOperands).getReg();
+    ParsedAsMoffs = !is64BitMode() &&
+                    !Inst.getOperand(X86::AddrBaseReg).getReg() &&
+                    !Inst.getOperand(X86::AddrIndexReg).getReg() &&
+                    (Reg == X86::AL || Reg == X86::AX || Reg == X86::EAX);
+    break;
+  }
+  default:
+    break;
+  }
+  // A moffs operand with a 32-bit address in 64-bit mode is parsed back as
+  // a ModRM operand, and ADDR32 is not taken in 16-bit mode (on a moffs or
+  // a register-less ModRM operand).
+  uint64_t InstTS = MII.get(Inst.getOpcode()).TSFlags;
+  bool NoMoffsForm =
+      ((InstTS & X86II::FormMask) == X86II::RawFrmMemOffs &&
+       (InstTS & X86II::AdSizeMask) == X86II::AdSize32 && !is32BitMode()) ||
+      (is16BitMode() && (Inst.getFlags() & X86::IP_NASM_OTHER_AD_SIZE));
+  auto Gives = [&](unsigned Kept) {
+    SmallVector<uint8_t, 8> Bytes;
+    MCInst I;
+    Build(Kept, I, Bytes);
+    if (NoMoffsForm ||
+        (ParsedAsMoffs && !(I.getFlags() & X86::IP_HAS_XRELEASE)))
+      return false;
+    SmallVector<char, 32> Got(Bytes.begin(), Bytes.end());
+    SmallVector<MCFixup, 4> Fixups;
+    E->encodeInstruction(I, Got, Fixups, getSTI());
+    return Got == Want;
+  };
+  // LOCK is kept where it can be, and REP or REPNE only where GNU as also
+  // takes it: on a string instruction, a return, or an XRELEASE store (it
+  // rejects REP and REPNE on a jump or call). LOCK goes before as a byte on
+  // an instruction GNU as does not lock.
+  SmallVector<unsigned, 8> Order;
+  for (unsigned K = All + 1; K-- > 0;)
+    Order.push_back(K);
+  const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+  bool String =
+      isStringInstruction(Inst.getOpcode()) || Desc.isReturn() || XReleaseStore;
+  auto Rank = [&](unsigned K) {
+    unsigned RepKept = 0, LockKept = 0;
+    for (unsigned J = 0; J != Flaggable.size(); ++J)
+      if (K >> J & 1)
+        (Flaggable[J] == 0xf0 ? LockKept : RepKept) = 1;
+    return std::make_tuple(RepKept && !String, LockKept == NasmLockNotLockable,
+                           -int(popcount(K)));
+  };
+  llvm::stable_sort(Order,
+                    [&](unsigned A, unsigned B) { return Rank(A) < Rank(B); });
+  for (unsigned K : Order)
+    if (Gives(K))
+      return Emit(K);
+  return Fallback();
 }
 
 bool X86AsmParser::emitEmulatedFPInstruction(MCInst &Inst, MCStreamer &Out) {
@@ -7259,7 +7886,8 @@ bool X86AsmParser::matchAndEmitATTInstruction(
   unsigned OriginalError = MatchInstruction(Operands, Inst, ErrorInfo,
                                             MissingFeatures, MatchingInlineAsm,
                                             isParsingIntelSyntax());
-  if (ForcedDataPrefix == X86::Is32Bit) {
+  bool Data32 = ForcedDataPrefix == X86::Is32Bit;
+  if (Data32) {
     SwitchMode(X86::Is16Bit);
     ForcedDataPrefix = 0;
   }
@@ -7274,6 +7902,10 @@ bool X86AsmParser::matchAndEmitATTInstruction(
     if (!MatchingInlineAsm)
       while (processInstruction(Inst, Operands))
         ;
+    // DATA32 before a JMP or Jcc in 16-bit mode: the 32-bit operand size,
+    // which the matched instruction does not carry.
+    if (Data32)
+      setBranchOtherOpSize(Inst);
 
     Inst.setLoc(IDLoc);
     if (!MatchingInlineAsm)
@@ -7483,6 +8115,10 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
     MCStreamer &Out, uint64_t &ErrorInfo, bool MatchingInlineAsm) {
   X86Operand &Op = static_cast<X86Operand &>(*Operands[0]);
   SMRange EmptyRange;
+  // DATA32 in 16-bit mode, as in matchAndEmitATTInstruction: it goes with
+  // this instruction only.
+  bool Data32 = ForcedDataPrefix == X86::Is32Bit;
+  ForcedDataPrefix = 0;
   // Find one unsized memory operand, if present.
   X86Operand *UnsizedMemOp = nullptr;
   for (const auto &Op : Operands) {
@@ -7575,7 +8211,7 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   }
 
   // In 16-bit code, RET, RETF and a CALL to a label use the 16-bit forms.
-  if (is16BitMode() && Match.empty() && !ForcedDataPrefix) {
+  if (is16BitMode() && Match.empty() && !Data32) {
     StringRef W;
     if (Mnemonic == "ret" || Mnemonic == "retn")
       W = "retw";
@@ -7677,6 +8313,10 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
     if (!MatchingInlineAsm)
       while (processInstruction(Inst, Operands))
         ;
+    // DATA32 before a JMP or Jcc in 16-bit mode: the 32-bit operand size,
+    // which the matched instruction does not carry.
+    if (Data32)
+      setBranchOtherOpSize(Inst);
     Inst.setLoc(IDLoc);
     if (!MatchingInlineAsm)
       emitInstruction(Inst, Operands, Out);

@@ -34,8 +34,8 @@ ccx foo
 ; CHECK: :8:1: warning: multi-line macro `pp' exists, but not taking 1 parameter
 ; CHECK: :12:1: warning: redefining multi-line macro `ov'
 ; CHECK: :15:1: warning: reserved directive `%rmacro', treating as '%macro'
-; CHECK: :19:1: error: macro parameter `%-1' is not a condition code
-; CHECK: :21:1: note: while expanding macro `ccx' called here
+; CHECK: :21:1: error: macro parameter `%-1' is not a condition code
+; CHECK: :19:1: note: ... from macro `ccx' defined here
 ; CHECK: :22:1: error: `%endmacro': not defining a macro
 ; CHECK: :23:1: error: `%exitmacro' not within `%macro' block
 ; CHECK: :24:1: error: `%rotate' invoked outside a macro call

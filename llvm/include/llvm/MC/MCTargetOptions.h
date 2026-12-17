@@ -74,6 +74,12 @@ public:
   // For ELF relocations, controls section symbol conversion.
   RelocSectionSymType RelocSectionSym = RelocSectionSymType::All;
 
+  // NASM's ELF semantics: a reference to a defined non-weak global symbol
+  // binds locally, like one to a local symbol (resolved within its section,
+  // otherwise relocated against the section symbol), and a branch to a
+  // symbol takes a plain PC-relative relocation unless it asks for the PLT.
+  bool NasmELFSymbols = false;
+
   std::optional<unsigned> OutputAsmVariant;
 
   EmitDwarfUnwindType EmitDwarfUnwind;

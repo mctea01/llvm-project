@@ -11,6 +11,7 @@
 #include "MCTargetDesc/X86MCTargetDesc.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/MC/MCAsmInfo.h"
+#include "llvm/MC/MCAssembler.h"
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCELFObjectWriter.h"
 #include "llvm/MC/MCExpr.h"
@@ -58,7 +59,7 @@ X86ELFObjectWriter::X86ELFObjectWriter(bool IsELF64, uint8_t OSABI,
                                   (EMachine != ELF::EM_IAMCU)) {}
 
 static X86_64RelType getType64(MCFixupKind Kind, X86::Specifier &Specifier,
-                               bool &IsPCRel) {
+                               bool &IsPCRel, bool PlainBranch) {
   switch (unsigned(Kind)) {
   default:
     llvm_unreachable("Unimplemented");
@@ -85,7 +86,9 @@ static X86_64RelType getType64(MCFixupKind Kind, X86::Specifier &Specifier,
   case X86::reloc_riprel_4byte_relax_evex:
     return RT64_32;
   case X86::reloc_branch_4byte_pcrel:
-    Specifier = X86::S_PLT;
+    // NASM gives a branch the PLT only for "wrt ..plt".
+    if (!PlainBranch)
+      Specifier = X86::S_PLT;
     return RT64_32;
   case FK_Data_2:
     return RT64_16;
@@ -352,11 +355,16 @@ unsigned X86ELFObjectWriter::getRelocType(const MCFixup &Fixup,
     if (auto *S = const_cast<MCSymbol *>(Target.getAddSym()))
       static_cast<MCSymbolELF *>(S)->setType(ELF::STT_TLS);
     break;
+  case X86::S_NASM_SYM:
+    Specifier = X86::S_None;
+    break;
   default:
     break;
   }
 
-  X86_64RelType Type = getType64(Kind, Specifier, IsPCRel);
+  X86_64RelType Type =
+      getType64(Kind, Specifier, IsPCRel,
+                Asm && Asm->getContext().getTargetOptions().NasmELFSymbols);
   if (getEMachine() == ELF::EM_X86_64)
     return getRelocType64(Fixup.getLoc(), Specifier, Type, IsPCRel, Kind);
 
@@ -391,6 +399,7 @@ bool X86ELFObjectWriter::needsRelocateWithSymbol(const MCValue &V,
   case X86::S_PLT:
   case X86::S_GOTPCREL:
   case X86::S_GOTPCREL_NORELAX:
+  case X86::S_NASM_SYM:
     return true;
   default:
     return false;

@@ -99,23 +99,35 @@ t64:
 ; B64-NEXT: {{^ *[0-9a-f]+}}: 74 00{{[[:space:]]}}
 
 
-; A size other than the mode's without SHORT gets the near form of that
-; size: a short branch with a 0x66 prefix could not be relaxed when the
-; target is out of range. NASM 3.02 writes 66 eb 03 and 66 74 00 here, and
-; 66 eb 03 and 66 74 00 in the .d16 section.
+; A size other than the mode's without SHORT stays short where it can, as
+; in NASM 3.02 (66 eb 03, 66 74 00), and is relaxed to the near form of that
+; size: E9 with 0x66 takes a 16-bit displacement in 32-bit code and a 32-bit
+; one in 16-bit code.
 section .d32 progbits exec
 bits 32
   jmp word d32
   jz word d32
 d32:
-; D32: {{^ *[0-9a-f]+}}: 66 e9 05 00{{[[:space:]]}}
-; D32-NEXT: {{^ *[0-9a-f]+}}: 66 0f 84 00 00{{[[:space:]]}}
+  jmp word d32far
+  jz word d32far
+  times 200 nop
+d32far:
+; D32: {{^ *[0-9a-f]+}}: 66 eb 03{{[[:space:]]}}
+; D32-NEXT: {{^ *[0-9a-f]+}}: 66 74 00{{[[:space:]]}}
+; D32: {{^ *[0-9a-f]+}}: 66 e9 cd 00{{[[:space:]]}}
+; D32-NEXT: {{^ *[0-9a-f]+}}: 66 0f 84 c8 00{{[[:space:]]}}
 
 section .d16 progbits exec
 bits 16
   jmp dword d16
   jz dword d16
 d16:
-; D16: {{^ *[0-9a-f]+}}: 66 e9 07 00 00 00{{[[:space:]]}}
-; D16-NEXT: {{^ *[0-9a-f]+}}: 66 0f 84 00 00 00 00{{[[:space:]]}}
+  jmp dword d16far
+  jz dword d16far
+  times 200 nop
+d16far:
+; D16: {{^ *[0-9a-f]+}}: 66 eb 03{{[[:space:]]}}
+; D16-NEXT: {{^ *[0-9a-f]+}}: 66 74 00{{[[:space:]]}}
+; D16: {{^ *[0-9a-f]+}}: 66 e9 cf 00 00 00{{[[:space:]]}}
+; D16-NEXT: {{^ *[0-9a-f]+}}: 66 0f 84 c8 00 00 00{{[[:space:]]}}
 %endif

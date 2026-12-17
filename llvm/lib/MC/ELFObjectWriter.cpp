@@ -1358,9 +1358,9 @@ void ELFObjectWriter::recordRelocation(const MCFragment &F,
   // specific conditions, unless it's a .reloc directive, which disables
   // STT_SECTION adjustment.
   const MCTargetOptions &TO = Ctx.getTargetOptions();
-  bool UseSectionSym = SymA && SymA->getBinding() == ELF::STB_LOCAL &&
-                       !SymA->isUndefined() &&
-                       !mc::isRelocRelocation(Fixup.getKind());
+  bool UseSectionSym =
+      SymA && (SymA->getBinding() == ELF::STB_LOCAL || bindsLocally(*SymA)) &&
+      !SymA->isUndefined() && !mc::isRelocRelocation(Fixup.getKind());
   if (UseSectionSym) {
     auto RSS = TO.RelocSectionSym;
     UseSectionSym = RSS == RelocSectionSymType::All ||
@@ -1388,12 +1388,17 @@ bool ELFObjectWriter::usesRela(const MCTargetOptions &TO,
          TO.Crel;
 }
 
+bool ELFObjectWriter::bindsLocally(const MCSymbolELF &Sym) const {
+  return getContext().getTargetOptions().NasmELFSymbols &&
+         Sym.getBinding() == ELF::STB_GLOBAL && Sym.isInSection();
+}
+
 bool ELFObjectWriter::isSymbolRefDifferenceFullyResolvedImpl(
     const MCSymbol &SA, const MCFragment &FB, bool InSet, bool IsPCRel) const {
   auto &SymA = static_cast<const MCSymbolELF &>(SA);
   if (IsPCRel) {
     assert(!InSet);
-    if (SymA.getBinding() != ELF::STB_LOCAL ||
+    if ((SymA.getBinding() != ELF::STB_LOCAL && !bindsLocally(SymA)) ||
         SymA.getType() == ELF::STT_GNU_IFUNC)
       return false;
   }

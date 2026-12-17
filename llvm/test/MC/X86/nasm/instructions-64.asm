@@ -401,8 +401,14 @@ $rax: dq 0
 ; CHECK-SAME: encoding: [0x67,0x8b,0x0d,A,A,A,A]
 ; CHECK: lodsb (%rsi), %al
 ; CHECK-SAME: encoding: [0xac]
-; CHECK: movl 4660, %eax
-; CHECK-SAME: encoding: [0x67,0xa1,0x34,0x12,0x00,0x00]
+; A moffs operand with a 32-bit address has no printed form in 64-bit mode
+; that GNU as and llvm-mc read back the same way.
+; CHECK: .byte 103 # a32 mov eax, [abs 0x1234]
+; CHECK-NEXT: .byte 161
+; CHECK-NEXT: .byte 52
+; CHECK-NEXT: .byte 18
+; CHECK-NEXT: .byte 0
+; CHECK-NEXT: .byte 0
 ; CHECK: addl $1, %ecx
 ; CHECK-SAME: encoding: [0x81,0xc1,0x01,0x00,0x00,0x00]
 ; CHECK: addl $1, %eax

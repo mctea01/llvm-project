@@ -31,13 +31,93 @@ NasmPreprocessor::~NasmPreprocessor() = default;
 
 void NasmPreprocessor::error(const Twine &Msg) {
   HadError = true;
-  SM.PrintMessage(CurLoc, SourceMgr::DK_Error, Msg);
-  macroNotes();
+  report(SourceMgr::DK_Error, Msg);
 }
 
 void NasmPreprocessor::warning(const Twine &Msg) {
-  SM.PrintMessage(CurLoc, SourceMgr::DK_Warning, Msg);
-  macroNotes();
+  report(SourceMgr::DK_Warning, Msg);
+}
+
+void NasmPreprocessor::report(SourceMgr::DiagKind Kind, const Twine &Msg) {
+  if (Yasm) {
+    SM.PrintMessage(CurLoc, Kind, Msg);
+    macroNotes();
+    return;
+  }
+  SmallVector<SMDiagnostic, 4> Diags;
+  macroDiagnostics(SM, CurLoc, Kind, Msg, currentFrames(), Diags);
+  for (const SMDiagnostic &D : Diags)
+    SM.PrintMessage(errs(), D);
+}
+
+std::vector<NasmPreprocessor::MacroFrame>
+NasmPreprocessor::currentFrames() const {
+  std::vector<MacroFrame> F;
+  if (Sources.empty())
+    return F;
+  for (size_t I = 0, E = std::min(LineSource, Sources.size() - 1); I <= E; ++I)
+    if (const MLMacro *M = Sources[I]->Macro.get())
+      F.push_back({M->Name, Sources[I]->CallLoc, M->NoList || M->Builtin});
+  return F;
+}
+
+void NasmPreprocessor::addLine(std::vector<SMLoc> &LineMap, SMLoc Loc) {
+  LineMap.push_back(Loc);
+  std::vector<MacroFrame> F = currentFrames();
+  if (F.empty()) {
+    LineTrail.push_back(0);
+    return;
+  }
+  if (F != Trails.back())
+    Trails.push_back(std::move(F));
+  LineTrail.push_back(Trails.size() - 1);
+}
+
+// The first character of the line that starts at L that is not a blank.
+static SMLoc firstNonBlank(const SourceMgr &SM, SMLoc L) {
+  const char *P = L.getPointer();
+  unsigned Buf = SM.FindBufferContainingLoc(L);
+  if (!Buf)
+    return L;
+  const char *End = SM.getMemoryBuffer(Buf)->getBufferEnd();
+  while (P < End && (*P == ' ' || *P == '\t'))
+    ++P;
+  return SMLoc::getFromPointer(P);
+}
+
+// The start of the line that holds L.
+static SMLoc lineStart(const SourceMgr &SM, SMLoc L) {
+  unsigned Buf = SM.FindBufferContainingLoc(L);
+  if (!Buf)
+    return L;
+  const char *Start = SM.getMemoryBuffer(Buf)->getBufferStart();
+  const char *P = L.getPointer();
+  while (P > Start && P[-1] != '\n' && P[-1] != '\r')
+    --P;
+  return SMLoc::getFromPointer(P);
+}
+
+void NasmPreprocessor::macroDiagnostics(const SourceMgr &SM, SMLoc Loc,
+                                        SourceMgr::DiagKind Kind,
+                                        const Twine &Msg,
+                                        ArrayRef<MacroFrame> Frames,
+                                        SmallVectorImpl<SMDiagnostic> &Out) {
+  if (Frames.empty()) {
+    Out.push_back(SM.GetMessage(Loc, Kind, Msg));
+    return;
+  }
+  Out.push_back(SM.GetMessage(firstNonBlank(SM, Frames[0].CallLoc), Kind, Msg));
+  if (Kind == SourceMgr::DK_Note)
+    return;
+  // As NASM, the list stops at a macro defined with .nolist or by a
+  // package.
+  for (size_t I = 0; I != Frames.size() && !Frames[I].Hidden; ++I) {
+    SMLoc L = firstNonBlank(SM, I + 1 == Frames.size() ? lineStart(SM, Loc)
+                                                       : Frames[I + 1].CallLoc);
+    Out.push_back(
+        SM.GetMessage(L, SourceMgr::DK_Note,
+                      "... from macro `" + Frames[I].Name + "' defined here"));
+  }
 }
 
 void NasmPreprocessor::macroNotes() {
@@ -1428,6 +1508,7 @@ bool NasmPreprocessor::usePackage(const std::vector<Token> &Args) {
     return false;
   UsedPackages.push_back(Name);
   auto Src = std::make_unique<Source>();
+  Src->Builtin = true;
   if (!Sources.empty())
     Src->FileName = Sources.back()->FileName;
   StringRef Rest(Text);
@@ -2406,6 +2487,8 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
               (CaseInsensitive ? "%imacro" : "%macro") + "'");
     auto M = std::make_shared<MLMacro>();
     M->CaseInsensitive = CaseInsensitive;
+    M->Builtin = !Sources.empty() &&
+                 Sources[std::min(LineSource, Sources.size() - 1)]->Builtin;
     bool Bad = parseMacroSpec(CaseInsensitive ? "%imacro" : "%macro", Args, *M,
                               /*ForDefinition=*/true);
     if (collectBody(M->Body, M->Name) || Bad)
@@ -2845,7 +2928,7 @@ bool NasmPreprocessor::handleDirective(const std::vector<Token> &LineToks,
     }
     if (isActive()) {
       Out += "[pragma " + StringRef(join(Toks, 1)).trim().str() + "]\n";
-      LineMap.push_back(CurLoc);
+      addLine(LineMap, CurLoc);
     }
     return true;
   }
@@ -2944,6 +3027,7 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
     return true;
   if (!Prelude.empty()) {
     auto Src = std::make_unique<Source>();
+    Src->Builtin = true;
     Src->FileName = Sources.back()->FileName;
     StringRef Rest(Prelude);
     while (!Rest.empty()) {
@@ -3010,7 +3094,7 @@ bool NasmPreprocessor::run(unsigned MainBuffer, std::string &Out,
       continue;
     Out += Text;
     Out += '\n';
-    LineMap.push_back(L.Loc);
+    addLine(LineMap, L.Loc);
   }
   if (!Conds.empty()) {
     error("expected `%endif' before end of file");
@@ -3190,8 +3274,10 @@ bool NasmPreprocessor::parseMacroSpec(StringRef Dir, std::vector<Token> Args,
     return true;
   }
   M.Greedy = R.consume_front("+");
-  if (R.size() >= 7 && R.take_front(7).equals_insensitive(".nolist"))
+  if (R.size() >= 7 && R.take_front(7).equals_insensitive(".nolist")) {
     R = R.drop_front(7);
+    M.NoList = true;
+  }
   std::vector<Token> DefToks = trim(tokenize(R));
   if (!DefToks.empty()) {
     std::vector<size_t> Starts;
@@ -3400,7 +3486,7 @@ bool NasmPreprocessor::invokeMacro(std::vector<Token> &Toks, std::string &Out,
 
   if (!Label.empty() && !M->UsesLabel) {
     Out += Label + ":\n";
-    LineMap.push_back(CurLoc);
+    addLine(LineMap, CurLoc);
   }
   auto Src = std::make_unique<Source>();
   Src->Lines = M->Body;
