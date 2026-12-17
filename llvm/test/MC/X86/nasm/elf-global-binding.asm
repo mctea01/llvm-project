@@ -4,12 +4,15 @@
 ; RUN: llvm-nasm -f elf32 -DB32 %s -o %t32.o
 ; RUN: llvm-objdump -d --no-show-raw-insn %t32.o | FileCheck %s --check-prefix=DIS32
 ; RUN: llvm-readobj -r %t32.o | FileCheck %s --check-prefix=REL32
+; RUN: llvm-mc --nasm --nasm-yasm -triple x86_64-pc-linux-gnu -filetype=obj %s -o %ty.o
+; RUN: llvm-readobj -r %ty.o | FileCheck %s --check-prefix=YASM
 ; NASM 3.02's ELF semantics: a reference to a defined global symbol binds
 ; locally, like one to a local symbol. Within its section it is resolved
 ; (JMP takes its short form); otherwise it is relocated against the section
 ; symbol, unless "wrt ..sym" asks for the symbol itself. A branch to an
 ; undefined symbol takes R_X86_64_PC32, and R_X86_64_PLT32 only with
-; "wrt ..plt". The bytes and relocations are NASM 3.02's.
+; "wrt ..plt". The bytes and relocations are NASM 3.02's. YASM mode keeps
+; LLVM's usual ELF semantics.
 
 %ifdef B32
 bits 32
@@ -69,4 +72,7 @@ gd: dd 2
 ; REL-NEXT:   0x4A R_X86_64_64 gd 0x0
 ; REL-NEXT:   0x52 R_X86_64_64 .data 0x8
 ; REL-NEXT: }
+; YASM:      0x2 R_X86_64_PLT32 g 0xFFFFFFFFFFFFFFFC
+; YASM-NEXT: 0x9 R_X86_64_PLT32 g 0xFFFFFFFFFFFFFFFC
+; YASM-NEXT: 0xE R_X86_64_PLT32 ext 0xFFFFFFFFFFFFFFFC
 %endif
