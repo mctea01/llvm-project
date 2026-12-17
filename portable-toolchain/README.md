@@ -19,6 +19,8 @@
 | MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
 | ASan CRT | `clang/lib/Driver/ToolChains/MSVC.cpp`、`clang/lib/Driver/SanitizerArgs.cpp` | ASan thunk 依最後一個 `/MD`/`/MT`（含 d）選擇，`-fms-runtime-lib=` 優先；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`/`/MDd` 一樣報錯 |
+| GNUstep sysroot | `clang/lib/Driver/ToolChains/GNUstep.cpp`、`ToolChains/Clang.cpp`、`ToolChains/Gnu.cpp`、`ToolChains/MinGW.cpp`、`ToolChains/MSVC.cpp`、`clang/include/clang/Options/Options.td` | `<prefix>/sysroot/gnustep` 有目前目標的 libobjc 時，Objective-C 預設改用 GNUstep 2.2 執行期（非 Darwin 上游預設為 fragile 的 GCC 執行期）、開啟 blocks、定義 `gnustep-config --objc-flags` 的巨集、加入標頭與程式庫目錄，連結含 Objective-C 原始檔（或 `-fobjc-link-runtime`）時自動連結 gnustep-base 與 libobjc。新增 `-static-libobjc`、`-no-gnustep-sysroot`。詳見下方「Objective-C 與 GNUstep」 |
+| GNUstep 2 ivar 位移 | `clang/lib/CodeGen/CGObjCGNU.cpp` | 上游錯誤修正：子類別的 ivar 放在父類別尾端的 padding 時（例如父類別最後是 `char`），GNUstep 2 ABI 的 ivar 位移為負值，上游以無號數建立常數，開啟 assertion 的 clang 會當掉（編譯 gnustep-base 的 `GSMime.m` 時發生）；未開 assertion 的輸出不變 |
 | PGO 建置 | `llvm/cmake/modules/HandleLLVMOptions.cmake` | 以 clang-cl + lld-link 且開啟 LTO 建置時，`LLVM_BUILD_INSTRUMENTED=CSIR` 會把 `/lto-cs-profile-generate /lto-cs-profile-file:` 傳給 lld-link，`LLVM_PROFDATA_FILE` 會加上 `/lto-cs-profile-file:`（clang 驅動程式在 ELF 上本來就會傳，直接呼叫 lld-link 時缺少，導致 CS-PGO 的插樁與使用都不會發生）。不含情境敏感資料的設定檔在 LTO 後端會被略過 |
 
 ## DLL 匯出（`ld.lld --msvc-coff`）
@@ -220,6 +222,75 @@ cmake --build build --target install
 - 用 `-ContextSensitive` 時把正式建置的 `PORTABLE_PGO_PROFILE` 改成 `cs.profdata`。
 - 手動方式：`-DPORTABLE_PGO=IR`（或 `CSIR` 加 `-DPORTABLE_PGO_PROFILE=<IR 設定檔>`）寫在 `-C` 之前即為插樁建置，會強制只建 clang、lld 並略過 runtimes，請用獨立的 build 目錄。
 - 正式建置的 `-DPORTABLE_PGO_PROFILE=` 設為空字串即可關閉，會一併清掉先前設定的 `LLVM_PROFDATA_FILE`。原始碼變更後舊設定檔仍可使用，變動的函式只是沒有設定檔資料（可能出現 profile hash mismatch 警告），變動多時建議重新產生。
+
+## Objective-C 與 GNUstep（`sysroot/gnustep`）
+
+`gnustep/` 以 CMake 建置 libffi、libobjc2 與 gnustep-base（Foundation），不需要 bash、autotools、GNU make 或 gnustep-make。`build-gnustep.cmake` 下載固定版本的原始碼、核對 commit，再依目標建置各種變體並安裝到 `<prefix>\sysroot\gnustep`。需要 Git、CMake 3.20 以上、Ninja 和已安裝的本工具鏈（MSVC 目標另需 `sysroot\msvc`）。
+
+```cmd
+cmake -DPREFIX=D:/Toolchain -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
+cmake -DPREFIX=D:/Toolchain "-DTARGETS=x86_64-pc-windows-msvc;aarch64-pc-windows-msvc" -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
+```
+
+| 參數 | 預設 | 說明 |
+|---|---|---|
+| `PREFIX` | 必填 | 工具鏈安裝目錄 |
+| `TARGETS` | `x86_64-pc-windows-msvc` | 目標 triple，可多個 |
+| `LINKAGES` | `SHARED;STATIC` | libobjc 與 gnustep-base 的 DLL 與靜態庫 |
+| `CRTS` | `DLL;STATIC` | 只用於 MSVC 目標：/MD 與 /MT |
+| `WORK_DIR` | `.\gnustep-work` | 原始碼與建置目錄 |
+| `CLANG`、`CLANGXX` | `<PREFIX>\bin\clang`、`clang++` | 編譯器 |
+| `FETCH_ONLY` | 關 | 只下載並核對原始碼 |
+
+| 原始碼 | 版本 | commit | 授權 |
+|---|---|---|---|
+| libffi | v3.5.2 | `e2eda0cf72a0` | MIT |
+| libobjc2 | v2.3 | `e877e782fb96` | MIT |
+| robin-map（libobjc2 使用） | v1.4.1 | `bd14e6830a14` | MIT |
+| gnustep-base（libs-base） | base-1_32_0 | `15dd3752e86c` | LGPL 2.1 以上 |
+
+目標與宿主不同（作業系統或架構）時以交叉建置設定，需要執行測試程式的檢查改用目標平台的已知結果。安裝配置：
+
+| 目錄 | 內容 |
+|---|---|
+| `include` | `objc\`、`Foundation\`、`GNUstepBase\`、`CoreFoundation\`、`Block.h` |
+| `include\<triple>\GNUstepBase` | 該目標的 `GSConfig.h` |
+| `lib\<triple>` | /MD（非 MSVC 目標則是唯一一份）：MSVC 為 `objc.lib`、`gnustep-base.lib`（DLL 的 import library）與 `libobjc.lib`、`libgnustep-base.lib`、`libffi.lib`（靜態）；MinGW 為 `libobjc.dll.a`、`libobjc.a` 等；Linux 為 `.so` 與 `.a` |
+| `lib\<triple>\mt` | MSVC /MT 的同一組檔案 |
+| `bin\<triple>[\mt]` | Windows 的 `objc.dll`、`gnustep-base.dll` 與 `GNUstep.conf`（Linux 在 `lib\<triple>`） |
+| `share\GNUstep` | gnustep-base 的資源（含時區資料）、各元件授權文字、`sources.txt`（建置所用的 commit） |
+
+### 使用
+
+```cmd
+clang main.m -o main.exe                     :: /MT（MSVC 預設），連結 DLL
+clang main.m -fms-runtime-lib=dll -o main.exe :: /MD
+clang main.m -static-libobjc -o main.exe      :: 靜態連結 libobjc 與 gnustep-base
+clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
+```
+
+- 編譯 Objective-C 時 clang 自動加入：`-fobjc-runtime=gnustep-2.2`、`-fblocks`、`-DGNUSTEP -DGNUSTEP_BASE_LIBRARY=1 -DGNUSTEP_RUNTIME=1 -D_NONFRAGILE_ABI=1 -D_NATIVE_OBJC_EXCEPTIONS`、Windows 共享時 `-DGNUSTEP_WITH_DLL`、靜態時 `-DOBJC_STATIC`（COFF 另加 `-static-libclosure`），以及 `include\<triple>`、`include`。使用者的 `-D`/`-U` 在後，可覆蓋。`-fobjc-exceptions` 本來就是 Objective-C 的預設。
+- 只有 Objective-C/Objective-C++ 原始檔、且執行期是 GNUstep 時才套用：寫明 `-fobjc-runtime=gcc`、`-fobjc-runtime=objfw`、`-fno-objc-nonfragile-abi` 或 `-fobjc-abi-version=1` 時不使用；`-fobjc-runtime=gnustep-2.0` 等其他 GNUstep 版本仍使用。Darwin 目標不使用。`-nostdinc` 不加標頭；`-nodefaultlibs` 只加程式庫目錄；`-nostdlib` 都不加。
+- 只連結 `.o` 時不會自動連結 GNUstep，需加 `-fobjc-link-runtime` 或自行寫 `-lgnustep-base -lobjc`（程式庫目錄一律會加入）。
+- MSVC 目標依 CRT 選 `lib\<triple>` 或 `lib\<triple>\mt`（判斷方式同 libc++：最後一個 `/MD`、`/MT`，`-fms-runtime-lib=` 優先）；`/MDd`、`/MTd` 會使用 release CRT 版本的程式庫，不建議。該目錄沒有 libobjc 時發出 `-Wgnustep-sysroot` 警告並不使用 sysroot。
+- `-no-gnustep-sysroot` 完全不使用 sysroot（巨集、標頭、程式庫與預設的執行期、blocks 都回到上游行為），建置 sysroot 本身時使用。
+- `-static-libobjc`（非 MSVC 目標的 `-static` 亦同）以 whole-archive 連結 `libgnustep-base` 與 `libobjc`：類別與 category 只在執行期查找，一般的靜態連結會漏掉它們而在啟動時當掉。MSVC 靜態庫的 Windows 系統程式庫已記錄在物件的 `/DEFAULTLIB`；MinGW 與 Linux 由 clang 補上系統程式庫與 C++ 標準程式庫（libobjc 含 C++）。MinGW 共享連結也會加 C++ 標準程式庫，因 `@catch` 使用 C++ 的例外處理。
+
+### 部署
+
+- 共享：把 `bin\<triple>[\mt]` 的 `objc.dll`、`gnustep-base.dll`（MinGW 為 `libobjc.dll`、`libgnustep-base.dll`，另需 C++ 標準程式庫的 DLL）、`GNUstep.conf` 放在 exe 旁，`GNUstep.conf` 的路徑相對於該檔所在目錄，預設指向 `..\..\share\GNUstep\Library`，搬移時一併保留 `share\GNUstep` 的相對位置或修改 `GNUstep.conf`。
+- 靜態：`GNUstep.conf` 從 exe 所在目錄讀取，路徑相對於 exe 所在目錄；可複製 `bin\<triple>[\mt]\GNUstep.conf` 後把 `GNUSTEP_SYSTEM_LIBRARY` 改成資源的實際相對位置（例如 `./GNUstep/Library`，並複製 `share\GNUstep\Library`）。沒有 `GNUstep.conf` 或路徑不對時，`[NSBundle bundleForLibrary:@"gnustep-base"]` 為 nil，需要資源的功能失效。不需要資源（時區、本地化字串、字元集對照等）的程式可以只帶 exe。
+- 授權：gnustep-base 為 LGPL 2.1 以上。散發靜態連結的程式時，LGPL 要求讓使用者能以修改過的程式庫重新連結（例如提供目的檔）；共享連結只需附上授權與原始碼取得方式。授權文字在 `share\GNUstep\licenses`。
+
+### 與上游建置的差異
+
+- 只建置 libffi、libobjc2、gnustep-base，不含 gnustep-make、gnustep-gui 與工具程式（`gdnc`、`plmerge` 等）；`gnustep-config` 不需要，旗標由 clang 加入。
+- 選用依賴（libxml2、libxslt、GnuTLS、libcurl、zlib、GMP、Avahi、libdispatch）都不使用，相當於 `configure --disable-<feature>`：`NSXMLParser` 使用內建剖析器仍可用；XML DOM 與 XSLT、TLS 連線、`NSURLSession` 等需要依賴的功能不提供或在執行期回報不可用。ICU 在 Windows 使用系統的 `icu.dll`（Windows 10 1903 以上，Windows SDK 的 `icu.h`），Linux 預設不用（`-DGNUSTEP_ICU=ON` 可開）。
+- `config.h` 與 `GSConfig.h` 由 `cmake/gnustep-base-config.cmake` 依 `configure.ac` 的檢查順序產生，已與 Linux 上的 autotools 結果逐項比對，只差在上列選用依賴與路徑。`PTHREAD_GETNAME` 維持上游結果（未定義：`configure.ac` 1.32 的 m4 引號讓該測試永遠失敗）。
+- 路徑：`GNUSTEP_TARGET_CONFIG_FILE` 為相對於程式庫的 `./GNUstep.conf`，`GNUstep.conf` 內的路徑相對於該檔，因此整個工具鏈可搬移。
+- libobjc2：建置時複製原始碼並修改副本：`objc-visibility.h` 在 `OBJC_STATIC` 時不加 dllimport/dllexport（上游只有 DLL 版）；`safewindows.h` 的 `<Windows.h>` 改為 `<windows.h>`，以便在區分大小寫的檔案系統交叉建置 MinGW。
+- 建置 MinGW 時 CMake 沒有 Objective-C 的 Windows-GNU 平台檔，會套用 MSVC 的程式庫命名；`CMakeLists.txt` 在啟用 OBJC 前後保存並還原命名變數。
+- 靜態庫以 `-Xclang --dependent-lib=` 在每個物件記錄所需的 Windows 程式庫，libffi 一律是靜態庫，連結進 `gnustep-base` DLL 或程式。
 
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
 
