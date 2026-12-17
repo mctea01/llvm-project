@@ -200,10 +200,14 @@ class X86AsmParser : public MCTargetAsmParser {
   // line, held back too: a MOV with a moffs operand takes it as its address
   // size, which decides the size of the offset.
   bool PendingGasAddr = false, HeldGasAddr = false;
-  bool gasPrefixBeforeXRelease(const MCInst &Inst, bool Has67);
+  // GNU as syntax: XACQUIRE written before the instruction on its line, held
+  // back the same way.
+  bool PendingGasXAcquire = false, HeldGasXAcquire = false;
+  bool gasPrefixBeforeHLE(const MCInst &Inst, bool Has67, bool Acquire);
   void flushHeldGasXRelease(MCStreamer &Out) {
-    // In GNU as's order: 0x67, 0x66, then XRELEASE.
-    for (bool *Held : {&HeldGasAddr, &HeldGasData16, &HeldGasXRelease}) {
+    // In GNU as's order: 0x67, 0x66, then XRELEASE or XACQUIRE.
+    for (bool *Held :
+         {&HeldGasAddr, &HeldGasData16, &HeldGasXRelease, &HeldGasXAcquire}) {
       if (!*Held)
         continue;
       *Held = false;
@@ -211,7 +215,8 @@ class X86AsmParser : public MCTargetAsmParser {
       P.setOpcode(Held == &HeldGasData16 ? X86::DATA16_PREFIX
                   : Held == &HeldGasAddr ? (is32BitMode() ? X86::ADDR16_PREFIX
                                                           : X86::ADDR32_PREFIX)
-                                         : X86::XRELEASE_PREFIX);
+                  : Held == &HeldGasXAcquire ? X86::XACQUIRE_PREFIX
+                                             : X86::XRELEASE_PREFIX);
       Out.emitInstruction(P, getSTI());
     }
   }
@@ -4723,6 +4728,7 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   GasXRelease = PendingGasXRelease ||
                 (GasXRelease && (PendingGasData16 || PendingGasAddr));
   PendingGasXRelease = false;
+  PendingGasXAcquire = false;
   PendingGasData16 = false;
   PendingGasAddr = false;
   NasmPushSize = 0;
@@ -5104,6 +5110,9 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   if (Name == "xrelease" && !Parser.isParsingNasm() &&
       getLexer().isNot(AsmToken::EndOfStatement))
     PendingGasXRelease = true;
+  if (Name == "xacquire" && !Parser.isParsingNasm() &&
+      getLexer().isNot(AsmToken::EndOfStatement))
+    PendingGasXAcquire = true;
   if (Name == "data16" && !Parser.isParsingNasm() && is32BitMode() &&
       getLexer().isNot(AsmToken::EndOfStatement))
     PendingGasData16 = true;
@@ -6165,12 +6174,34 @@ bool X86AsmParser::needsVEX3(const MCInst &Inst) {
   return false;
 }
 
-// A locked instruction with a segment, 0x67 or 0x66 prefix of its own, which
-// GNU as puts before an XRELEASE written ahead of the instruction.
-bool X86AsmParser::gasPrefixBeforeXRelease(const MCInst &Inst, bool Has67) {
+// An instruction XACQUIRE or XRELEASE goes with (Intel SDM, "Hardware Lock
+// Elision": a locked instruction, XCHG with memory, and for XRELEASE a MOV
+// store) that has a segment, 0x67 or 0x66 prefix of its own, which GNU as
+// puts before the XACQUIRE or XRELEASE written ahead of the instruction.
+bool X86AsmParser::gasPrefixBeforeHLE(const MCInst &Inst, bool Has67,
+                                      bool Acquire) {
   const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
   uint64_t TS = Desc.TSFlags;
-  if (!(TS & X86II::LOCK || Inst.getFlags() & X86::IP_HAS_LOCK))
+  bool HLE = TS & X86II::LOCK || Inst.getFlags() & X86::IP_HAS_LOCK;
+  switch (Inst.getOpcode()) {
+  case X86::XCHG8rm:
+  case X86::XCHG16rm:
+  case X86::XCHG32rm:
+  case X86::XCHG64rm:
+    HLE = true;
+    break;
+  case X86::MOV8mr:
+  case X86::MOV16mr:
+  case X86::MOV32mr:
+  case X86::MOV64mr:
+  case X86::MOV8mi:
+  case X86::MOV16mi:
+  case X86::MOV32mi:
+  case X86::MOV64mi32:
+    HLE |= !Acquire;
+    break;
+  }
+  if (!HLE || Inst.getFlags() & (X86::IP_HAS_REPEAT | X86::IP_HAS_REPEAT_NE))
     return false;
   int Mem = X86II::getMemoryOperandNo(TS);
   if (Mem >= 0) {
@@ -6178,7 +6209,8 @@ bool X86AsmParser::gasPrefixBeforeXRelease(const MCInst &Inst, bool Has67) {
     if (Inst.getOperand(Mem + X86::AddrSegmentReg).getReg())
       return true;
   }
-  if (Has67 || X86_MC::needsAddressSizeOverride(Inst, getSTI(), Mem, TS))
+  if (Has67 || Inst.getFlags() & X86::IP_HAS_AD_SIZE ||
+      X86_MC::needsAddressSizeOverride(Inst, getSTI(), Mem, TS))
     return true;
   uint64_t OpSize = TS & X86II::OpSizeMask;
   return is16BitMode() ? OpSize == X86II::OpSize32 : OpSize == X86II::OpSize16;
@@ -6198,6 +6230,10 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     };
     if (Inst.getOpcode() == X86::XRELEASE_PREFIX && PendingGasXRelease) {
       Hold(HeldGasXRelease);
+      return;
+    }
+    if (Inst.getOpcode() == X86::XACQUIRE_PREFIX && PendingGasXAcquire) {
+      Hold(HeldGasXAcquire);
       return;
     }
     if (Inst.getOpcode() == X86::DATA16_PREFIX && PendingGasData16) {
@@ -6227,13 +6263,20 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       HeldGasAddr = false;
     if (Inst.getFlags() & X86::IP_HAS_XRELEASE)
       HeldGasXRelease = false;
-    // XRELEASE before a locked instruction goes with it when the instruction
-    // has a segment, 0x67 or 0x66 prefix: GNU as puts those first.
-    if (HeldGasXRelease && gasPrefixBeforeXRelease(Inst, AddrTaken)) {
-      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_XRELEASE |
-                    X86::IP_GAS_PREFIX_ORDER);
+    // XACQUIRE or XRELEASE before an instruction it can go with goes with it
+    // when the instruction has a segment, 0x67 or 0x66 prefix: GNU as puts
+    // those first.
+    if (HeldGasXRelease && gasPrefixBeforeHLE(Inst, AddrTaken, false)) {
+      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_XRELEASE);
       HeldGasXRelease = false;
     }
+    if (HeldGasXAcquire && gasPrefixBeforeHLE(Inst, AddrTaken, true)) {
+      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_XACQUIRE);
+      HeldGasXAcquire = false;
+    }
+    if (Inst.getFlags() & (X86::IP_HAS_XRELEASE | X86::IP_HAS_XACQUIRE) &&
+        gasPrefixBeforeHLE(Inst, AddrTaken, false))
+      Inst.setFlags(Inst.getFlags() | X86::IP_GAS_PREFIX_ORDER);
     // With the address size taken by the instruction, the other prefixes go
     // with it too, in GNU as's order (0x67, 0x66, then XRELEASE).
     if (AddrTaken &&

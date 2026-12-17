@@ -451,12 +451,15 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
   else if (Flags & X86::IP_USE_DISP32 || OtherSizeNear)
     O << "\t{disp32}";
 
-  // XRELEASE with LOCK (see IP_GAS_PREFIX_ORDER) is a statement of its own
-  // before it: the parser takes LOCK only as the start of the instruction.
+  // XACQUIRE or XRELEASE with LOCK (see IP_GAS_PREFIX_ORDER) is a statement
+  // of its own before it: the parser takes LOCK only as the start of the
+  // instruction.
   bool Locked = (TSFlags & X86II::LOCK) || (Flags & X86::IP_HAS_LOCK);
   bool XReleaseFirst = Locked && Flags & X86::IP_GAS_PREFIX_ORDER &&
                        Flags & X86::IP_HAS_XRELEASE &&
                        !(Flags & X86::IP_HAS_REPEAT_NE);
+  if (Flags & X86::IP_HAS_XACQUIRE)
+    O << "\txacquire\t";
   if (XReleaseFirst)
     O << "\txrelease\t";
   if (Locked)

@@ -961,6 +961,8 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
     EmitRep();
     if (XRelease)
       emitByte(0xF3, CB);
+    if (Flags & X86::IP_HAS_XACQUIRE)
+      emitByte(0xF2, CB);
     if (TSFlags & X86II::LOCK || Flags & X86::IP_HAS_LOCK)
       emitByte(0xF0, CB);
   }

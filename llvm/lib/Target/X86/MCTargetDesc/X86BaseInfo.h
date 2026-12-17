@@ -88,6 +88,10 @@ enum IPREFIXES {
   // order (segment, 0x67, 0x66, REP or XRELEASE, LOCK); IP_HAS_OP_SIZE adds
   // a 0x66 the instruction does not need.
   IP_GAS_PREFIX_ORDER = 1U << 21,
+  // GNU as syntax: XACQUIRE written before a locked instruction or XCHG
+  // whose segment, 0x67 or 0x66 prefix GNU as puts ahead of it (with
+  // IP_GAS_PREFIX_ORDER).
+  IP_HAS_XACQUIRE = 1U << 22,
 };
 
 enum OperandType : unsigned {
