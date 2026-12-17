@@ -405,6 +405,15 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
   if (OtherSize && !In16)
     O << "\tdata16\t";
 
+  // XRELEASE with DATA16 (see IP_GAS_PREFIX_ORDER) comes first, so that the
+  // DATA16 after it reads back as going with the instruction.
+  bool GasOpSize =
+      Flags & X86::IP_GAS_PREFIX_ORDER && Flags & X86::IP_HAS_OP_SIZE && !In16;
+  bool XReleaseFirst = GasOpSize && Flags & X86::IP_HAS_XRELEASE &&
+                       !(Flags & X86::IP_HAS_REPEAT_NE);
+  if (XReleaseFirst)
+    O << "\txrelease\t";
+
   // Determine where the memory operand starts, if present
   int MemoryOperand = X86II::getMemoryOperandNo(TSFlags);
   if (MemoryOperand != -1)
@@ -424,7 +433,7 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
       O << "\taddr16\t";
   }
   // DATA16 written with ADDR16 (see IP_GAS_PREFIX_ORDER), after it.
-  if (Flags & X86::IP_GAS_PREFIX_ORDER && Flags & X86::IP_HAS_OP_SIZE && !In16)
+  if (GasOpSize)
     O << "\tdata16\t";
 
   // Pseudo prefixes come first: the parser takes them only at the start
@@ -459,7 +468,7 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
 
   if (Flags & X86::IP_HAS_REPEAT_NE)
     O << "\trepne\t";
-  else if (Flags & X86::IP_HAS_XRELEASE)
+  else if (Flags & X86::IP_HAS_XRELEASE && !XReleaseFirst)
     O << "\txrelease\t";
   else if (Flags & X86::IP_HAS_REPEAT)
     O << "\trep\t";

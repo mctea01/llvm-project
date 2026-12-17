@@ -57,7 +57,7 @@
 # T32-NEXT: addr16 data16 movl %eax, 4660
 # T32-NEXT: addr16 xrelease movl %eax, 4660
 # T32-NEXT: addr16 xrelease movl %eax, 4660
-# T32-NEXT: addr16 data16 xrelease movl %eax, 4660
+# T32-NEXT: xrelease addr16 data16 movl %eax, 4660
 # T32-NEXT: addr16 data16 addl $1, 4660
 # T32-NEXT: addr16 data16 incl 4660
 # T32-NEXT: callw c

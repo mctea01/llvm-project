@@ -47,6 +47,12 @@
 # E32-NEXT: data16 # encoding: [0x66]
 # E32-NEXT: addr16 # encoding: [0x67]
 # E32-NEXT: rep movsb (%esi), %es:(%edi) # encoding: [0xf3,0xa4]
+## DATA16 written after an XRELEASE the store takes goes with it, after F3.
+# E32-NEXT: xrelease data16 movl %eax, 4660 # encoding: [0xf3,0x66,0x89,0x05,0x34,0x12,0x00,0x00]
+# E32-NEXT: xrelease data16 movl %eax, %fs:4660 # encoding: [0xf3,0x64,0x66,0x89,0x05,0x34,0x12,0x00,0x00]
+# E32-NEXT: xrelease addr16 data16 movl %eax, 4660 # encoding: [0xf3,0x67,0x66,0x89,0x06,0x34,0x12]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: xrelease movl %eax, 4660 # encoding: [0xf3,0x89,0x05,0x34,0x12,0x00,0x00]
 
 # D32:      lock repne addw %ax, (%ebx)
 # D32-NEXT: lock repne addl %eax, %fs:(%ebx)
@@ -89,6 +95,10 @@
 	data16 xacquire lock addl %eax, (%ebx)
 	xrelease data16 xchgl %eax, (%ebx)
 	data16 addr16 rep movsb
+	xrelease data16 movl %eax, 0x1234
+	xrelease data16 movl %eax, %fs:0x1234
+	xrelease data16 addr16 movl %eax, 0x1234
+	data16 xrelease movl %eax, 0x1234
 
 #--- 64.s
 	xacquire lock addw %ax, (%rbx)

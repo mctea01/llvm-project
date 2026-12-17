@@ -6227,12 +6227,21 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                      setModRMOtherAddrSize(Inst));
     if (AddrTaken)
       HeldGasAddr = false;
+    // DATA16 written after an XRELEASE that the instruction takes (a store
+    // in its ModRM form) goes with it too, after F3 as written.
+    bool Data16AfterXRelease = false;
+    if (Inst.getFlags() & X86::IP_HAS_XRELEASE && HeldGasXRelease &&
+        HeldGasData16) {
+      auto XR = llvm::find(HeldGasOrder, &HeldGasXRelease);
+      auto D16 = llvm::find(HeldGasOrder, &HeldGasData16);
+      Data16AfterXRelease = XR < D16 && D16 != HeldGasOrder.end();
+    }
     if (Inst.getFlags() & X86::IP_HAS_XRELEASE)
       HeldGasXRelease = false;
     // With the address size taken by the instruction, DATA16 goes with it
     // too, in GNU as's order (0x67, then 0x66). XRELEASE stays first, in the
     // upstream order that llvm-objdump reads.
-    if (AddrTaken && HeldGasData16) {
+    if ((AddrTaken || Data16AfterXRelease) && HeldGasData16) {
       Inst.setFlags(Inst.getFlags() | X86::IP_GAS_PREFIX_ORDER |
                     X86::IP_HAS_OP_SIZE);
       HeldGasData16 = false;
