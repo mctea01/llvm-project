@@ -204,11 +204,18 @@ class X86AsmParser : public MCTargetAsmParser {
   // back the same way, so that ADDR16 or ADDR32 after it still reaches the
   // instruction. It is emitted as a statement of its own before it.
   bool PendingGasXAcquire = false, HeldGasXAcquire = false;
+  // The held prefixes, in the order written.
+  SmallVector<bool *, 4> HeldGasOrder;
+  void holdGasPrefix(bool &Held) {
+    Held = true;
+    HeldGasOrder.push_back(&Held);
+  }
   void flushHeldGasXRelease(MCStreamer &Out) {
-    // XRELEASE or XACQUIRE first, as upstream puts it and llvm-objdump reads
-    // it, then 0x67 and 0x66 in GNU as's order.
-    for (bool *Held :
-         {&HeldGasXRelease, &HeldGasXAcquire, &HeldGasAddr, &HeldGasData16}) {
+    // The prefixes the instruction did not take, in the order written, as
+    // when each was emitted on its own.
+    SmallVector<bool *, 4> Order;
+    std::swap(Order, HeldGasOrder);
+    for (bool *Held : Order) {
       if (!*Held)
         continue;
       *Held = false;
@@ -6185,7 +6192,7 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     auto Hold = [&](bool &Held) {
       if (Held)
         flushHeldGasXRelease(Out);
-      Held = true;
+      holdGasPrefix(Held);
     };
     if (Inst.getOpcode() == X86::XRELEASE_PREFIX && PendingGasXRelease) {
       Hold(HeldGasXRelease);

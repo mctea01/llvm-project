@@ -3,7 +3,9 @@
 ## first, in the upstream order, which llvm-objdump reads back with every
 ## prefix (GNU as puts F2 or F3 after the segment, 0x67 and 0x66; both orders
 ## are valid). ADDR16 written after XACQUIRE still reaches the instruction,
-## which takes a 16-bit displacement. The text output reads back the same.
+## which takes a 16-bit displacement. Prefixes the instruction does not take
+## come out in the order written, as when each is on its own line. The text
+## output reads back the same.
 # RUN: rm -rf %t && split-file %s %t
 # RUN: llvm-mc -triple i386 -show-encoding %t/32.s | FileCheck %s --check-prefix=E32
 # RUN: llvm-mc -triple i386 %t/32.s | llvm-mc -triple i386 -show-encoding | FileCheck %s --check-prefix=E32
@@ -33,6 +35,18 @@
 # E32-NEXT: addr16 lock addl %eax, 18 # encoding: [0x67,0xf0,0x01,0x06,0x12,0x00]
 # E32-NEXT: xacquire # encoding: [0xf2]
 # E32-NEXT: addr16 lock addl %eax, 18 # encoding: [0x67,0xf0,0x01,0x06,0x12,0x00]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: xrelease # encoding: [0xf3]
+# E32-NEXT: movl %eax, (%ebx) # encoding: [0x89,0x03]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: xacquire # encoding: [0xf2]
+# E32-NEXT: lock addl %eax, (%ebx) # encoding: [0xf0,0x01,0x03]
+# E32-NEXT: xrelease # encoding: [0xf3]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: xchgl %eax, (%ebx) # encoding: [0x87,0x03]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: addr16 # encoding: [0x67]
+# E32-NEXT: rep movsb (%esi), %es:(%edi) # encoding: [0xf3,0xa4]
 
 # D32:      lock repne addw %ax, (%ebx)
 # D32-NEXT: lock repne addl %eax, %fs:(%ebx)
@@ -71,6 +85,10 @@
 	addr16 xrelease movl %eax, 0x1234
 	addr16 xacquire lock addl %eax, 0x12
 	xacquire addr16 lock addl %eax, 0x12
+	data16 xrelease movl %eax, (%ebx)
+	data16 xacquire lock addl %eax, (%ebx)
+	xrelease data16 xchgl %eax, (%ebx)
+	data16 addr16 rep movsb
 
 #--- 64.s
 	xacquire lock addw %ax, (%rbx)
