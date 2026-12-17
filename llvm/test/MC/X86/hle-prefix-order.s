@@ -53,6 +53,12 @@
 # E32-NEXT: xrelease addr16 data16 movl %eax, 4660 # encoding: [0xf3,0x67,0x66,0x89,0x06,0x34,0x12]
 # E32-NEXT: data16 # encoding: [0x66]
 # E32-NEXT: xrelease movl %eax, 4660 # encoding: [0xf3,0x89,0x05,0x34,0x12,0x00,0x00]
+## DATA16 written twice lets the XRELEASE before it go on its own, and the
+## store keeps its moffs form, in the object and in the text output alike.
+# E32-NEXT: xrelease # encoding: [0xf3]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: data16 # encoding: [0x66]
+# E32-NEXT: movl %eax, 4660 # encoding: [0xa3,0x34,0x12,0x00,0x00]
 
 # D32:      lock repne addw %ax, (%ebx)
 # D32-NEXT: lock repne addl %eax, %fs:(%ebx)
@@ -99,6 +105,7 @@
 	xrelease data16 movl %eax, %fs:0x1234
 	xrelease data16 addr16 movl %eax, 0x1234
 	data16 xrelease movl %eax, 0x1234
+	xrelease data16 data16 movl %eax, 0x1234
 
 #--- 64.s
 	xacquire lock addw %ax, (%rbx)

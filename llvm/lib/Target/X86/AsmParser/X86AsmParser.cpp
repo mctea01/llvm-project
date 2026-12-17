@@ -5569,12 +5569,13 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
       NewOpc = Ad16 ? X86::MOV32mr : 0, Reg = X86::EAX;
       break;
     }
-    if (NewOpc && !is64BitMode()) {
+    // Only while XRELEASE is still held for it: a prefix written twice after
+    // it lets XRELEASE go as a statement of its own, and the moffs form stays.
+    if (NewOpc && !is64BitMode() && HeldGasXRelease) {
       MCInst New;
       New.setOpcode(NewOpc);
       New.setLoc(Inst.getLoc());
-      New.setFlags(Inst.getFlags() |
-                   (HeldGasXRelease ? unsigned(X86::IP_HAS_XRELEASE) : 0));
+      New.setFlags(Inst.getFlags() | X86::IP_HAS_XRELEASE);
       New.addOperand(MCOperand::createReg(0));
       New.addOperand(MCOperand::createImm(1));
       New.addOperand(MCOperand::createReg(0));
