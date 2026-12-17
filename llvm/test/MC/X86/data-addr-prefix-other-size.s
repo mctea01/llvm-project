@@ -6,10 +6,13 @@
 # RUN: llvm-mc -triple i386 -filetype=obj %t/32.s | llvm-objdump -d - | FileCheck %s --check-prefix=O32
 # RUN: llvm-mc -triple i386 %t/32.s | FileCheck %s --check-prefix=T32
 # RUN: llvm-mc -triple i386 %t/32.s | llvm-mc -triple i386 -filetype=obj | llvm-objdump -d - | FileCheck %s --check-prefix=O32
+## Intel syntax output writes the prefixes too and reads back the same.
+# RUN: llvm-mc -triple i386 -output-asm-variant=1 %t/32.s | llvm-mc -triple i386 -x86-asm-syntax=intel -filetype=obj | llvm-objdump -d - | FileCheck %s --check-prefix=O32
 # RUN: llvm-mc -triple i386 -filetype=obj %t/16.s | llvm-objdump -d --triple=i386-linux-code16 - | FileCheck %s --check-prefix=O16
 # RUN: llvm-mc -triple i386 %t/16.s | FileCheck %s --check-prefix=T16
 # RUN: llvm-mc -triple i386 %t/16.s | llvm-mc -triple i386 -filetype=obj | llvm-objdump -d --triple=i386-linux-code16 - | FileCheck %s --check-prefix=O16
 # RUN: llvm-mc -triple i386 -filetype=obj %t/intel16.s | llvm-objdump -d --triple=i386-linux-code16 - | FileCheck %s --check-prefix=I16
+# RUN: llvm-mc -triple i386 -output-asm-variant=1 %t/intel16.s | llvm-mc -triple i386 -x86-asm-syntax=intel -filetype=obj | llvm-objdump -d --triple=i386-linux-code16 - | FileCheck %s --check-prefix=I16
 # RUN: llvm-mc -triple x86_64 -filetype=obj %t/64.s | llvm-objdump -d - | FileCheck %s --check-prefix=O64
 # RUN: llvm-mc -triple x86_64 %t/64.s | FileCheck %s --check-prefix=T64
 ## llvm-mc reads the printed "addr32 movl %eax, 4660" back as the longer
@@ -40,6 +43,17 @@
 # O32-NEXT: 110: 67 66 83 06 34 12 01
 # O32-NEXT: 117: 67 66 ff 06 34 12
 # O32-NEXT: 11d: 66 e8 00 00
+# O32:      121: 90
+## A DATA16 the instruction does not need is kept, as on its own line; XRELEASE
+## goes after the segment and 0x67 and before LOCK.
+# O32-NEXT: 122: 67 66 66 a3 34 12
+# O32-NEXT: 128: 67 f3
+# O32-NEXT: 12a: f0
+# O32-NEXT: 12b: 01 06
+# O32-NEXT: 12d: 12 00
+# O32-NEXT: 12f: 64 f3
+# O32-NEXT: 131: f0
+# O32-NEXT: 132: 01 03
 # T32:      data16 jmp a
 # T32-NEXT: data16 je a
 # T32:      data16 jmp b
@@ -57,6 +71,9 @@
 # T32-NEXT: addr16 data16 addl $1, 4660
 # T32-NEXT: addr16 data16 incl 4660
 # T32-NEXT: callw c
+# T32:      addr16 data16 movw %ax, 4660
+# T32-NEXT: addr16 xrelease lock addl %eax, 18
+# T32-NEXT: xrelease lock addl %eax, %fs:(%ebx)
 
 # O16:      0: 66 eb 03
 # O16-NEXT: 3: 66 74 00
@@ -100,6 +117,9 @@ b:	nop
 	data16 addr16 incl 0x1234
 	data16 call c
 c:	nop
+	addr16 data16 movw %ax, 0x1234
+	addr16 xrelease lock addl %eax, 0x12
+	xrelease lock addl %eax, %fs:(%ebx)
 
 #--- 16.s
 	.code16

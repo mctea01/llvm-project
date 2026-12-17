@@ -40,7 +40,15 @@ void X86IntelInstPrinter::printRegName(raw_ostream &OS, MCRegister Reg) {
 void X86IntelInstPrinter::printInst(const MCInst *MI, uint64_t Address,
                                     StringRef Annot, const MCSubtargetInfo &STI,
                                     raw_ostream &OS) {
+  // A CALL of the other operand size: Intel syntax has one mnemonic for
+  // both, so the prefix is written, DATA16 as a statement of its own and
+  // DATA32 with the instruction, as for a branch (see printInstFlags).
+  unsigned Opc = MI->getOpcode();
+  if (Opc == X86::CALLpcrel16 && STI.hasFeature(X86::Is32Bit))
+    OS << "\tdata16\t";
   printInstFlags(MI, OS, STI);
+  if (Opc == X86::CALLpcrel32 && STI.hasFeature(X86::Is16Bit))
+    OS << "\tdata32\t";
 
   // In 16-bit mode, print data16 as data32.
   if (MI->getOpcode() == X86::DATA16_PREFIX &&

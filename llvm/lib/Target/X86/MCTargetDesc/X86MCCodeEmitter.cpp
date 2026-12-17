@@ -951,9 +951,12 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
       emitByte(0x66, CB);
     EmitRep();
   }
-  // GNU as's order: the operand size, then REP or XRELEASE, then LOCK.
+  // GNU as's order: the operand size, then REP or XRELEASE, then LOCK. A
+  // DATA16 the instruction does not need is kept, as on its own line.
   if (GasOrder) {
-    if (Needs66 || Flags & X86::IP_HAS_OP_SIZE)
+    if (Needs66)
+      emitByte(0x66, CB);
+    if (Flags & X86::IP_HAS_OP_SIZE)
       emitByte(0x66, CB);
     EmitRep();
     if (XRelease)

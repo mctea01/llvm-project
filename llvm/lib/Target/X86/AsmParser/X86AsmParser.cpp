@@ -200,6 +200,7 @@ class X86AsmParser : public MCTargetAsmParser {
   // line, held back too: a MOV with a moffs operand takes it as its address
   // size, which decides the size of the offset.
   bool PendingGasAddr = false, HeldGasAddr = false;
+  bool gasPrefixBeforeXRelease(const MCInst &Inst, bool Has67);
   void flushHeldGasXRelease(MCStreamer &Out) {
     // In GNU as's order: 0x67, 0x66, then XRELEASE.
     for (bool *Held : {&HeldGasAddr, &HeldGasData16, &HeldGasXRelease}) {
@@ -6164,6 +6165,25 @@ bool X86AsmParser::needsVEX3(const MCInst &Inst) {
   return false;
 }
 
+// A locked instruction with a segment, 0x67 or 0x66 prefix of its own, which
+// GNU as puts before an XRELEASE written ahead of the instruction.
+bool X86AsmParser::gasPrefixBeforeXRelease(const MCInst &Inst, bool Has67) {
+  const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
+  uint64_t TS = Desc.TSFlags;
+  if (!(TS & X86II::LOCK || Inst.getFlags() & X86::IP_HAS_LOCK))
+    return false;
+  int Mem = X86II::getMemoryOperandNo(TS);
+  if (Mem >= 0) {
+    Mem += X86II::getOperandBias(Desc);
+    if (Inst.getOperand(Mem + X86::AddrSegmentReg).getReg())
+      return true;
+  }
+  if (Has67 || X86_MC::needsAddressSizeOverride(Inst, getSTI(), Mem, TS))
+    return true;
+  uint64_t OpSize = TS & X86II::OpSizeMask;
+  return is16BitMode() ? OpSize == X86II::OpSize32 : OpSize == X86II::OpSize16;
+}
+
 void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                    MCStreamer &Out) {
   // GNU as syntax: hold XRELEASE written before an instruction on its line
@@ -6207,6 +6227,13 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       HeldGasAddr = false;
     if (Inst.getFlags() & X86::IP_HAS_XRELEASE)
       HeldGasXRelease = false;
+    // XRELEASE before a locked instruction goes with it when the instruction
+    // has a segment, 0x67 or 0x66 prefix: GNU as puts those first.
+    if (HeldGasXRelease && gasPrefixBeforeXRelease(Inst, AddrTaken)) {
+      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_XRELEASE |
+                    X86::IP_GAS_PREFIX_ORDER);
+      HeldGasXRelease = false;
+    }
     // With the address size taken by the instruction, the other prefixes go
     // with it too, in GNU as's order (0x67, 0x66, then XRELEASE).
     if (AddrTaken &&
