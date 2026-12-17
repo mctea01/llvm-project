@@ -85,13 +85,10 @@ enum IPREFIXES {
   // REP); IP_HAS_OP_SIZE adds a 0x66 the instruction does not need.
   IP_NASM_PREFIX_ORDER = 1U << 20,
   // GNU as syntax: the legacy prefixes written on the line go in GNU as's
-  // order (segment, 0x67, 0x66, REP or XRELEASE, LOCK); IP_HAS_OP_SIZE adds
+  // order (segment, 0x67, 0x66, REP, LOCK; XRELEASE still comes first, as
+  // upstream puts it and llvm-objdump reads it); IP_HAS_OP_SIZE adds
   // a 0x66 the instruction does not need.
   IP_GAS_PREFIX_ORDER = 1U << 21,
-  // GNU as syntax: XACQUIRE written before a locked instruction or XCHG
-  // whose segment, 0x67 or 0x66 prefix GNU as puts ahead of it (with
-  // IP_GAS_PREFIX_ORDER).
-  IP_HAS_XACQUIRE = 1U << 22,
 };
 
 enum OperandType : unsigned {

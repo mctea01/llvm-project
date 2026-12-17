@@ -201,13 +201,14 @@ class X86AsmParser : public MCTargetAsmParser {
   // size, which decides the size of the offset.
   bool PendingGasAddr = false, HeldGasAddr = false;
   // GNU as syntax: XACQUIRE written before the instruction on its line, held
-  // back the same way.
+  // back the same way, so that ADDR16 or ADDR32 after it still reaches the
+  // instruction. It is emitted as a statement of its own before it.
   bool PendingGasXAcquire = false, HeldGasXAcquire = false;
-  bool gasPrefixBeforeHLE(const MCInst &Inst, bool Has67, bool Acquire);
   void flushHeldGasXRelease(MCStreamer &Out) {
-    // In GNU as's order: 0x67, 0x66, then XRELEASE or XACQUIRE.
+    // XRELEASE or XACQUIRE first, as upstream puts it and llvm-objdump reads
+    // it, then 0x67 and 0x66 in GNU as's order.
     for (bool *Held :
-         {&HeldGasAddr, &HeldGasData16, &HeldGasXRelease, &HeldGasXAcquire}) {
+         {&HeldGasXRelease, &HeldGasXAcquire, &HeldGasAddr, &HeldGasData16}) {
       if (!*Held)
         continue;
       *Held = false;
@@ -6174,48 +6175,6 @@ bool X86AsmParser::needsVEX3(const MCInst &Inst) {
   return false;
 }
 
-// An instruction XACQUIRE or XRELEASE goes with (Intel SDM, "Hardware Lock
-// Elision": a locked instruction, XCHG with memory, and for XRELEASE a MOV
-// store) that has a segment, 0x67 or 0x66 prefix of its own, which GNU as
-// puts before the XACQUIRE or XRELEASE written ahead of the instruction.
-bool X86AsmParser::gasPrefixBeforeHLE(const MCInst &Inst, bool Has67,
-                                      bool Acquire) {
-  const MCInstrDesc &Desc = MII.get(Inst.getOpcode());
-  uint64_t TS = Desc.TSFlags;
-  bool HLE = TS & X86II::LOCK || Inst.getFlags() & X86::IP_HAS_LOCK;
-  switch (Inst.getOpcode()) {
-  case X86::XCHG8rm:
-  case X86::XCHG16rm:
-  case X86::XCHG32rm:
-  case X86::XCHG64rm:
-    HLE = true;
-    break;
-  case X86::MOV8mr:
-  case X86::MOV16mr:
-  case X86::MOV32mr:
-  case X86::MOV64mr:
-  case X86::MOV8mi:
-  case X86::MOV16mi:
-  case X86::MOV32mi:
-  case X86::MOV64mi32:
-    HLE |= !Acquire;
-    break;
-  }
-  if (!HLE || Inst.getFlags() & (X86::IP_HAS_REPEAT | X86::IP_HAS_REPEAT_NE))
-    return false;
-  int Mem = X86II::getMemoryOperandNo(TS);
-  if (Mem >= 0) {
-    Mem += X86II::getOperandBias(Desc);
-    if (Inst.getOperand(Mem + X86::AddrSegmentReg).getReg())
-      return true;
-  }
-  if (Has67 || Inst.getFlags() & X86::IP_HAS_AD_SIZE ||
-      X86_MC::needsAddressSizeOverride(Inst, getSTI(), Mem, TS))
-    return true;
-  uint64_t OpSize = TS & X86II::OpSizeMask;
-  return is16BitMode() ? OpSize == X86II::OpSize32 : OpSize == X86II::OpSize16;
-}
-
 void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                    MCStreamer &Out) {
   // GNU as syntax: hold XRELEASE written before an instruction on its line
@@ -6263,26 +6222,12 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       HeldGasAddr = false;
     if (Inst.getFlags() & X86::IP_HAS_XRELEASE)
       HeldGasXRelease = false;
-    // XACQUIRE or XRELEASE before an instruction it can go with goes with it
-    // when the instruction has a segment, 0x67 or 0x66 prefix: GNU as puts
-    // those first.
-    if (HeldGasXRelease && gasPrefixBeforeHLE(Inst, AddrTaken, false)) {
-      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_XRELEASE);
-      HeldGasXRelease = false;
-    }
-    if (HeldGasXAcquire && gasPrefixBeforeHLE(Inst, AddrTaken, true)) {
-      Inst.setFlags(Inst.getFlags() | X86::IP_HAS_XACQUIRE);
-      HeldGasXAcquire = false;
-    }
-    if (Inst.getFlags() & (X86::IP_HAS_XRELEASE | X86::IP_HAS_XACQUIRE) &&
-        gasPrefixBeforeHLE(Inst, AddrTaken, false))
-      Inst.setFlags(Inst.getFlags() | X86::IP_GAS_PREFIX_ORDER);
-    // With the address size taken by the instruction, the other prefixes go
-    // with it too, in GNU as's order (0x67, 0x66, then XRELEASE).
-    if (AddrTaken &&
-        (HeldGasData16 || Inst.getFlags() & X86::IP_HAS_XRELEASE)) {
+    // With the address size taken by the instruction, DATA16 goes with it
+    // too, in GNU as's order (0x67, then 0x66). XRELEASE stays first, in the
+    // upstream order that llvm-objdump reads.
+    if (AddrTaken && HeldGasData16) {
       Inst.setFlags(Inst.getFlags() | X86::IP_GAS_PREFIX_ORDER |
-                    (HeldGasData16 ? unsigned(X86::IP_HAS_OP_SIZE) : 0));
+                    X86::IP_HAS_OP_SIZE);
       HeldGasData16 = false;
     }
     flushHeldGasXRelease(Out);

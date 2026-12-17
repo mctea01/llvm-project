@@ -906,7 +906,7 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
   bool GasOrder = Flags & X86::IP_GAS_PREFIX_ORDER;
   bool XRelease =
       (Flags & X86::IP_HAS_XRELEASE) && !(Flags & X86::IP_HAS_REPEAT);
-  if (XRelease && !GasOrder)
+  if (XRelease)
     emitByte(0xF3, CB);
   bool Needs66 =
       (TSFlags & X86II::OpSizeMask) ==
@@ -951,18 +951,14 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
       emitByte(0x66, CB);
     EmitRep();
   }
-  // GNU as's order: the operand size, then REP or XRELEASE, then LOCK. A
-  // DATA16 the instruction does not need is kept, as on its own line.
+  // GNU as's order: the operand size, then REP, then LOCK. A DATA16 the
+  // instruction does not need is kept, as on its own line.
   if (GasOrder) {
     if (Needs66)
       emitByte(0x66, CB);
     if (Flags & X86::IP_HAS_OP_SIZE)
       emitByte(0x66, CB);
     EmitRep();
-    if (XRelease)
-      emitByte(0xF3, CB);
-    if (Flags & X86::IP_HAS_XACQUIRE)
-      emitByte(0xF2, CB);
     if (TSFlags & X86II::LOCK || Flags & X86::IP_HAS_LOCK)
       emitByte(0xF0, CB);
   }

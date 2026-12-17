@@ -27,33 +27,23 @@
 # O32-NEXT: e0: 67 03 06 12 00
 # O32-NEXT: e5: 67 ff 06 34 12
 # O32-NEXT: ea: 67 c7 06 10 00 05 00 00 00
-## More than one prefix on the line: all of them are applied, in GNU as's
-## order (67, 66, then f3). llvm-objdump splits an XRELEASE store.
+## More than one prefix on the line: all of them are applied, 67 then 66 in
+## GNU as's order. XRELEASE stays first, in the upstream order that
+## llvm-objdump reads (GNU as puts it after 67 and 66).
 # O32-NEXT: f3: 67 66 a3 34 12
 # O32-NEXT: f8: 67 66 a3 34 12
-# O32-NEXT: fd: 67 f3
-# O32-NEXT: ff: 89 06
-# O32-NEXT: 101: 34 12
-# O32-NEXT: 103: 67 f3
-# O32-NEXT: 105: 89 06
-# O32-NEXT: 107: 34 12
-# O32-NEXT: 109: 67 66 f3
-# O32-NEXT: 10c: 89 06
-# O32-NEXT: 10e: 34 12
+# O32-NEXT: fd: f3 67 89 06 34 12 addr16 rep movl %eax, 0x1234
+# O32-NEXT: 103: f3 67 89 06 34 12 addr16 rep movl %eax, 0x1234
+# O32-NEXT: 109: f3 67 66 89 06 34 12 addr16 rep movw %ax, 0x1234
 # O32-NEXT: 110: 67 66 83 06 34 12 01
 # O32-NEXT: 117: 67 66 ff 06 34 12
 # O32-NEXT: 11d: 66 e8 00 00
 # O32:      121: 90
-## A DATA16 the instruction does not need is kept, as on its own line; XRELEASE
-## goes after the segment and 0x67 and before LOCK.
+## A DATA16 the instruction does not need is kept, as on its own line.
+## XRELEASE before a locked instruction stays first too.
 # O32-NEXT: 122: 67 66 66 a3 34 12
-# O32-NEXT: 128: 67 f3
-# O32-NEXT: 12a: f0
-# O32-NEXT: 12b: 01 06
-# O32-NEXT: 12d: 12 00
-# O32-NEXT: 12f: 64 f3
-# O32-NEXT: 131: f0
-# O32-NEXT: 132: 01 03
+# O32-NEXT: 128: f3 67 f0 01 06 12 00 addr16 lock rep addl %eax, 0x12
+# O32-NEXT: 12f: f3 64 f0 01 03 lock rep addl %eax, %fs:(%ebx)
 # T32:      data16 jmp a
 # T32-NEXT: data16 je a
 # T32:      data16 jmp b
@@ -72,8 +62,10 @@
 # T32-NEXT: addr16 data16 incl 4660
 # T32-NEXT: callw c
 # T32:      addr16 data16 movw %ax, 4660
-# T32-NEXT: addr16 xrelease lock addl %eax, 18
-# T32-NEXT: xrelease lock addl %eax, %fs:(%ebx)
+# T32-NEXT: xrelease
+# T32-NEXT: addr16 lock addl %eax, 18
+# T32-NEXT: xrelease
+# T32-NEXT: lock addl %eax, %fs:(%ebx)
 
 # O16:      0: 66 eb 03
 # O16-NEXT: 3: 66 74 00

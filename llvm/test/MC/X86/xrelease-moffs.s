@@ -9,17 +9,16 @@
 ## Lock Elision"), so, as in GNU as, XRELEASE on the same line as a store of the
 ## accumulator to a direct address gives that form instead of the moffs form.
 ## On a line of its own, or after ";", XRELEASE is a prefix by itself and the
-## store keeps the moffs form. With a segment or 0x66 prefix the bytes are in
-## GNU as's order, F3 after them.
+## store keeps the moffs form.
 
 .ifndef CODE16
 # CHECK:      xrelease movl %eax, 4660 # encoding: [0xf3,0x89,0x05,0x34,0x12,0x00,0x00]
 xrelease movl %eax, 0x1234
 # CHECK:      xrelease movb %al, 4660 # encoding: [0xf3,0x88,0x05,0x34,0x12,0x00,0x00]
 xrelease movb %al, 0x1234
-# CHECK:      xrelease movw %ax, 4660 # encoding: [0x66,0xf3,0x89,0x05,0x34,0x12,0x00,0x00]
+# CHECK:      xrelease movw %ax, 4660 # encoding: [0xf3,0x66,0x89,0x05,0x34,0x12,0x00,0x00]
 xrelease movw %ax, 0x1234
-# CHECK:      xrelease movl %eax, %fs:4660 # encoding: [0x64,0xf3,0x89,0x05,0x34,0x12,0x00,0x00]
+# CHECK:      xrelease movl %eax, %fs:4660 # encoding: [0xf3,0x64,0x89,0x05,0x34,0x12,0x00,0x00]
 xrelease movl %eax, %fs:0x1234
 # CHECK:      xrelease # encoding: [0xf3]
 # CHECK-NEXT: movl %eax, 4660 # encoding: [0xa3,0x34,0x12,0x00,0x00]
@@ -43,6 +42,6 @@ xrelease mov byte ptr [0x1234], al
 .code16
 # C16:      xrelease movw %ax, 4660 # encoding: [0xf3,0x89,0x06,0x34,0x12]
 xrelease movw %ax, 0x1234
-# C16:      xrelease movl %eax, 4660 # encoding: [0x66,0xf3,0x89,0x06,0x34,0x12]
+# C16:      xrelease movl %eax, 4660 # encoding: [0xf3,0x66,0x89,0x06,0x34,0x12]
 xrelease movl %eax, 0x1234
 .endif
