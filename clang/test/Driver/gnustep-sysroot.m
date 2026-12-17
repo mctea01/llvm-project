@@ -86,6 +86,26 @@
 // LDST-SAME: "-lm" "-ldl" "-lrt" "-lpthread"
 // LDST-SAME: "-l{{(std)?}}c++"
 
+// A static gnustep-base built with ICU (GSConfig.h says so) needs ICU too.
+// RUN: mkdir -p %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase
+// RUN: echo "#define GS_USE_ICU 0" > %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase/GSConfig.h
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -fuse-ld=ld -static-libobjc -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=LDST --implicit-check-not=-licu -DLIB=%t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu %s
+// RUN: echo "#define GS_USE_ICU 1" > %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase/GSConfig.h
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -fuse-ld=ld -static-libobjc -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=LDICU %s
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -fuse-ld=ld -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=LDSH --implicit-check-not=-licu -DROOT=%t %s
+// RUN: rm %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase/GSConfig.h
+// LDICU: "--no-whole-archive" "{{.*}}libffi.a" "-licui18n" "-licuuc" "-licudata" "-lm"
+
+// A relocatable link leaves the runtime unresolved.
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -fuse-ld=ld -r -### %s 2>&1 | FileCheck --check-prefix=LDOBJ %s
+
 // Only Objective-C inputs pull in the libraries; -fobjc-link-runtime asks for
 // them when linking objects. -nodefaultlibs and -nostdlib leave them out.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \

@@ -182,6 +182,22 @@ static std::optional<gnustep::Sysroot> findForLink(const ToolChain &TC,
   return S;
 }
 
+static bool usesICU(const ToolChain &TC, const gnustep::Sysroot &S) {
+  SmallString<128> P(S.ArchInclude);
+  llvm::sys::path::append(P, "GNUstepBase", "GSConfig.h");
+  auto Buf = TC.getVFS().getBufferForFile(P);
+  if (!Buf)
+    return false;
+  SmallVector<StringRef, 0> Lines;
+  (*Buf)->getBuffer().split(Lines, '\n');
+  return llvm::any_of(Lines, [](StringRef L) {
+    SmallVector<StringRef, 4> W;
+    L.split(W, ' ', -1, /*KeepEmpty=*/false);
+    return W.size() == 3 && W[0] == "#define" && W[1] == "GS_USE_ICU" &&
+           W[2].trim() == "1";
+  });
+}
+
 void gnustep::addLibraryPathArgs(const ToolChain &TC, const ArgList &Args,
                                  ArgStringList &CmdArgs, LinkStyle Style) {
   std::optional<Sysroot> S = findForLink(TC, Args);
@@ -204,7 +220,8 @@ bool gnustep::addLinkArgs(const ToolChain &TC, const ArgList &Args,
                      llvm::any_of(Inputs, [](const InputInfo &I) {
                        return I.getAction() && hasObjCSource(I.getAction());
                      });
-  if (!LinkRuntime || Args.hasArg(options::OPT_nodefaultlibs))
+  // A relocatable link leaves runtime references unresolved.
+  if (!LinkRuntime || Args.hasArg(options::OPT_nodefaultlibs, options::OPT_r))
     return false;
 
   auto LibFile = [&](StringRef Name) {
@@ -249,6 +266,11 @@ bool gnustep::addLinkArgs(const ToolChain &TC, const ArgList &Args,
           "-lmpr", "-lnetapi32", "-lshell32", "-lntdll"})
       CmdArgs.push_back(L);
   } else {
+    // Windows archives name ICU with a dependent-library directive; elsewhere
+    // GSConfig.h records whether gnustep-base was built with ICU.
+    if (usesICU(TC, *S))
+      for (const char *L : {"-licui18n", "-licuuc", "-licudata"})
+        CmdArgs.push_back(L);
     for (const char *L : {"-lm", "-ldl", "-lrt", "-lpthread"})
       CmdArgs.push_back(L);
   }
