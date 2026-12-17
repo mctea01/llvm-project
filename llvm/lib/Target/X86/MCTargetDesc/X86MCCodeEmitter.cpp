@@ -901,11 +901,13 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
   uint64_t TSFlags = MCII.get(MI.getOpcode()).TSFlags;
   // XRELEASE written before the instruction comes first, as it did when it
   // was emitted on its own.
-  if ((MI.getFlags() & X86::IP_HAS_XRELEASE) &&
-      !(MI.getFlags() & X86::IP_HAS_REPEAT))
-    emitByte(0xF3, CB);
   unsigned Flags = MI.getFlags();
   bool NasmOrder = Flags & X86::IP_NASM_PREFIX_ORDER;
+  bool GasOrder = Flags & X86::IP_GAS_PREFIX_ORDER;
+  bool XRelease =
+      (Flags & X86::IP_HAS_XRELEASE) && !(Flags & X86::IP_HAS_REPEAT);
+  if (XRelease && !GasOrder)
+    emitByte(0xF3, CB);
   bool Needs66 =
       (TSFlags & X86II::OpSizeMask) ==
       (STI.hasFeature(X86::Is16Bit) ? X86II::OpSize32 : X86II::OpSize16);
@@ -933,7 +935,7 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
     if (Flags & X86::IP_HAS_REPEAT_NE || NasmBnd)
       emitByte(0xF2, CB);
   };
-  if (!NasmOrder)
+  if (!NasmOrder && !GasOrder)
     EmitRep();
 
   // Emit the address size opcode prefix as needed.
@@ -948,6 +950,16 @@ PrefixKind X86MCCodeEmitter::emitPrefixImpl(unsigned &CurOp, const MCInst &MI,
     if (Needs66 || Branch66 || Flags & X86::IP_HAS_OP_SIZE)
       emitByte(0x66, CB);
     EmitRep();
+  }
+  // GNU as's order: the operand size, then REP or XRELEASE, then LOCK.
+  if (GasOrder) {
+    if (Needs66 || Flags & X86::IP_HAS_OP_SIZE)
+      emitByte(0x66, CB);
+    EmitRep();
+    if (XRelease)
+      emitByte(0xF3, CB);
+    if (TSFlags & X86II::LOCK || Flags & X86::IP_HAS_LOCK)
+      emitByte(0xF0, CB);
   }
 
   uint64_t Form = TSFlags & X86II::FormMask;
@@ -1511,7 +1523,8 @@ PrefixKind X86MCCodeEmitter::emitOpcodePrefix(int MemOperand, const MCInst &MI,
 
   // Emit the operand size opcode prefix and LOCK as needed, unless they went
   // in NASM's order.
-  bool NasmOrder = MI.getFlags() & X86::IP_NASM_PREFIX_ORDER;
+  bool NasmOrder =
+      MI.getFlags() & (X86::IP_NASM_PREFIX_ORDER | X86::IP_GAS_PREFIX_ORDER);
   if (!NasmOrder && !(MI.getFlags() & X86::IP_BRANCH_OTHER_OP_SIZE) &&
       (TSFlags & X86II::OpSizeMask) ==
           (STI.hasFeature(X86::Is16Bit) ? X86II::OpSize32 : X86II::OpSize16))

@@ -423,6 +423,9 @@ void X86InstPrinterCommon::printInstFlags(const MCInst *MI, raw_ostream &O,
     else if (STI.hasFeature(X86::Is32Bit))
       O << "\taddr16\t";
   }
+  // DATA16 written with ADDR16 (see IP_GAS_PREFIX_ORDER), after it.
+  if (Flags & X86::IP_GAS_PREFIX_ORDER && Flags & X86::IP_HAS_OP_SIZE && !In16)
+    O << "\tdata16\t";
 
   // Pseudo prefixes come first: the parser takes them only at the start
   // of the statement, before LOCK or REP.

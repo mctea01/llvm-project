@@ -84,6 +84,10 @@ enum IPREFIXES {
   // NASM: the legacy prefixes go in NASM's order (segment, 0x67, LOCK, 0x66,
   // REP); IP_HAS_OP_SIZE adds a 0x66 the instruction does not need.
   IP_NASM_PREFIX_ORDER = 1U << 20,
+  // GNU as syntax: the legacy prefixes written on the line go in GNU as's
+  // order (segment, 0x67, 0x66, REP or XRELEASE, LOCK); IP_HAS_OP_SIZE adds
+  // a 0x66 the instruction does not need.
+  IP_GAS_PREFIX_ORDER = 1U << 21,
 };
 
 enum OperandType : unsigned {

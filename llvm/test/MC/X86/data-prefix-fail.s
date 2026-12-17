@@ -24,7 +24,7 @@ data16 lgdt 0
 
 // X86-64:      data16    # encoding: [0x66]
 // X86-64-NEXT: callq  0  # encoding: [0xe8,A,A,A,A]
-// X86-32:      data16    # encoding: [0x66]
-// X86-32-NEXT: calll  0  # encoding: [0xe8,A,A,A,A]
+// In 32-bit mode data16 gives the call a 16-bit displacement, as GNU as does.
+// X86-32:      callw  0  # encoding: [0x66,0xe8,A,A]
 // ERR16: {{.*}}.s:[[#@LINE+1]]:1: error: redundant data16 prefix
 data16 call 0

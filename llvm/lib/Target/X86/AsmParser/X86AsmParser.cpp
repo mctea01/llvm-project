@@ -201,7 +201,8 @@ class X86AsmParser : public MCTargetAsmParser {
   // size, which decides the size of the offset.
   bool PendingGasAddr = false, HeldGasAddr = false;
   void flushHeldGasXRelease(MCStreamer &Out) {
-    for (bool *Held : {&HeldGasData16, &HeldGasAddr, &HeldGasXRelease}) {
+    // In GNU as's order: 0x67, 0x66, then XRELEASE.
+    for (bool *Held : {&HeldGasAddr, &HeldGasData16, &HeldGasXRelease}) {
       if (!*Held)
         continue;
       *Held = false;
@@ -4717,7 +4718,9 @@ bool X86AsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
   ForcedOpcodePrefix = OpcodePrefix_Default;
   ForcedDispEncoding = DispEncoding_Default;
   ForcedLongImmediate = false;
-  GasXRelease = PendingGasXRelease;
+  // XRELEASE stays with the line's instruction across the prefixes after it.
+  GasXRelease = PendingGasXRelease ||
+                (GasXRelease && (PendingGasData16 || PendingGasAddr));
   PendingGasXRelease = false;
   PendingGasData16 = false;
   PendingGasAddr = false;
@@ -5519,9 +5522,14 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
   // "Hardware Lock Elision"), so GNU as gives XRELEASE on the same line as a
   // store of the accumulator to a direct address that form, not the moffs
   // form, which would take the prefix as REP.
-  if (GasXRelease) {
+  // DATA16, ADDR16 or ADDR32 written after it leaves it for the instruction.
+  unsigned PfxOpc = Inst.getOpcode();
+  if (GasXRelease && PfxOpc != X86::DATA16_PREFIX &&
+      PfxOpc != X86::ADDR16_PREFIX && PfxOpc != X86::ADDR32_PREFIX) {
     GasXRelease = false;
     unsigned NewOpc = 0, Reg = 0;
+    // The moffs form of the mode's address size; ADDR16 or ADDR32 written
+    // on the line gives the ModRM form the other one later.
     bool Ad16 = is16BitMode();
     switch (Inst.getOpcode()) {
     case X86::MOV8o32a:
@@ -6161,36 +6169,53 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
   // GNU as syntax: hold XRELEASE written before an instruction on its line
   // (see processInstruction); emit it here otherwise.
   if (!getParser().isParsingNasm()) {
+    // The prefixes written before an instruction on its line are all held
+    // until it is known; one written twice lets the first go.
+    auto Hold = [&](bool &Held) {
+      if (Held)
+        flushHeldGasXRelease(Out);
+      Held = true;
+    };
     if (Inst.getOpcode() == X86::XRELEASE_PREFIX && PendingGasXRelease) {
-      flushHeldGasXRelease(Out);
-      HeldGasXRelease = true;
+      Hold(HeldGasXRelease);
       return;
     }
     if (Inst.getOpcode() == X86::DATA16_PREFIX && PendingGasData16) {
-      flushHeldGasXRelease(Out);
-      HeldGasData16 = true;
+      Hold(HeldGasData16);
       return;
     }
     if ((Inst.getOpcode() == X86::ADDR16_PREFIX ||
          Inst.getOpcode() == X86::ADDR32_PREFIX) &&
         PendingGasAddr) {
-      flushHeldGasXRelease(Out);
-      HeldGasAddr = true;
+      Hold(HeldGasAddr);
       return;
     }
     // DATA16 before a JMP or Jcc gives it the 16-bit operand size, which its
-    // near form needs too: E9 with 0x66 takes a 16-bit displacement.
+    // near form needs too: E9 with 0x66 takes a 16-bit displacement. A CALL
+    // takes its 16-bit form.
     if (HeldGasData16 && setBranchOtherOpSize(Inst))
       HeldGasData16 = false;
+    if (HeldGasData16 && Inst.getOpcode() == X86::CALLpcrel32) {
+      Inst.setOpcode(X86::CALLpcrel16);
+      HeldGasData16 = false;
+    }
     // ADDR16 or ADDR32 before a moffs MOV: 0x67 changes the size of the
     // offset that follows the opcode.
-    if (HeldGasAddr &&
-        (setMoffsOtherAddrSize(Inst) || setModRMOtherAddrSize(Inst)))
+    bool AddrTaken = HeldGasAddr && (setMoffsOtherAddrSize(Inst) ||
+                                     setModRMOtherAddrSize(Inst));
+    if (AddrTaken)
       HeldGasAddr = false;
     if (Inst.getFlags() & X86::IP_HAS_XRELEASE)
       HeldGasXRelease = false;
-    else
-      flushHeldGasXRelease(Out);
+    // With the address size taken by the instruction, the other prefixes go
+    // with it too, in GNU as's order (0x67, 0x66, then XRELEASE).
+    if (AddrTaken &&
+        (HeldGasData16 || Inst.getFlags() & X86::IP_HAS_XRELEASE)) {
+      Inst.setFlags(Inst.getFlags() | X86::IP_GAS_PREFIX_ORDER |
+                    (HeldGasData16 ? unsigned(X86::IP_HAS_OP_SIZE) : 0));
+      HeldGasData16 = false;
+    }
+    flushHeldGasXRelease(Out);
   }
   if (LVIInlineAsmHardening &&
       getSTI().hasFeature(X86::FeatureLVIControlFlowIntegrity))
@@ -7516,8 +7541,8 @@ bool X86AsmParser::emitNasmPrefixedText(
   };
   // LOCK is kept where it can be, and REP or REPNE only where GNU as also
   // takes it: on a string instruction, a return, or an XRELEASE store (it
-  // calls REPNE on a branch BND, which llvm-mc does not take). LOCK goes
-  // before as a byte on an instruction GNU as does not lock.
+  // rejects REP and REPNE on a jump or call). LOCK goes before as a byte on
+  // an instruction GNU as does not lock.
   SmallVector<unsigned, 8> Order;
   for (unsigned K = All + 1; K-- > 0;)
     Order.push_back(K);
@@ -8058,6 +8083,10 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
     MCStreamer &Out, uint64_t &ErrorInfo, bool MatchingInlineAsm) {
   X86Operand &Op = static_cast<X86Operand &>(*Operands[0]);
   SMRange EmptyRange;
+  // DATA32 in 16-bit mode, as in matchAndEmitATTInstruction: it goes with
+  // this instruction only.
+  bool Data32 = ForcedDataPrefix == X86::Is32Bit;
+  ForcedDataPrefix = 0;
   // Find one unsized memory operand, if present.
   X86Operand *UnsizedMemOp = nullptr;
   for (const auto &Op : Operands) {
@@ -8150,7 +8179,7 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
   }
 
   // In 16-bit code, RET, RETF and a CALL to a label use the 16-bit forms.
-  if (is16BitMode() && Match.empty() && !ForcedDataPrefix) {
+  if (is16BitMode() && Match.empty() && !Data32) {
     StringRef W;
     if (Mnemonic == "ret" || Mnemonic == "retn")
       W = "retw";
@@ -8252,6 +8281,10 @@ bool X86AsmParser::matchAndEmitIntelInstruction(
     if (!MatchingInlineAsm)
       while (processInstruction(Inst, Operands))
         ;
+    // DATA32 before a JMP or Jcc in 16-bit mode: the 32-bit operand size,
+    // which the matched instruction does not carry.
+    if (Data32)
+      setBranchOtherOpSize(Inst);
     Inst.setLoc(IDLoc);
     if (!MatchingInlineAsm)
       emitInstruction(Inst, Operands, Out);
