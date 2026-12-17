@@ -1029,6 +1029,7 @@ bool assemble(const Config &C, const FormatInfo &F, Messages &Msg,
   }
   MCTargetOptions MCOptions;
   MCOptions.X86RelaxRelocations = false;
+  MCOptions.NasmELFSymbols = !C.Yasm;
   std::unique_ptr<MCRegisterInfo> MRI(T->createMCRegInfo(TT));
   std::unique_ptr<MCAsmInfo> MAI(T->createMCAsmInfo(*MRI, TT, MCOptions));
   std::unique_ptr<MCSubtargetInfo> STI(T->createMCSubtargetInfo(TT, "", ""));

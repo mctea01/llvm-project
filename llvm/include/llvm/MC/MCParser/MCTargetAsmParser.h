@@ -544,6 +544,9 @@ public:
   /// 0 if the target has no such notion; and a way to change it for 16-bit
   /// memory models and USE16/USE32 segments.
   virtual unsigned getMasmCodeSize() const { return 0; }
+  /// NASM "wrt ..sym": the specifier of an ELF reference relocated against
+  /// the symbol itself, never its section symbol; 0 if none.
+  virtual uint16_t getNasmSymSpecifier() const { return 0; }
   virtual void setMasmCodeSize(unsigned Bits) {}
   /// MASM: true once 16-bit code was selected.
   virtual bool usedMasm16BitCode() const { return false; }

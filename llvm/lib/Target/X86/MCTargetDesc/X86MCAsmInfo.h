@@ -108,6 +108,8 @@ enum {
   S_TLVPPAGE,
   S_TLVPPAGEOFF,
   S_TPOFF,
+  // NASM "wrt ..sym": a plain ELF reference that keeps its symbol.
+  S_NASM_SYM,
 };
 } // namespace X86
 } // namespace llvm

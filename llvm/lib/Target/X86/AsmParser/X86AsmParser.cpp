@@ -190,6 +190,9 @@ class X86AsmParser : public MCTargetAsmParser {
   bool NasmXRelease = false;
   // NASM: LOCK is written on an instruction GNU as does not take it on.
   bool NasmLockNotLockable = false;
+  // NASM: the instruction failed to match after all; nothing else about it
+  // is reported.
+  bool NasmNoMatch = false;
   // GNU as syntax: DATA16 written before the instruction on its line, held
   // back the same way: a relaxable branch takes it as its operand size.
   bool PendingGasData16 = false, HeldGasData16 = false;
@@ -1433,6 +1436,7 @@ private:
   unsigned getMasmCodeSize() const override {
     return is64BitMode() ? 64 : is32BitMode() ? 32 : 16;
   }
+  uint16_t getNasmSymSpecifier() const override { return X86::S_NASM_SYM; }
   bool UsedMasm16BitCode = false;
   bool usedMasm16BitCode() const override { return UsedMasm16BitCode; }
   void setMasmCodeSize(unsigned Bits) override {
@@ -5629,10 +5633,11 @@ bool X86AsmParser::processInstruction(MCInst &Inst, const OperandVector &Ops) {
     if ((NasmOpSize == 16 && RelBranch) ||
         (NasmOpSize == 32 && NasmSizedMnemonic && isNasmDefault64(Opc))) {
       NasmOpSize = NasmPrefixOpSize = 0;
-      return Error(Ops[0]->getStartLoc(),
-                   Opc == X86::JRCXZ
-                       ? "invalid operand sizes for instruction"
-                       : "instruction not supported in 64-bit mode");
+      NasmNoMatch = true;
+      Error(Ops[0]->getStartLoc(),
+            Opc == X86::JRCXZ ? "invalid operand sizes for instruction"
+                              : "instruction not supported in 64-bit mode");
+      return false;
     }
   }
   // NASM assembles IRET, PUSHF, POPF and segment register pushes and pops in
@@ -6191,6 +6196,15 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
       getSTI().hasFeature(X86::FeatureLVIControlFlowIntegrity))
     applyLVICFIMitigation(Inst, Out);
 
+  if (getParser().isParsingNasm() && NasmNoMatch) {
+    SmallVector<uint8_t, 4> Pre;
+    getParser().takeNasmPrefixBytes(Pre);
+    NasmNoMatch = NasmBadA64 = NasmBadA16 = NasmAddrImpossible = false;
+    NasmBadO64 = false;
+    NasmByteImm.reset();
+    NasmWideSByteWidth = 0;
+    return;
+  }
   if (getParser().isParsingNasm()) {
     // NASM warns about an immediate that does not fit; the encoder keeps
     // its low bytes.
@@ -6313,6 +6327,13 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     };
     bool BndOk = (Desc.isBranch() || Desc.isCall() || Desc.isReturn()) &&
                  !NoBnd(Inst.getOpcode());
+    // NASM: an address size that nothing allows is an error, reported
+    // with the memory operand (where an invalid effective address stops
+    // the instruction) or here, before the instruction's own checks.
+    bool NasmBadAddr = NasmBadA64 || NasmBadA16 || NasmAddrImpossible;
+    if (NasmBadAddr && !NasmAddrImpossible)
+      getParser().printError(Inst.getLoc(),
+                             "impossible combination of address sizes");
     if (getParser().hasNasmBndPrefix() && !BndOk) {
       getParser().takeNasmPrefixBytes(Pre);
       Error(Inst.getLoc(), "bnd prefix is not allowed");
@@ -6335,7 +6356,14 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
     bool Repne = CheckPfx && (RepPfx == "repne" || RepPfx == "repnz");
     bool Jcc = Inst.getOpcode() == X86::JCC_1 ||
                Inst.getOpcode() == X86::JCC_2 || Inst.getOpcode() == X86::JCC_4;
-    if (Repne && BndOk && !Jcc) {
+    // O64 outside 64-bit mode leaves no near JMP or CALL to match, which
+    // NASM reports first.
+    unsigned BrOpc = Inst.getOpcode();
+    bool NoO64Branch =
+        NasmBadO64 && NasmKeywordSize == 0 &&
+        (BrOpc == X86::CALLpcrel16 || BrOpc == X86::CALLpcrel32 ||
+         BrOpc == X86::JMP_1 || BrOpc == X86::JMP_2 || BrOpc == X86::JMP_4);
+    if (Repne && BndOk && !Jcc && !NoO64Branch) {
       if (Inst.getOpcode() != X86::JMP_1) {
         getParser().takeNasmPrefixBytes(Pre);
         Error(Inst.getLoc(), RepPfx + " prefix is not allowed");
@@ -6392,54 +6420,10 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
         LockCR = true;
       }
     }
-    // NASM: an address size that nothing allows is an error, reported
-    // with the memory operand (where an invalid effective address stops
-    // the instruction); then come the LOCK and HLE checks, and A64 outside
-    // 64-bit mode or A16 in it is a second error.
-    if (NasmBadA64 || NasmBadA16 || NasmAddrImpossible) {
-      if (!NasmAddrImpossible)
-        getParser().printError(Inst.getLoc(),
-                               "impossible combination of address sizes");
-      warnNasmDispSize(Inst);
-      if (CheckPfx)
-        checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
-      if (NasmBadA16)
-        Error(Inst.getLoc(),
-              "16-bit addressing is not supported in 64-bit mode");
-      else if (NasmBadA64)
-        Error(Inst.getLoc(),
-              "64-bit addressing is only supported in 64-bit mode");
-      NasmBadA64 = NasmBadA16 = NasmAddrImpossible = false;
-      return;
-    }
+    // NASM: after an address size that nothing allows come the operand
+    // size checks, the LOCK and HLE checks and the segment override
+    // warning, and A64 outside 64-bit mode or A16 in it is a second error.
     warnNasmDispSize(Inst);
-    if (CheckPfx)
-      checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
-    if (LockCR)
-      Pre.push_back(0xf0);
-    // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
-    // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
-    // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
-    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR) {
-      if (llvm::is_contained(Pre, 0xf2)) {
-        Inst.setFlags(Inst.getFlags() & ~X86::IP_NASM_BND_IF_NEAR);
-      } else if (llvm::is_contained(Pre, 0xf3)) {
-        llvm::erase(Pre, 0xf3);
-        Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
-      }
-      // Assembly output cannot say "BND only if near", so the JMP would
-      // lose the prefix in one of its forms.
-      if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
-          !Out.getAssemblerPtr()) {
-        Error(Inst.getLoc(), "instruction is only supported in object output");
-        return;
-      }
-    }
-    if (AddBnd) {
-      llvm::erase(Pre, 0xf3);
-      if (!llvm::is_contained(Pre, 0xf2))
-        Pre.push_back(0xf2);
-    }
     // The operand size comes from O16, O32 or O64 or a sized mnemonic; only
     // the prefix is checked against the instruction's size.
     unsigned OpSize = NasmOpSize, PfxSize = NasmPrefixOpSize;
@@ -6526,6 +6510,66 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                Twine(is32BitMode() ? 32 : 16) + "-bit mode");
       return;
     }
+    if (NasmBadAddr) {
+      if (CheckPfx)
+        checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
+      StringRef Seg = SegPfx;
+      if (CheckPfx && is64BitMode() &&
+          (Seg == "es" || Seg == "ss" ||
+           ((Seg == "cs" || Seg == "ds") && !Jcc)))
+        Warning(Inst.getLoc(),
+                Seg + " segment override will be ignored in 64-bit mode");
+      if (NasmBadA16)
+        Error(Inst.getLoc(),
+              "16-bit addressing is not supported in 64-bit mode");
+      else if (NasmBadA64)
+        Error(Inst.getLoc(),
+              "64-bit addressing is only supported in 64-bit mode");
+      NasmBadA64 = NasmBadA16 = NasmAddrImpossible = false;
+      return;
+    }
+    if (CheckPfx)
+      checkNasmLockAndHle(Inst, Operands, Pre, RepPfx);
+    if (LockCR)
+      Pre.push_back(0xf0);
+    // BND shares NASM's REP prefix slot, so it replaces REP, REPE or
+    // XRELEASE. On a relaxable JMP that is known only after layout. A JMP
+    // that already has 0xF2 (XACQUIRE, REPNE) keeps it in either form.
+    if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR) {
+      if (llvm::is_contained(Pre, 0xf2)) {
+        Inst.setFlags(Inst.getFlags() & ~X86::IP_NASM_BND_IF_NEAR);
+      } else if (llvm::is_contained(Pre, 0xf3)) {
+        llvm::erase(Pre, 0xf3);
+        Inst.setFlags(Inst.getFlags() | X86::IP_HAS_REPEAT);
+      }
+      // Assembly output cannot say "BND only if near", so the JMP would
+      // lose the prefix in one of its forms.
+      if (Inst.getFlags() & X86::IP_NASM_BND_IF_NEAR &&
+          !Out.getAssemblerPtr()) {
+        Error(Inst.getLoc(), "instruction is only supported in object output");
+        return;
+      }
+    }
+    if (AddBnd) {
+      llvm::erase(Pre, 0xf3);
+      if (!llvm::is_contained(Pre, 0xf2))
+        Pre.push_back(0xf2);
+    }
+    // NASM: a branch hint on anything but Jcc is dropped; ES, CS, SS and DS
+    // do nothing in 64-bit mode, but CS and DS are hints on Jcc.
+    if (CheckPfx) {
+      StringRef Seg = SegPfx;
+      if (Seg == "{pt}" || Seg == "{pn}") {
+        if (!Jcc) {
+          Warning(Inst.getLoc(), "invalid branch hint prefix dropped");
+          llvm::erase(Pre, Seg == "{pt}" ? 0x3e : 0x2e);
+        }
+      } else if (is64BitMode() && (Seg == "es" || Seg == "ss" ||
+                                   ((Seg == "cs" || Seg == "ds") && !Jcc))) {
+        Warning(Inst.getLoc(),
+                Seg + " segment override will be ignored in 64-bit mode");
+      }
+    }
     // NASM: a REP-group prefix in place of the instruction's own mandatory
     // F2 or F3, or on an instruction that must have none, warns and is
     // emitted in place of the mandatory one.
@@ -6546,21 +6590,6 @@ void X86AsmParser::emitInstruction(MCInst &Inst, OperandVector &Operands,
                                      " for instruction, result may be "
                                      "unexpected");
         NasmRepOverride = Need >= 0;
-      }
-    }
-    // NASM: a branch hint on anything but Jcc is dropped; ES, CS, SS and DS
-    // do nothing in 64-bit mode, but CS and DS are hints on Jcc.
-    if (CheckPfx) {
-      StringRef Seg = SegPfx;
-      if (Seg == "{pt}" || Seg == "{pn}") {
-        if (!Jcc) {
-          Warning(Inst.getLoc(), "invalid branch hint prefix dropped");
-          llvm::erase(Pre, Seg == "{pt}" ? 0x3e : 0x2e);
-        }
-      } else if (is64BitMode() && (Seg == "es" || Seg == "ss" ||
-                                   ((Seg == "cs" || Seg == "ds") && !Jcc))) {
-        Warning(Inst.getLoc(),
-                Seg + " segment override will be ignored in 64-bit mode");
       }
     }
     // NASM's Jcc forms all take BND, so with REPNE it falls back to its

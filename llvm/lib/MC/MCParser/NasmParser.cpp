@@ -1346,8 +1346,17 @@ bool NasmParser::parseWrt(const MCExpr *&Res, SMLoc &EndLoc) {
   EndLoc = getTok().getEndLoc();
   Lex();
   std::string S = Special.lower();
-  if (S == "..sym")
+  if (S == "..sym") {
+    // ELF object output relocates it against the symbol itself, which
+    // NASM's binding of global symbols would otherwise not do.
+    uint16_t Sym = getTargetParser().getNasmSymSpecifier();
+    const auto *Ref = dyn_cast<MCSymbolRefExpr>(Res);
+    if (Sym && Ref && !Ref->getSpecifier() && Out.getAssemblerPtr() &&
+        getContext().getObjectFileType() == MCContext::IsELF)
+      Res = MCSymbolRefExpr::create(&Ref->getSymbol(), Sym, getContext(),
+                                    Ref->getLoc());
     return false;
+  }
   StringRef Name = StringSwitch<StringRef>(S)
                        .Case("..imagebase", "imgrel")
                        .Case("..plt", "plt")

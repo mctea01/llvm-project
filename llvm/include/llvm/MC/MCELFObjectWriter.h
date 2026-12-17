@@ -182,6 +182,8 @@ public:
 
   bool hasRelocationAddend() const;
   bool usesRela(const MCTargetOptions &TO, const MCSectionELF &Sec) const;
+  // NasmELFSymbols: a defined global symbol that references bind locally.
+  bool bindsLocally(const MCSymbolELF &Sym) const;
 
   bool useSectionSymbol(const MCValue &Val, const MCSymbolELF *Sym, uint64_t C,
                         unsigned Type) const;

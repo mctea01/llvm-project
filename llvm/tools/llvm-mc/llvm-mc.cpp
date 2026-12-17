@@ -464,8 +464,11 @@ int main(int argc, char **argv) {
   MCOptions.MCUseDwarfDirectory = MCTargetOptions::EnableDwarfDirectory;
   MCOptions.InstPrinterOptions = InstPrinterOptions;
   // NASM emits plain R_X86_64_GOTPCREL / R_386_GOT32 for GOT references.
-  if (NasmSyntax)
+  // NASM binds references to defined global symbols locally.
+  if (NasmSyntax) {
     MCOptions.X86RelaxRelocations = false;
+    MCOptions.NasmELFSymbols = true;
+  }
   if (OutputAsmVariant.getNumOccurrences())
     MCOptions.OutputAsmVariant = OutputAsmVariant;
 
