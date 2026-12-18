@@ -450,11 +450,13 @@ void tools::gnutools::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   bool NeedsSanitizerDeps = addSanitizerRuntimes(ToolChain, Args, CmdArgs);
   bool NeedsXRayDeps = addXRayRuntime(ToolChain, Args, CmdArgs);
   addLinkerCompressDebugSectionsOption(ToolChain, Args, CmdArgs);
+  size_t InputsBegin = CmdArgs.size();
   AddLinkerInputs(ToolChain, Inputs, Args, CmdArgs, JA);
 
   // Portable GNUstep sysroot: gnustep-base and libobjc for Objective-C.
-  bool GNUstepNeedsCXXStdlib = tools::gnustep::addLinkArgs(
-      ToolChain, Args, Inputs, CmdArgs, tools::gnustep::LinkStyle::GNU);
+  bool GNUstepNeedsCXXStdlib =
+      tools::gnustep::addLinkArgs(ToolChain, Args, Inputs, CmdArgs,
+                                  tools::gnustep::LinkStyle::GNU, InputsBegin);
 
   ToolChain.addOffloadRTLibs(C.getActiveOffloadKinds(), Args, CmdArgs);
 

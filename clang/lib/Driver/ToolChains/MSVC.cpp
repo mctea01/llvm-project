@@ -599,7 +599,8 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   tools::gnustep::addLibraryPathArgs(TC, Args, CmdArgs,
                                      tools::gnustep::LinkStyle::MSVC);
   tools::gnustep::addLinkArgs(TC, Args, Inputs, CmdArgs,
-                              tools::gnustep::LinkStyle::MSVC);
+                              tools::gnustep::LinkStyle::MSVC, InputsBegin,
+                              &InputsEnd);
 
   TC.addOffloadRTLibs(C.getActiveOffloadKinds(), Args, CmdArgs);
 

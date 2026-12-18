@@ -1,5 +1,8 @@
 # GNUstep sysroot: libffi, libobjc2 and gnustep-base (Foundation) built with
-# CMake only, without autotools, bash or gnustep-make.
+# CMake only, without autotools, bash or gnustep-make.  Optional, off by
+# default (GNUSTEP_WITH_*): libxml2, libxslt, zlib, libdispatch and libcurl
+# for gnustep-base, gnustep-corebase (CoreFoundation), and gnustep-gui with
+# gnustep-back (AppKit).
 #
 # One configure builds one variant for one target:
 #   GNUSTEP_LINKAGE = SHARED | STATIC   objc and gnustep-base as DLL/.so or static
@@ -8,11 +11,15 @@
 #
 # Layout under CMAKE_INSTALL_PREFIX (normally <prefix>/sysroot/gnustep):
 #   include/                    headers shared by every target
-#   include/<triple>/           GNUstepBase/GSConfig.h for the target
+#   include/<triple>/           GNUstepBase/GSConfig.h for the target (and
+#                               dispatch/, os/, CoreFoundation/CFBase.h)
 #   lib/<triple>/               /MD (or non-MSVC) libraries
 #   lib/<triple>/mt/            /MT libraries
-#   bin/<triple>[/mt]/          DLLs and GNUstep.conf (Windows)
-#   share/GNUstep/Library/      gnustep-base resources
+#   bin/<triple>[/mt]/          DLLs and GNUstep.conf (Windows); with
+#                               GNUSTEP_WITH_GUI also the tools (gdnc, gpbs,
+#                               make_services) on every target, and on Windows
+#                               Library/Bundles/ (the shared gnustep-back)
+#   share/GNUstep/Library/      gnustep-base and gnustep-gui resources
 cmake_minimum_required(VERSION 3.20)
 
 foreach(lang IN ITEMS C CXX)
@@ -87,6 +94,20 @@ set(GNUSTEP_CRT DLL CACHE STRING "MSVC CRT: DLL (/MD) or STATIC (/MT)")
 set_property(CACHE GNUSTEP_LINKAGE PROPERTY STRINGS SHARED STATIC)
 set_property(CACHE GNUSTEP_CRT PROPERTY STRINGS DLL STATIC)
 option(GNUSTEP_INSTALL_HEADERS "Install headers and resources" ON)
+option(GNUSTEP_REPLACE_ARCH_HEADERS
+  "Replace include/<triple> headers installed by another variant" ON)
+option(GNUSTEP_WITH_ZLIB "gnustep-base: zlib (NSData gzip, GSZlib)" OFF)
+option(GNUSTEP_WITH_LIBXML2 "gnustep-base: libxml2 (NSXML*, GSXML)" OFF)
+option(GNUSTEP_WITH_LIBXSLT "gnustep-base: libxslt (GSXSLT; needs libxml2)" OFF)
+option(GNUSTEP_WITH_LIBDISPATCH "gnustep-base: libdispatch (GCD, NSOperationQueue)" OFF)
+option(GNUSTEP_WITH_LIBCURL "gnustep-base: libcurl (NSURLSession; needs libdispatch)" OFF)
+option(GNUSTEP_WITH_COREBASE "gnustep-corebase (CoreFoundation)" OFF)
+option(GNUSTEP_WITH_GUI "gnustep-gui and gnustep-back (AppKit)" OFF)
+set(GNUSTEP_GUI_BACKEND auto CACHE STRING
+  "gnustep-back: auto (Windows: winlib, elsewhere: cairo on X11) or headless")
+set_property(CACHE GNUSTEP_GUI_BACKEND PROPERTY STRINGS auto headless)
+set(GNUSTEP_DEPS_PREFIX "" CACHE PATH
+  "Prefix with the optional C libraries for this variant (build-gnustep.cmake)")
 
 foreach(v LIBFFI_SOURCE_DIR LIBOBJC2_SOURCE_DIR ROBIN_MAP_SOURCE_DIR GNUSTEP_BASE_SOURCE_DIR GNUSTEP_TRIPLE)
   if(NOT ${v})
@@ -98,6 +119,27 @@ if(NOT GNUSTEP_LINKAGE MATCHES "^(SHARED|STATIC)$")
 endif()
 if(NOT GNUSTEP_CRT MATCHES "^(DLL|STATIC)$")
   message(FATAL_ERROR "GNUSTEP_CRT must be DLL or STATIC.")
+endif()
+if(GNUSTEP_WITH_LIBXSLT AND NOT GNUSTEP_WITH_LIBXML2)
+  message(FATAL_ERROR "GNUSTEP_WITH_LIBXSLT needs GNUSTEP_WITH_LIBXML2.")
+endif()
+if(GNUSTEP_WITH_LIBCURL AND NOT GNUSTEP_WITH_LIBDISPATCH)
+  message(FATAL_ERROR "GNUSTEP_WITH_LIBCURL needs GNUSTEP_WITH_LIBDISPATCH (NSURLSession).")
+endif()
+if(GNUSTEP_WITH_COREBASE AND DEFINED GNUSTEP_ICU AND NOT GNUSTEP_ICU)
+  message(FATAL_ERROR "GNUSTEP_WITH_COREBASE needs GNUSTEP_ICU (gnustep-corebase "
+    "does not build without ICU).")
+endif()
+if(GNUSTEP_WITH_GUI AND NOT GNUSTEP_WITH_ZLIB)
+  message(FATAL_ERROR "GNUSTEP_WITH_GUI needs GNUSTEP_WITH_ZLIB (libpng and libtiff use it).")
+endif()
+# NSStoryboard.m and GSStoryboardTransform.m use NSXMLElement unconditionally;
+# gnustep-base has the NSXML classes only with libxml2.
+if(GNUSTEP_WITH_GUI AND NOT GNUSTEP_WITH_LIBXML2)
+  message(FATAL_ERROR "GNUSTEP_WITH_GUI needs GNUSTEP_WITH_LIBXML2 (gnustep-gui uses NSXMLElement).")
+endif()
+if(NOT GNUSTEP_GUI_BACKEND MATCHES "^(auto|headless)$")
+  message(FATAL_ERROR "GNUSTEP_GUI_BACKEND must be auto or headless.")
 endif()
 
 set(GS_MSVC OFF)
@@ -125,6 +167,11 @@ else()
   set(GS_BINDIR "${GS_LIBDIR}")
 endif()
 set(GS_ARCH_INCDIR "include/${GNUSTEP_TRIPLE}")
+# The tools of a target (with GNUSTEP_WITH_GUI), and the GNUstep library
+# domain for what differs per target and CRT (the gnustep-back bundle):
+# GNUstep.conf names them (gnustep-base.cmake).
+set(GS_TOOLDIR "bin/${GNUSTEP_TRIPLE}${GS_LIB_SUBDIR}")
+set(GS_ARCH_LIBRARY "${GS_BINDIR}/Library")
 
 # Keep build paths out of the libraries (__FILE__ in gnustep-base's warnings,
 # debug info): name each tree after its project.
@@ -168,10 +215,62 @@ function(gs_embed_defaultlibs target)
   endforeach()
 endfunction()
 
+function(gs_write_if_changed file text)
+  set(old "")
+  if(EXISTS "${file}")
+    file(READ "${file}" old)
+  endif()
+  if(NOT old STREQUAL text)
+    file(WRITE "${file}" "${text}")
+  endif()
+endfunction()
+
+# A header of include/<triple>/<subdir>, which every variant of the target
+# shares: replaced by the first variant of a build (GNUSTEP_REPLACE_ARCH_HEADERS),
+# and checked by the others, which must not change it.
+function(gs_install_arch_header file subdir)
+  get_filename_component(name "${file}" NAME)
+  set(dir "${GS_ARCH_INCDIR}/${subdir}")
+  # A string, not ON/OFF: install scripts run without policy CMP0012, where
+  # if() takes a boolean constant for a variable name.
+  set(check 1)
+  if(GNUSTEP_REPLACE_ARCH_HEADERS)
+    set(check 0)
+  endif()
+  install(CODE "
+    set(_dst \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${dir}/${name}\")
+    set(_new \"\")
+    set(_old \"\")
+    file(READ \"${file}\" _new)
+    if(EXISTS \"\${_dst}\")
+      file(READ \"\${_dst}\" _old)
+    endif()
+    if(\"${check}\" STREQUAL \"1\" AND EXISTS \"\${_dst}\" AND
+       NOT _old STREQUAL _new)
+      message(FATAL_ERROR \"${dir}/${name} was installed by another variant \"
+        \"of ${GNUSTEP_TRIPLE} with different options.  Every variant of a \"
+        \"target shares it: build them with the same options (build-gnustep.cmake \"
+        \"does), or set GNUSTEP_REPLACE_ARCH_HEADERS to replace it.\")
+    endif()
+    file(INSTALL DESTINATION \"\${CMAKE_INSTALL_PREFIX}/${dir}\" TYPE FILE
+      FILES \"${file}\")")
+endfunction()
+
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(libffi)
 include(libobjc2)
+include(gnustep-deps)
+if(GNUSTEP_WITH_LIBDISPATCH)
+  include(libdispatch)
+endif()
 include(gnustep-base)
+if(GNUSTEP_WITH_COREBASE)
+  include(gnustep-corebase)
+endif()
+if(GNUSTEP_WITH_GUI)
+  include(gnustep-gui)
+  include(gnustep-back)
+endif()
 
 # License texts of everything that ends up in the libraries.
 if(GNUSTEP_INSTALL_HEADERS)
@@ -180,4 +279,5 @@ if(GNUSTEP_INSTALL_HEADERS)
   install(FILES "${LIBOBJC2_SOURCE_DIR}/COPYING" DESTINATION ${_gs_lic}/libobjc2)
   install(FILES "${ROBIN_MAP_SOURCE_DIR}/LICENSE" DESTINATION ${_gs_lic}/robin-map)
   install(FILES "${GNUSTEP_BASE_SOURCE_DIR}/COPYING.LIB" DESTINATION ${_gs_lic}/gnustep-base)
+  gs_deps_licenses("${_gs_lic}")
 endif()

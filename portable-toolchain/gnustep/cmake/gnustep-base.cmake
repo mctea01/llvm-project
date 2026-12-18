@@ -2,11 +2,13 @@
 #
 # File lists come from upstream's GNUmakefiles (read by GNUmakefileVars.cmake),
 # config.h and GSConfig.h from the checks in gnustep-base-config.cmake, and the
-# compile flags from what gnustep-make passes.  Optional dependencies (libxml2,
-# GnuTLS, libcurl, libdispatch, zlib, GMP, Avahi) are left out, so the classes
-# that need them report themselves unavailable at run time, as with
-# configure --disable-<feature>.  ICU is used where the system provides it
-# (icu.dll on Windows 10 1903 and later), as configure does.
+# compile flags from what gnustep-make passes.  libxml2, libxslt, zlib,
+# libdispatch and libcurl (NSURLSession) are optional (GNUSTEP_WITH_*, off by
+# default; see gnustep-deps.cmake and libdispatch.cmake); GnuTLS, GMP, Avahi
+# and mDNS are left out, so the classes that need them report themselves
+# unavailable at run time, as with configure --disable-<feature>.  ICU is used
+# where the system provides it (icu.dll on Windows 10 1903 and later), as
+# configure does.
 include(GNUmakefileVars)
 include(gnustep-base-config)
 
@@ -18,6 +20,33 @@ set(GSB_GEN "${CMAKE_CURRENT_BINARY_DIR}/gnustep-base")
 file(MAKE_DIRECTORY "${GSB_GEN}/GNUstepBase")
 
 option(GNUSTEP_ICU "Use ICU (Windows: the system icu.dll; Linux: system libicu)" ${WIN32})
+
+# Optional libraries: the imported targets gnustep-base links, and 0/1 for the
+# GNUmakefile, config.h and GSConfig.h.
+set(GSB_OPT_LIBS "")
+foreach(v XML XSLT ZLIB DISPATCH CURL)
+  set(GSB_WITH_${v} 0)
+endforeach()
+if(GNUSTEP_WITH_LIBXSLT)
+  set(GSB_WITH_XSLT 1)
+  list(APPEND GSB_OPT_LIBS LibXslt::LibXslt)
+endif()
+if(GNUSTEP_WITH_LIBXML2)
+  set(GSB_WITH_XML 1)
+  list(APPEND GSB_OPT_LIBS LibXml2::LibXml2)
+endif()
+if(GNUSTEP_WITH_LIBCURL)
+  set(GSB_WITH_CURL 1)
+  list(APPEND GSB_OPT_LIBS CURL::libcurl)
+endif()
+if(GNUSTEP_WITH_LIBDISPATCH)
+  set(GSB_WITH_DISPATCH 1)
+  list(APPEND GSB_OPT_LIBS gs::dispatch)
+endif()
+if(GNUSTEP_WITH_ZLIB)
+  set(GSB_WITH_ZLIB 1)
+  list(APPEND GSB_OPT_LIBS ZLIB::ZLIB)
+endif()
 
 # --- Version ----------------------------------------------------------------
 file(STRINGS "${GSB}/Version" _ver REGEX "^[A-Z_]+=")
@@ -53,7 +82,7 @@ gs_make_set(OBJCAUTORELEASEPOOL 1)
 gs_make_set(GNUSTEP_BASE_HAVE_NEWKVO 1)
 gs_make_set(OBJC_RUNTIME_LIB ng)
 gs_make_set(WITH_FFI libffi)
-gs_make_set(GNUSTEP_BASE_WITH_NSURLSESSION 0)
+gs_make_set(GNUSTEP_BASE_WITH_NSURLSESSION ${GSB_WITH_CURL})
 gs_make_set(GNUSTEP_BASE_HAVE_MDNS 0)
 gs_make_set(GNUSTEP_BASE_HAVE_AVAHI 0)
 gs_make_set(base yes)
@@ -439,6 +468,51 @@ foreach(p APPS:/Applications ADMIN_APPS:/Applications/Admin WEB_APPS:
   gs_cfg_set(GNUSTEP_TARGET_USER_DIR_${k} "\"${v}\"")
 endforeach()
 
+# Optional libraries (configure.ac's checks for them).  The checks only
+# compile: the libraries are static or not built yet (libdispatch), and a
+# declaration is what they look for.
+function(gsb_check_symbols lib headers)
+  set(CMAKE_REQUIRED_LIBRARIES ${lib})
+  set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+  foreach(f IN LISTS ARGN)
+    string(TOUPPER "${f}" F)
+    check_symbol_exists(${f} "${headers}" GS_CHK_${F})
+    if(GS_CHK_${F})
+      set(GS_CFG_HAVE_${F} 1 PARENT_SCOPE)
+    endif()
+  endforeach()
+endfunction()
+if(GSB_WITH_XML)
+  gs_cfg_set(HAVE_LIBXML 1)
+  gs_cfg_set(HAVE_LIBXML_SAX2_H 1)
+  gsb_check_symbols(LibXml2::LibXml2 "libxml/parser.h"
+    xmlStopParser xmlCtxtGetOptions)
+  if(GSB_WITH_XSLT)
+    gs_cfg_set(HAVE_LIBXSLT 1)
+    gs_cfg_set(HAVE_LIBXSLT_XSLT_H 1)
+  endif()
+endif()
+if(GSB_WITH_ZLIB)
+  gs_cfg_set(HAVE_ZLIB_H 1)
+  gs_cfg_set(HAVE_LIBZ 1)
+endif()
+if(GSB_WITH_DISPATCH)
+  gs_cfg_set(HAVE_DISPATCH_DISPATCH_H 1)
+  gs_cfg_set(HAVE_DISPATCH_PRIVATE_H 1)
+  gsb_check_symbols(gs::dispatch "dispatch/dispatch.h;dispatch/private.h"
+    dispatch_main_queue_drain_np dispatch_get_main_queue_handle_np
+    dispatch_cancel _dispatch_main_queue_callback_4CF
+    _dispatch_get_main_queue_handle_4CF _dispatch_begin_NSAutoReleasePool)
+  # configure links a program that uses both autorelease pool hooks.
+  if(GS_CFG_HAVE__DISPATCH_BEGIN_NSAUTORELEASEPOOL)
+    gs_cfg_set(HAVE_DISPATCH_AUTORELEASE_POOL_HOOKS 1)
+    unset(GS_CFG_HAVE__DISPATCH_BEGIN_NSAUTORELEASEPOOL)
+  endif()
+endif()
+if(GSB_WITH_CURL)
+  gs_cfg_set(HAVE_CURL_CURL_H 1)
+endif()
+
 gs_cfg_write_config_h("${GSB}/Headers/GNUstepBase/config.h.in"
   "${GSB_GEN}/config.h")
 
@@ -535,20 +609,31 @@ foreach(t INT8 UINT8 INT16 UINT16 INT32 UINT32 INT64 UINT64 INTPTR UINTPTR)
   set(DEFINE_${t}_T "")
 endforeach()
 set(BUGGY_PTR_LIMITS 0)
-set(USE_ZLIB 0)
+set(USE_ZLIB ${GSB_WITH_ZLIB})
 set(USE_GMP 0)
 set(NX_CONST_STRING_CLASS NSConstantString)
 set(GS_SIZEOF_COND_T ${GS_SIZEOF_COND_T})
 set(OBJC2RUNTIME 1)
 set(BASE_NATIVE_OBJC_EXCEPTIONS 1)
 set(GS_NONFRAGILE 1)
-foreach(v LIBXML GNUTLS AVAHI MDNS LIBCURL LIBDISPATCH LIBDISPATCH_RUNLOOP)
+foreach(v GNUTLS AVAHI MDNS)
   set(HAVE_${v} 0)
 endforeach()
+set(HAVE_LIBXML ${GSB_WITH_XML})
+set(HAVE_LIBCURL ${GSB_WITH_CURL})
+set(HAVE_LIBDISPATCH ${GSB_WITH_DISPATCH})
+set(HAVE_LIBDISPATCH_RUNLOOP 0)
+if(GSB_WITH_DISPATCH AND
+   ((GS_CFG_HAVE_DISPATCH_MAIN_QUEUE_DRAIN_NP AND
+     GS_CFG_HAVE_DISPATCH_GET_MAIN_QUEUE_HANDLE_NP) OR
+    (GS_CFG_HAVE__DISPATCH_MAIN_QUEUE_CALLBACK_4CF AND
+     GS_CFG_HAVE__DISPATCH_GET_MAIN_QUEUE_HANDLE_4CF)))
+  set(HAVE_LIBDISPATCH_RUNLOOP 1)
+endif()
 set(HAVE_ICU ${GS_HAVE_ICU})
 set(OBJCFASTENUMERATION 1)
 set(OBJCSETFASTENUMERATION 0)
-set(GS_HAVE_NSURLSESSION 0)
+set(GS_HAVE_NSURLSESSION ${GSB_WITH_CURL})
 set(GS_HAVE_OBJC_ROOT_CLASS_ATTR 1)
 set(HAVE_WIN32_THREADS_AND_LOCKS ${GS_HAVE_WIN32_THREADS})
 set(VERSION ${GSB_VERSION})
@@ -598,6 +683,50 @@ foreach(_f "NSBundle.m:localizationsMemoFree"
   list(REMOVE_AT gsb_objc ${_i})
   list(INSERT gsb_objc ${_i} "${GSB_GEN}/Source/${_file}")
 endforeach()
+# GSXML.m calls xsltFreeStylesheet in -[GSXMLDocument dealloc] without
+# HAVE_LIBXSLT, so libxml2 without libxslt fails to compile (implicit function
+# declarations are errors in C99). Upstream master puts the call under
+# #ifdef HAVE_LIBXSLT; without libxslt _xslt is never set, so the copy drops
+# the call and keeps the line numbers.
+if(GSB_WITH_XML AND NOT GSB_WITH_XSLT)
+  set(_file "Additions/GSXML.m")
+  file(READ "${GSB}/Source/${_file}" _src)
+  string(FIND "${_src}" "      xsltFreeStylesheet(_xslt);" _i)
+  if(_i EQUAL -1)
+    message(FATAL_ERROR "${_file}: xsltFreeStylesheet call not found")
+  endif()
+  string(REPLACE "      xsltFreeStylesheet(_xslt);"
+    "      ; /* xsltFreeStylesheet(_xslt): no libxslt */" _src "${_src}")
+  gs_write_if_changed("${GSB_GEN}/Source/${_file}"
+    "#line 1 \"${GSB}/Source/${_file}\"\n${_src}")
+  list(FIND gsb_sub_objc "${GSB}/Source/${_file}" _i)
+  if(_i EQUAL -1)
+    message(FATAL_ERROR "${_file} is not in the source list")
+  endif()
+  list(REMOVE_AT gsb_sub_objc ${_i})
+  list(INSERT gsb_sub_objc ${_i} "${GSB_GEN}/Source/${_file}")
+endif()
+# NSRunLoop.m defines CFRunLoopAddCommonMode, CFRunLoopCopyAllModes and
+# CFRunLoopCopyCurrentMode, which gnustep-corebase defines too. Shared
+# libraries resolve them to gnustep-corebase, which programs link first; in a
+# static link both archives are linked whole, so with gnustep-corebase the
+# copies here are weak and gnustep-corebase's are used, as with the shared
+# libraries.
+if(GNUSTEP_WITH_COREBASE AND GNUSTEP_LINKAGE STREQUAL "STATIC")
+  file(READ "${GSB}/Source/NSRunLoop.m" _src)
+  foreach(_fn CFRunLoopAddCommonMode CFRunLoopCopyAllModes CFRunLoopCopyCurrentMode)
+    if(NOT _src MATCHES "(\r?\n)${_fn}\\(CFRunLoopRef")
+      message(FATAL_ERROR "NSRunLoop.m: ${_fn} not found")
+    endif()
+    string(REGEX REPLACE "(\r?\n)${_fn}\\(CFRunLoopRef"
+      "\\1__attribute__((weak)) ${_fn}(CFRunLoopRef" _src "${_src}")
+  endforeach()
+  gs_write_if_changed("${GSB_GEN}/Source/NSRunLoop.m"
+    "#line 1 \"${GSB}/Source/NSRunLoop.m\"\n${_src}")
+  list(FIND gsb_objc "${GSB}/Source/NSRunLoop.m" _i)
+  list(REMOVE_AT gsb_objc ${_i})
+  list(INSERT gsb_objc ${_i} "${GSB_GEN}/Source/NSRunLoop.m")
+endif()
 if(NOT GS_CFG_HAVE_INET_PTON)
   list(APPEND gsb_objc "${GSB}/Source/inet_pton.m")
 endif()
@@ -678,8 +807,18 @@ else()
   endforeach()
   list(APPEND GSB_SYSTEM_LIBS Threads::Threads)
 endif()
+if(GSB_WITH_DISPATCH AND WIN32 AND GNUSTEP_LINKAGE STREQUAL "STATIC")
+  # Users of the static libraries get dispatch_STATIC from clang's driver.
+  target_compile_definitions(gnustep-base PRIVATE dispatch_STATIC)
+endif()
+# The optional libraries, then the system ones. A static archive records
+# them for the programs that link it: COFF archives as dependent-library
+# directives, ELF archives in libgnustep-base.deps (see gnustep-deps.cmake).
+gs_deps_link(gnustep-base ${GSB_OPT_LIBS} ${GSB_SYSTEM_LIBS})
 if(GNUSTEP_LINKAGE STREQUAL "SHARED")
-  target_link_libraries(gnustep-base PRIVATE ${GSB_SYSTEM_LIBS})
+  if(GSB_OPT_LIBS)
+    gs_deps_rpath(gnustep-base)
+  endif()
   if(WIN32)
     # On Windows @catch uses the C++ personality and __cxa_* routines, so the
     # DLL needs the C++ runtime (gnustep-make links it with the C++ driver too).
@@ -689,50 +828,17 @@ if(GNUSTEP_LINKAGE STREQUAL "SHARED")
     VERSION ${GSB_VERSION} SOVERSION ${GSB_INTERFACE})
   if(MINGW)
     set_target_properties(gnustep-base PROPERTIES PREFIX "lib")
+    # gnustep-make links MinGW DLLs with --export-all-symbols: headers declare
+    # some functions without GS_EXPORT (GNUstep.h's GSEnumerationMutation,
+    # which GS_FOR_IN calls on MinGW and gnustep-gui uses).  The bundled
+    # libffi stays unexported, as on ELF.
+    target_link_options(gnustep-base PRIVATE "LINKER:--export-all-symbols"
+      "LINKER:--exclude-libs,libffi.a")
   endif()
   if(NOT WIN32)
     # The bundled libffi is linked in; keep its symbols out of the dynamic
     # symbol table so they cannot preempt or be mistaken for a system libffi.
     target_link_options(gnustep-base PRIVATE "LINKER:--exclude-libs,libffi.a")
-  endif()
-else()
-  gs_embed_defaultlibs(gnustep-base ${GSB_SYSTEM_LIBS})
-  if(NOT WIN32)
-    # COFF archives carry their system libraries as dependent-library
-    # directives. ELF archives cannot, so list them for clang's driver, one
-    # -l<name> per line next to the archive. A library found outside the
-    # linker's default directories (e.g. ICU under /opt) also gets its
-    # -L<dir>, listed first.
-    set(_dirs "")
-    set(_libs "")
-    set(_implicit ${CMAKE_C_IMPLICIT_LINK_DIRECTORIES})
-    foreach(l IN LISTS GSB_SYSTEM_LIBS)
-      if(l STREQUAL "Threads::Threads")
-        set(l pthread)
-      elseif(IS_ABSOLUTE "${l}")
-        get_filename_component(d "${l}" DIRECTORY)
-        get_filename_component(dr "${d}" REALPATH)
-        set(_std FALSE)
-        foreach(i IN LISTS _implicit)
-          get_filename_component(ir "${i}" REALPATH)
-          if(dr STREQUAL ir)
-            set(_std TRUE)
-          endif()
-        endforeach()
-        if(NOT _std AND NOT "-L${d}" IN_LIST _dirs)
-          list(APPEND _dirs "-L${d}")
-        endif()
-        get_filename_component(l "${l}" NAME_WE)
-        string(REGEX REPLACE "^lib" "" l "${l}")
-      endif()
-      list(APPEND _libs "-l${l}")
-    endforeach()
-    set(_deps "")
-    foreach(a IN LISTS _dirs _libs)
-      string(APPEND _deps "${a}\n")
-    endforeach()
-    gs_write_if_changed("${GSB_GEN}/libgnustep-base.deps" "${_deps}")
-    install(FILES "${GSB_GEN}/libgnustep-base.deps" DESTINATION "${GS_LIBDIR}")
   endif()
 endif()
 
@@ -742,19 +848,31 @@ install(TARGETS gnustep-base
   ARCHIVE DESTINATION "${GS_LIBDIR}")
 
 # GNUstep.conf next to the base library points at the shared resources:
-# bin/<triple>[/mt] on Windows, lib/<triple>[/mt] elsewhere.
+# bin/<triple>[/mt] on Windows, lib/<triple>[/mt] elsewhere.  With
+# GNUSTEP_WITH_GUI the tools are in GS_TOOLDIR, and the network domain is the
+# per-variant library with the gnustep-back bundle (gnustep-back.cmake).
 string(REGEX REPLACE "[^/]+" ".." _up "${GS_BINDIR}")
+if(GNUSTEP_WITH_GUI)
+  set(_tools "${_up}/${GS_TOOLDIR}")
+  set(_network "${_up}/${GS_ARCH_LIBRARY}")
+else()
+  set(_tools "${_up}/bin")
+  set(_network "${_up}/share/GNUstep/Local/Library")
+endif()
 gs_write_if_changed("${GSB_GEN}/GNUstep.conf"
 "GNUSTEP_SYSTEM_LIBRARY=${_up}/share/GNUstep/Library
 GNUSTEP_SYSTEM_HEADERS=${_up}/include
-GNUSTEP_SYSTEM_TOOLS=${_up}/bin
+GNUSTEP_SYSTEM_TOOLS=${_tools}
 GNUSTEP_LOCAL_LIBRARY=${_up}/share/GNUstep/Local/Library
-GNUSTEP_NETWORK_LIBRARY=${_up}/share/GNUstep/Local/Library
+GNUSTEP_NETWORK_LIBRARY=${_network}
 ")
 install(FILES "${GSB_GEN}/GNUstep.conf" DESTINATION "${GS_BINDIR}")
 
-install(FILES "${GSB_GEN}/GNUstepBase/GSConfig.h"
-  DESTINATION "${GS_ARCH_INCDIR}/GNUstepBase")
+# Every variant of a target shares include/<triple>/GNUstepBase/GSConfig.h.
+# The first variant build-gnustep.cmake installs for a target replaces it
+# (GNUSTEP_REPLACE_ARCH_HEADERS); a later one must have the same options, or
+# it would silently change the header the other variants were built with.
+gs_install_arch_header("${GSB_GEN}/GNUstepBase/GSConfig.h" GNUstepBase)
 
 if(GNUSTEP_INSTALL_HEADERS)
   list(REMOVE_ITEM gsb_base_headers GSConfig.h)

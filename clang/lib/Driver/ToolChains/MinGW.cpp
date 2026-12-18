@@ -264,11 +264,12 @@ void tools::MinGW::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (TC.getVFS().exists(CRTPath))
     CmdArgs.push_back(Args.MakeArgString("-L" + CRTPath));
 
+  size_t InputsBegin = CmdArgs.size();
   AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
 
   // Portable GNUstep sysroot: gnustep-base and libobjc for Objective-C.
   bool GNUstepNeedsCXXStdlib = tools::gnustep::addLinkArgs(
-      TC, Args, Inputs, CmdArgs, tools::gnustep::LinkStyle::GNU);
+      TC, Args, Inputs, CmdArgs, tools::gnustep::LinkStyle::GNU, InputsBegin);
 
   if (auto LTO = TC.getLTOMode(Args); LTO != LTOK_None)
     addLTOOptions(TC, Args, CmdArgs, Output, Inputs, LTO == LTOK_Thin);

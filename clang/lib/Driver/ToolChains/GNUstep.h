@@ -71,12 +71,16 @@ void addLibraryPathArgs(const ToolChain &TC, const llvm::opt::ArgList &Args,
                         llvm::opt::ArgStringList &CmdArgs, LinkStyle Style);
 
 /// gnustep-base and libobjc when an Objective-C source is linked or
-/// -fobjc-link-runtime is given. Returns true when the caller
+/// -fobjc-link-runtime is given. In a static link, the program's
+/// -lgnustep-corebase, -lgnustep-gui and -lgnustep-back from \p InputsBegin
+/// on (the linker inputs) become their whole archives, with gnustep-back
+/// added for gnustep-gui. Returns true when the caller
 /// must also link the C++ standard library: static libobjc with a GNU linker,
 /// and MinGW, where @catch uses the C++ runtime.
 bool addLinkArgs(const ToolChain &TC, const llvm::opt::ArgList &Args,
                  const InputInfoList &Inputs, llvm::opt::ArgStringList &CmdArgs,
-                 LinkStyle Style);
+                 LinkStyle Style, size_t InputsBegin = 0,
+                 size_t *InputsEnd = nullptr);
 
 } // namespace gnustep
 } // namespace tools

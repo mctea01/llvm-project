@@ -102,6 +102,26 @@
 // RUN: rm %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
 // LDDEPS: "--no-whole-archive" "{{.*}}libffi.a" "-L/opt/icu/lib" "-licui18n" "-licuuc" "-licudata" "-lm" "-lpthread" "-l{{(std)?}}c++"
 
+// A static link replaces the program's -lgnustep-gui (with gnustep-back after
+// it), -lgnustep-corebase and -ldispatch with the archives, the GNUstep ones
+// whole, and reads their .deps files; a shared link keeps the -l options.
+// RUN: touch %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-gui.a
+// RUN: touch %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-back.a
+// RUN: touch %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libdispatch.a
+// RUN: printf '%%s\n' -lX11 > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-back.deps
+// RUN: printf '%%s\n' -l:libtiff.a > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-gui.deps
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -fuse-ld=ld -static-libobjc -lgnustep-gui -ldispatch -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=LDGUI -DLIB=%t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu %s
+// LDGUI: "--whole-archive" "[[LIB]]/libgnustep-gui.a" "--no-whole-archive" "--whole-archive" "[[LIB]]/libgnustep-back.a" "--no-whole-archive" "[[LIB]]/libdispatch.a"
+// LDGUI-SAME: "--whole-archive" "[[LIB]]/libgnustep-base.a"
+// LDGUI-SAME: "-lX11" "-l:libtiff.a" "-lm"
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -fuse-ld=ld -lgnustep-gui -ldispatch -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=LDGUISH --implicit-check-not=gnustep-back --implicit-check-not=libdispatch.a %s
+// LDGUISH: "-lgnustep-gui" "-ldispatch"
+// RUN: rm %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-*.deps
+
 // A sysroot with only the static libraries is used statically.
 // RUN: mkdir -p %t/sysroot/gnustep/include/i686-w64-windows-gnu
 // RUN: mkdir -p %t/sysroot/gnustep/lib/i686-w64-windows-gnu
@@ -164,6 +184,16 @@
 // MSVCST-SAME: "-DOBJC_STATIC"
 // MSVCST-SAME: "-static-libclosure"
 // MSVCST: "-wholearchive:[[LIB]]/libgnustep-base.lib" "-wholearchive:[[LIB]]/libobjc.lib" "[[LIB]]/libffi.lib"
+// RUN: touch %t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt/libgnustep-gui.lib
+// RUN: touch %t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt/libgnustep-back.lib
+// RUN: touch %t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt/libdispatch.lib
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
+// RUN:   -fuse-ld=lld-link -static-libobjc -lgnustep-gui -ldispatch -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=MSVCGUI -DLIB=%t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt %s
+// MSVCGUI: "-cc1"
+// MSVCGUI-SAME: "-Ddispatch_STATIC"
+// MSVCGUI: "-wholearchive:[[LIB]]/libgnustep-gui.lib" "-wholearchive:[[LIB]]/libgnustep-back.lib" "[[LIB]]/libdispatch.lib"
+// MSVCGUI-SAME: "-wholearchive:[[LIB]]/libgnustep-base.lib"
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
 // RUN:   -fms-runtime-lib=dll -### -c %s 2>&1 | FileCheck --check-prefix=MSVCMD %s
 // MSVCMD: warning: GNUstep sysroot '{{.*}}sysroot{{/|\\\\}}gnustep' has no headers or libraries for target 'x86_64-pc-windows-msvc'; it is not used
