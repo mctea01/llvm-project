@@ -91,16 +91,16 @@
 // LDST-SAME: "-l{{(std)?}}c++"
 
 // The build lists what a static gnustep-base needs, ICU included when it
-// was built with it, in libgnustep-base.deps; only -l lines are used.
-// RUN: printf '%%s\n' -licui18n -licuuc -licudata '# x' -lm -lpthread > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
+// was built with it, in libgnustep-base.deps; only -L and -l lines are used.
+// RUN: printf '%%s\n' -L/opt/icu/lib -licui18n -licuuc -licudata '# x' -lm -lpthread > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -static-libobjc -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LDDEPS %s
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -### %s 2>&1 \
-// RUN:   | FileCheck --check-prefix=LDSH --implicit-check-not=-licu -DROOT=%t %s
+// RUN:   | FileCheck --check-prefix=LDSH --implicit-check-not=-licu --implicit-check-not=/opt/icu -DROOT=%t %s
 // RUN: rm %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
-// LDDEPS: "--no-whole-archive" "{{.*}}libffi.a" "-licui18n" "-licuuc" "-licudata" "-lm" "-lpthread" "-l{{(std)?}}c++"
+// LDDEPS: "--no-whole-archive" "{{.*}}libffi.a" "-L/opt/icu/lib" "-licui18n" "-licuuc" "-licudata" "-lm" "-lpthread" "-l{{(std)?}}c++"
 
 // A sysroot with only the static libraries is used statically.
 // RUN: mkdir -p %t/sysroot/gnustep/include/i686-w64-windows-gnu

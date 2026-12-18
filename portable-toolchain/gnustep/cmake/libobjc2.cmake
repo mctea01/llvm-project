@@ -42,7 +42,8 @@ file(WRITE "${OBJC2_SRC}/safewindows.h" "${_sw}")
 # static link for MSVC both definitions are COFF weak externals, which
 # lld-link and link.exe report as duplicates; there the runtime's default
 # becomes an /alternatename fallback instead, as MSVC does for its own
-# defaults.
+# defaults. /alternatename takes decorated names, so x86 adds the leading
+# underscore.
 if(GS_MSVC AND GNUSTEP_LINKAGE STREQUAL "STATIC")
   file(WRITE "${OBJC2_SRC}/mutation.m" [=[
 #include <stdio.h>
@@ -53,7 +54,11 @@ void __objc_enumerationMutation_default(void *obj)
 	fprintf(stderr, "Mutation occurred during enumeration.");
 	abort();
 }
+#if defined(_M_IX86)
+#pragma comment(linker, "/alternatename:_objc_enumerationMutation=___objc_enumerationMutation_default")
+#else
 #pragma comment(linker, "/alternatename:objc_enumerationMutation=__objc_enumerationMutation_default")
+#endif
 ]=])
 endif()
 

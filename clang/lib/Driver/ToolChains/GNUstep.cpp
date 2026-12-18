@@ -195,7 +195,8 @@ static std::optional<gnustep::Sysroot> findForLink(const ToolChain &TC,
 
 // What a static libgnustep-base needs from the system: the build writes one
 // -l<name> per line to libgnustep-base.deps next to the archive (ICU when it
-// was built with it). Older sysroots without the file get the usual list.
+// was built with it), after a -L<dir> for any library outside the linker's
+// default directories. Older sysroots without the file get the usual list.
 static void addStaticBaseDeps(const ToolChain &TC, const gnustep::Sysroot &S,
                               const ArgList &Args, ArgStringList &CmdArgs) {
   SmallString<128> P(S.LibDir);
@@ -205,7 +206,7 @@ static void addStaticBaseDeps(const ToolChain &TC, const gnustep::Sysroot &S,
     (*Buf)->getBuffer().split(Lines, '\n');
     for (StringRef L : Lines) {
       L = L.trim();
-      if (L.size() > 2 && L.starts_with("-l"))
+      if (L.size() > 2 && (L.starts_with("-l") || L.starts_with("-L")))
         CmdArgs.push_back(Args.MakeArgString(L));
     }
     return;

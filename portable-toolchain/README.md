@@ -276,11 +276,14 @@ clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
 - 只連結 `.o` 時不會自動連結 GNUstep，需加 `-fobjc-link-runtime` 或自行寫 `-lgnustep-base -lobjc`（程式庫目錄一律會加入）。
 - MSVC 目標依 CRT 選 `lib\<triple>` 或 `lib\<triple>\mt`（判斷方式同 libc++：最後一個 `/MD`、`/MT`，`-fms-runtime-lib=` 優先）；`/MDd`、`/MTd` 會使用 release CRT 版本的程式庫，不建議。該目錄沒有 libobjc 時發出 `-Wgnustep-sysroot` 警告並不使用 sysroot。
 - `-no-gnustep-sysroot` 完全不使用 sysroot（巨集、標頭、程式庫與預設的執行期、blocks 都回到上游行為），建置 sysroot 本身時使用。建置系統把它傳給 C 原始檔也不會有未使用參數的警告。
-- `-static-libobjc`（非 MSVC 目標的 `-static` 亦同）以 whole-archive 連結 `libgnustep-base` 與 `libobjc`：類別與 category 只在執行期查找，一般的靜態連結會漏掉它們而在啟動時當掉。MSVC 靜態庫的 Windows 系統程式庫已記錄在物件的 `/DEFAULTLIB`；MinGW 與 Linux 由 clang 補上系統程式庫與 C++ 標準程式庫（libobjc 含 C++）。MinGW 共享連結也會加 C++ 標準程式庫，因 `@catch` 使用 C++ 的例外處理。
+- `-static-libobjc`（MinGW 的 `-static` 亦同）以 whole-archive 連結 `libgnustep-base` 與 `libobjc`：類別與 category 只在執行期查找，一般的靜態連結會漏掉它們而在啟動時當掉。MSVC 靜態庫的 Windows 系統程式庫已記錄在物件的 `/DEFAULTLIB`；MinGW 與 Linux 由 clang 補上系統程式庫與 C++ 標準程式庫（libobjc 含 C++）。MinGW 共享連結也會加 C++ 標準程式庫，因 `@catch` 使用 C++ 的例外處理。
+- Linux（glibc）請用 `-static-libobjc`，不支援完整 `-static`：可以連結，但 gnustep-base 以 `dladdr` 找自己的位置，靜態 glibc 下失敗，程式啟動時在 `NSSearchPathForDirectoriesInDomains` 中止（`Path utilities without initialisation!`）。這是上游限制。
 - 只建置靜態庫（`-DLINKAGES=STATIC`）的目錄沒有共享的 libobjc，clang 對該目錄自動當作 `-static-libobjc`（巨集與連結方式都一致）。
-- Linux 靜態連結的系統程式庫來自建置寫出的 `libgnustep-base.deps`（沒有這個檔的舊 sysroot 使用 `-lm -ldl -lrt -lpthread`）。
+- Linux 靜態連結的系統程式庫來自建置寫出的 `libgnustep-base.deps`（沒有這個檔的舊 sysroot 使用 `-lm -ldl -lrt -lpthread`）。依賴的程式庫（例如 ICU）不在連結器的預設目錄時，檔內另有 `-L<目錄>`；這些 `-L` 排在 clang 自己加入的系統目錄之後，兩處都有同名程式庫時用系統的。clang 只採用檔內 `-l`、`-L` 開頭的行。
 - 與 `gnustep-config --base-libs` 的差異：不加 `-rdynamic`、`-pthread`、`-latomic`、`-lresolv`。這份 gnustep-base 在 glibc 上只依賴 libobjc、libm、libgcc_s、libc（`readelf -d` 的 NEEDED），不需要後兩者；執行期查類別不需要 `-rdynamic`，只有希望 `NSException` 的呼叫堆疊顯示執行檔內的函式名稱時才需要自行加 `-rdynamic`；程式自己用到 pthread 時照常加 `-pthread`。
 - MSVC 目標的 `-static-libobjc` 同時影響編譯（`-DOBJC_STATIC` 或 `-DGNUSTEP_WITH_DLL`、`-static-libclosure`）與連結，分開編譯與連結時兩邊都要一致，否則會出現 `__imp_` 未定義或 LNK4217 之類的連結錯誤或警告。
+- 以 `-static-libobjc` 連結 MinGW 或 MSVC 程式時，lld 會印出約 180 行 LNK4217 警告（`NSConstantString` 等在 COFF 上一律以 dllimport 參照，卻在同一個程式內定義），無害，可以忽略；MSVC 目標可加 `-Wl,/ignore:4217` 關掉。
+- MSVC 已知問題：沒有任何訊息傳送的 `.m`（例如只呼叫 `NSLog` 的 hello world）在共享連結時，lld-link 會報 `relocation against symbol in discarded section: __start_.objcrt$SEL` 等 16 個錯誤。本 fork 的 lld-link 與系統的 lld-link 18 都會發生；產生這些區段的 clang 程式碼與上游 main 相同，屬上游問題。只要該檔有一個訊息傳送（例如 `[NSObject class];`）就能連結，只用 `@selector` 不夠；`-static-libobjc` 的 whole-archive 會帶進其他物件而不受影響。MinGW 與 Linux 沒有這個問題。
 
 ### 部署
 
@@ -303,7 +306,7 @@ clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
 - 編譯時以 `-ffile-prefix-map` 把原始碼與建置目錄換成 `libffi`、`libobjc2`、`libs-base`、`build`，函式庫內（`__FILE__`、除錯資訊）不含建置機器的路徑。
 - CMake 沒有辨識強制指定的 Objective-C 編譯器，MSVC 目標不會傳 `--target`、所有目標也不產生標頭相依檔（改了 `GSConfig.h` 不會重編）；`CMakeLists.txt` 在啟用 OBJC 後沿用 C/C++ 的 `--target` 與 depfile 選項。
 - MSVC：`GSConfig.h` 的 `<WinSDKVer.h>` 改為 `<winsdkver.h>`（Windows SDK 的實際檔名，以便在區分大小寫的檔案系統交叉建置）；UCRT 沒有 `strtok_r`，`NSHost.m` 以簽名相同的 `strtok_s` 代替。
-- MSVC 靜態：libobjc2 的 `mutation.m` 與 gnustep-base 的 `NSObject.m` 都以弱符號定義 `objc_enumerationMutation`，COFF 的弱符號在 lld-link 會重複定義；靜態 libobjc 改用 `/alternatename` 提供預設實作，gnustep-base 的版本優先。
+- MSVC 靜態：libobjc2 的 `mutation.m` 與 gnustep-base 的 `NSObject.m` 都以弱符號定義 `objc_enumerationMutation`，COFF 的弱符號在 lld-link 會重複定義；靜態 libobjc 改用 `/alternatename` 提供預設實作，gnustep-base 的版本優先。`/alternatename` 使用修飾後的名稱，x86（i686）加上前置底線。
 
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
 
