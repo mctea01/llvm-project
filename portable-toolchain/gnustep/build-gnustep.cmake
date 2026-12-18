@@ -10,7 +10,9 @@
 #   TARGETS       target triples (default x86_64-pc-windows-msvc)
 #   LINKAGES      SHARED and/or STATIC (default both)
 #   CRTS          MSVC targets: DLL (/MD) and/or STATIC (/MT) (default both)
-#   WORK_DIR      sources and build trees (default ./gnustep-work)
+#   WORK_DIR      sources and build trees (default ./gnustep-work); a
+#                 target's build trees are made again when CLANG, CLANGXX or
+#                 RC changes
 #   CLANG, CLANGXX  compilers (default <PREFIX>/bin/clang and clang++)
 #   GIT, NINJA    programs (default git, ninja from PATH)
 #   RC            llvm-rc, for the Windows resource files of the optional
@@ -39,6 +41,8 @@
 #                 the system's X11 and cairo) or headless
 # Each one is built with its upstream CMake (or, for the GNUstep libraries, the
 # CMake files here) for every variant, so it follows LINKAGES and CRTS.
+# LIBDISPATCH and LIBCURL need CMake 3.26, and ZLIB, LIBXML2, LIBXSLT and GUI
+# need 3.24.
 #
 # Every source is a pinned commit; the script stops if a checkout differs.
 cmake_minimum_required(VERSION 3.20)
@@ -78,6 +82,16 @@ endif()
 if(GUI)
   set(ZLIB ON)
   set(LIBXML2 ON)
+endif()
+# Some optional libraries need a newer CMake than the base build:
+# swift-corelibs-libdispatch asks for 3.26, and the C libraries built for
+# them find the static zlib of a static variant through ZLIB_USE_STATIC_LIBS
+# (3.24; older versions take the shared zlib).
+if((LIBDISPATCH OR LIBCURL) AND CMAKE_VERSION VERSION_LESS 3.26)
+  message(FATAL_ERROR "LIBDISPATCH and LIBCURL need CMake 3.26 or later (this is ${CMAKE_VERSION}).")
+endif()
+if((ZLIB OR LIBXML2 OR GUI) AND CMAKE_VERSION VERSION_LESS 3.24)
+  message(FATAL_ERROR "ZLIB, LIBXML2, LIBXSLT and GUI need CMake 3.24 or later (this is ${CMAKE_VERSION}).")
 endif()
 if(COREBASE AND NOT DEFINED ICU)
   set(ICU ON)
@@ -370,11 +384,25 @@ foreach(target IN LISTS TARGETS)
       string(APPEND content "set(CMAKE_RC_COMPILER \"${rc_path}\")\n")
     else()
       set(windres "${WORK_DIR}/build/${triple}/bin/${triple}-windres${EXE}")
-      if(NOT EXISTS "${windres}")
-        file(MAKE_DIRECTORY "${WORK_DIR}/build/${triple}/bin")
-        file(CREATE_LINK "${rc_path}" "${windres}" COPY_ON_ERROR SYMBOLIC)
-      endif()
+      # Made again on every run, so that it follows RC.
+      file(MAKE_DIRECTORY "${WORK_DIR}/build/${triple}/bin")
+      file(REMOVE "${windres}")
+      file(CREATE_LINK "${rc_path}" "${windres}" COPY_ON_ERROR SYMBOLIC)
       string(APPEND content "set(CMAKE_RC_COMPILER \"${windres}\")\n")
+    endif()
+  endif()
+  # A build tree keeps the compilers it was configured with and ignores a
+  # changed toolchain file, so a run with another CLANG, CLANGXX or RC would
+  # silently reuse the old ones.  Start this target's build trees over then.
+  if(EXISTS "${tc}")
+    file(READ "${tc}" old_content)
+    if(NOT old_content STREQUAL content)
+      message(STATUS "${triple}: compilers changed; removing the old build trees")
+      file(GLOB old_trees LIST_DIRECTORIES true "${WORK_DIR}/build/${triple}/*")
+      list(REMOVE_ITEM old_trees "${tc}" "${WORK_DIR}/build/${triple}/bin")
+      if(old_trees)
+        file(REMOVE_RECURSE ${old_trees})
+      endif()
     endif()
   endif()
   file(WRITE "${tc}" "${content}")

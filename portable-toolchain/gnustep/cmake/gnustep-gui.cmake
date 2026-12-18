@@ -83,6 +83,23 @@ if(GS_MSVC)
   endforeach()
 endif()
 
+# GSFontAssetDownloader.h marks its class with gnustep-base's GS_EXPORT_CLASS,
+# which outside gnustep-base is dllimport, so on Windows the class is not
+# exported from gnustep-gui (and an assertion-enabled clang aborts on the
+# dllimport definition).  Upstream master still has it; every other gui header
+# uses APPKIT_EXPORT_CLASS.  The copy in ${GSG_GEN}, which comes first on the
+# include path, uses that, and is installed in place of the original.  On ELF
+# both macros are empty.
+set(_file GSFontAssetDownloader.h)
+file(READ "${GSG}/Headers/Additions/GNUstepGUI/${_file}" _src)
+if(NOT _src MATCHES "\nGS_EXPORT_CLASS\r?\n@interface GSFontAssetDownloader ")
+  message(FATAL_ERROR "${_file}: GS_EXPORT_CLASS not found")
+endif()
+string(REGEX REPLACE "\nGS_EXPORT_CLASS(\r?\n@interface GSFontAssetDownloader )"
+  "\nAPPKIT_EXPORT_CLASS\\1" _src "${_src}")
+# No #line: the copy is installed, and would name the build directory.
+gs_write_if_changed("${GSG_GEN}/GNUstepGUI/${_file}" "${_src}")
+
 # Resources: the top GNUmakefile's resource subprojects.
 set(GSMK__NAMES "")
 gs_make_read("${GSG}/Images/GNUmakefile")
@@ -333,11 +350,12 @@ install(TARGETS gnustep-gui
 if(GNUSTEP_INSTALL_HEADERS)
   list(TRANSFORM gsg_appkit_headers PREPEND "${GSG}/Headers/AppKit/")
   list(TRANSFORM gsg_cocoa_headers PREPEND "${GSG}/Headers/Cocoa/")
-  list(REMOVE_ITEM gsg_gui_headers GSVersion.h)
+  list(REMOVE_ITEM gsg_gui_headers GSVersion.h GSFontAssetDownloader.h)
   list(TRANSFORM gsg_gui_headers PREPEND "${GSG}/Headers/Additions/GNUstepGUI/")
   install(FILES ${gsg_appkit_headers} DESTINATION include/AppKit)
   install(FILES ${gsg_cocoa_headers} DESTINATION include/Cocoa)
   install(FILES ${gsg_gui_headers} "${GSG_GEN}/GNUstepGUI/GSVersion.h"
+    "${GSG_GEN}/GNUstepGUI/GSFontAssetDownloader.h"
     DESTINATION include/GNUstepGUI)
 
   # Resources, where the GNUmakefiles put them.

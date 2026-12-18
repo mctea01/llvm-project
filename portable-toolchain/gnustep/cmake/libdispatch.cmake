@@ -107,6 +107,17 @@ endif()
 foreach(m IN LISTS CMAKE_C_FLAGS)
   string(APPEND _cflags " ${m}")
 endforeach()
+# Upstream builds with -Werror except for MSVC targets, and queue.c sets
+# _dispatch_program_is_probably_callback_driven without reading it, which
+# this toolchain's clang reports as -Wunused-but-set-global (clang 20 has no
+# such warning).  -Wno-error=... survives the later -Werror; it is
+# added only where the compiler knows the warning, as older clangs would warn
+# about an unknown option, which -Werror makes an error.
+include(CheckCCompilerFlag)
+check_c_compiler_flag(-Wunused-but-set-global GSD_HAVE_UNUSED_BUT_SET_GLOBAL)
+if(GSD_HAVE_UNUSED_BUT_SET_GLOBAL)
+  string(APPEND _cflags " -Wno-error=unused-but-set-global")
+endif()
 ExternalProject_Add(gs-libdispatch
   SOURCE_DIR "${GSD_SRC}"
   BINARY_DIR "${CMAKE_CURRENT_BINARY_DIR}/libdispatch-build"

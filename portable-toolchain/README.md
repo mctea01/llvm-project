@@ -225,7 +225,7 @@ cmake --build build --target install
 
 ## Objective-C 與 GNUstep（`sysroot/gnustep`）
 
-`gnustep/` 以 CMake 建置 libffi、libobjc2 與 gnustep-base（Foundation），另可選擇建置 gnustep-gui 等程式庫（見「可選程式庫（實驗性）」），不需要 bash、autotools、GNU make 或 gnustep-make。`build-gnustep.cmake` 下載固定版本的原始碼、核對 commit，再依目標建置各種變體並安裝到 `<prefix>\sysroot\gnustep`。需要 Git、CMake 3.20 以上、Ninja 和已安裝的本工具鏈（MSVC 目標另需 `sysroot\msvc`）。
+`gnustep/` 以 CMake 建置 libffi、libobjc2 與 gnustep-base（Foundation），另可選擇建置 gnustep-gui 等程式庫（見「可選程式庫（實驗性）」），不需要 bash、autotools、GNU make 或 gnustep-make。`build-gnustep.cmake` 下載固定版本的原始碼、核對 commit，再依目標建置各種變體並安裝到 `<prefix>\sysroot\gnustep`。需要 Git、CMake 3.20 以上（部分可選程式庫需要 3.24 或 3.26，見下）、Ninja 和已安裝的本工具鏈（MSVC 目標另需 `sysroot\msvc`）。
 
 ```cmd
 cmake -DPREFIX=D:/Toolchain -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
@@ -238,7 +238,7 @@ cmake -DPREFIX=D:/Toolchain "-DTARGETS=x86_64-pc-windows-msvc;aarch64-pc-windows
 | `TARGETS` | `x86_64-pc-windows-msvc` | 目標 triple，可多個 |
 | `LINKAGES` | `SHARED;STATIC` | libobjc 與 gnustep-base 的 DLL 與靜態庫 |
 | `CRTS` | `DLL;STATIC` | 只用於 MSVC 目標：/MD 與 /MT |
-| `WORK_DIR` | `.\gnustep-work` | 原始碼與建置目錄 |
+| `WORK_DIR` | `.\gnustep-work` | 原始碼與建置目錄；`CLANG`、`CLANGXX` 或 `RC` 與上次不同時，腳本刪除該目標的舊建置目錄後重建（建置目錄會保留第一次設定的編譯器） |
 | `CLANG`、`CLANGXX` | `<PREFIX>\bin\clang`、`clang++` | 編譯器 |
 | `ICU` | Windows 目標開、其他關 | 是否使用 ICU（見下方「與上游建置的差異」）；`COREBASE=ON` 且未指定時開啟 |
 | `ZLIB`、`LIBXML2`、`LIBXSLT`、`LIBDISPATCH`、`LIBCURL`、`COREBASE`、`GUI` | 關 | 可選程式庫，見「可選程式庫（實驗性）」 |
@@ -261,7 +261,7 @@ cmake -DPREFIX=D:/Toolchain "-DTARGETS=x86_64-pc-windows-msvc;aarch64-pc-windows
 | gnustep-corebase（`COREBASE`） | master（0.1.1 之後沒有發行版） | `67a6f90601e7` | LGPL 2.1 以上 |
 | libtiff（`GUI`） | v4.7.0 | `9dff73bebc56` | libtiff（BSD 類） |
 | libpng（`GUI`） | v1.6.44 | `f5e92d76973a` | PNG Reference Library License v2 |
-| gnustep-gui（libs-gui，`GUI`） | gui-0_33_0 | `0f05c42f426b` | LGPL 2 以上（`make_services` 為 GPL 3 以上） |
+| gnustep-gui（libs-gui，`GUI`） | gui-0_33_0 | `0f05c42f426b` | LGPL 2 以上，但程式庫內的 `GSIconManager.m` 為 GPL 3 以上（`make_services` 也是 GPL 3 以上），見下方「授權」 |
 | gnustep-back（libs-back，`GUI`） | back-0_33_0 | `6e815e92b489` | LGPL 2 以上（`gpbs` 為 GPL 3 以上） |
 
 目標與宿主不同（作業系統或架構）時以交叉建置設定，需要執行測試程式的檢查改用目標平台的已知結果。安裝配置：
@@ -311,7 +311,9 @@ clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
 
 ### 可選程式庫（實驗性）
 
-`build-gnustep.cmake` 的下列開關預設全部關閉；關閉時的建置結果與沒有這些開關時相同。開啟後每個開關依 `LINKAGES`、`CRTS` 為每種變體各建一份，與 gnustep-base 一起安裝到同一個 sysroot。同一目標的所有變體共用 `include\<triple>` 的 `GSConfig.h` 等標頭，因此必須以相同開關建置（腳本一次建置全部變體即符合）；選項不同的變體在安裝時會停止，而不是互相覆蓋。
+`build-gnustep.cmake` 的下列開關預設全部關閉。關閉時 libobjc 與 gnustep-base 的建置方式不變，只有兩處與加入這些開關之前不同：MinGW 的共享 gnustep-base 改以 `--export-all-symbols` 連結（見下方的上游問題）；clang 對 Windows 的靜態 ObjC 編譯一律加 `-Ddispatch_STATIC`。
+
+開啟 `LIBDISPATCH` 或 `LIBCURL` 需要 CMake 3.26 以上（swift-corelibs-libdispatch 的要求），開啟 `ZLIB`、`LIBXML2`、`LIBXSLT` 或 `GUI` 需要 3.24 以上（靜態變體以 `ZLIB_USE_STATIC_LIBS` 找靜態 zlib，較舊的版本會找到共享版）；版本不足時腳本會停止。開啟後每個開關依 `LINKAGES`、`CRTS` 為每種變體各建一份，與 gnustep-base 一起安裝到同一個 sysroot。同一目標的所有變體共用 `include\<triple>` 的 `GSConfig.h` 等標頭，因此必須以相同開關建置（腳本一次建置全部變體即符合）；選項不同的變體在安裝時會停止，而不是互相覆蓋。
 
 ```cmd
 cmake -DPREFIX=D:/Toolchain -DZLIB=ON -DLIBXSLT=ON -DLIBCURL=ON -DGUI=ON -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
@@ -346,10 +348,12 @@ cmake -DPREFIX=D:/Toolchain -DZLIB=ON -DLIBXSLT=ON -DLIBCURL=ON -DGUI=ON -P llvm
   - zlib、libxml2、libcurl、libtiff 在 Windows 編譯資源檔：MSVC 目標直接用 `llvm-rc`，MinGW 目標透過 `<WORK_DIR>\build\<triple>\bin\<triple>-windres` 這個連結以 windres 模式呼叫它。
   - libdispatch：如 tools-windows-msvc（MIT）的做法，副本改為使用 libobjc2 的 blocks 執行期（上游會另建一份 BlocksRuntime，使程式有兩套 blocks 執行期），並套用其兩項 Windows 修正；Windows 程式庫名稱改為小寫（`AdvAPI32` 等只在不分大小寫的檔案系統找得到，Windows SDK 的實際檔名是 `advapi32.lib`）；靜態 libdispatch 另記錄 `ole32`（`CoInitializeEx`，DLL 從 CMake 預設的 Windows 程式庫取得）。
   - gnustep-gui 0.33 在 MSVC 目標編不過，上游 master 已修正：`NSDataLinkManager.m` 未檢查 `HAVE_UNISTD_H` 就包含 `<unistd.h>`；`NSDatePickerCell.m` 使用的 `M_PI` 在 UCRT 的 `<math.h>` 需要 `_USE_MATH_DEFINES`。MSVC 目標以副本套用 master 的修正（`#line` 保留原始檔名與行號）。
+  - gnustep-gui 的 `GSFontAssetDownloader.h` 以 gnustep-base 的 `GS_EXPORT_CLASS`（在 gnustep-base 以外是 dllimport）標示類別，其他 gui 標頭都用 `APPKIT_EXPORT_CLASS`，因此 Windows 的 gnustep-gui DLL 沒有匯出這個類別（開啟 assertion 的 clang 會中止）；上游 master 仍是如此。建置與安裝都改用改為 `APPKIT_EXPORT_CLASS` 的副本，ELF 上兩者都是空的，結果不變。
+  - libdispatch 在非 MSVC 目標以 `-Werror` 建置，`queue.c` 有只寫入不讀取的全域變數，本工具鏈的 clang 會以 `-Wunused-but-set-global` 報錯（clang 20 沒有這個警告）；編譯器支援這個警告時加 `-Wno-error=unused-but-set-global`。
   - gnustep-corebase 的 `CFRuntime.c` 在 MSVC 目標定義只呼叫 `CFInitialize`（本身已是 constructor）的 `DllMain`；靜態庫與 gnustep-base 一起 whole-archive 連結時重複定義，MSVC 靜態建置以副本去掉它。
 - gnustep-corebase 的標頭全部安裝到 `include\<triple>\CoreFoundation`：gnustep-base 的 `Foundation.h`、`NSRunLoop.h` 以 `__has_include` 判斷是否包含 CoreFoundation，放在共用的 `include` 會讓沒有建置 corebase 的目標也包含它。
 - 關閉先前開啟過的開關時，已安裝的檔案不會自動刪除。關閉 `COREBASE` 後請刪除 `include\<triple>\CoreFoundation`，否則 gnustep-base 的標頭仍會找到並包含它。
-- 授權：gnustep-corebase、gnustep-gui、gnustep-back 為 LGPL，靜態連結時的義務同 gnustep-base；工具程式 `gdnc`（GPL 2 以上）、`gpbs`、`make_services`（GPL 3 以上）是 GPL，散發時需提供原始碼。其餘依賴為 MIT、zlib、curl、libtiff、PNG、Apache 2.0 等寬鬆授權；各元件的授權文字都安裝在 `share\GNUstep\licenses`。
+- 授權：gnustep-corebase、gnustep-gui、gnustep-back 為 LGPL，靜態連結時的義務同 gnustep-base；但 gnustep-gui 內的 `GSIconManager.m`（`NSApplication`、`NSWindow`、`NSDockTile` 使用，上游也把它編進程式庫）檔頭是 GPL 3 以上，因此散發連結 gnustep-gui 的程式（共享或靜態）時，可能須依 GPL 3 處理；這是上游授權本身的不一致，GPL 3 全文已安裝在 `share\GNUstep\licenses\gnustep-gui\COPYING`；工具程式 `gdnc`（GPL 2 以上）、`gpbs`、`make_services`（GPL 3 以上）是 GPL，散發時需提供原始碼。其餘依賴為 MIT、zlib、curl、libtiff、PNG、Apache 2.0 等寬鬆授權；各元件的授權文字都安裝在 `share\GNUstep\licenses`。
 - 不提供的依賴：GnuTLS 只能以 autotools 建置，並帶入 LGPL 3／GPL 的 nettle、GMP 等依賴，與不使用 autotools 的要求衝突（TLS 由 libcurl 的 Schannel／OpenSSL 提供）；opal（CoreGraphics）與 quartzcore 上游已多年沒有維護、依賴 cairo 與 OpenGL，評估後不建議納入。
 
 測試結果（本 fork 的 clang 交叉建置）：
