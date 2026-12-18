@@ -60,6 +60,11 @@ foreach(lang IN ITEMS C CXX)
     endif()
   endforeach()
 endforeach()
+# ASM with clang for MSVC targets also gets no depfile flags (libffi's .S
+# files include fficonfig.h).
+if(NOT CMAKE_DEPFILE_FLAGS_ASM)
+  set(CMAKE_DEPFILE_FLAGS_ASM "${CMAKE_DEPFILE_FLAGS_C}")
+endif()
 # This toolchain's clang uses an installed GNUstep sysroot for Objective-C by
 # default; the libraries are built from source here, without it.
 include(CheckOBJCCompilerFlag)

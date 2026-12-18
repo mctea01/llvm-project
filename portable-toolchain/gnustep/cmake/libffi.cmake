@@ -48,6 +48,12 @@ else()
   message(FATAL_ERROR "libffi: unsupported target architecture")
 endif()
 list(TRANSFORM _ffi_src PREPEND "${FFI}/src/${_ffi_dir}/")
+if(GS_ARCH_X86 AND GS_MSVC)
+  # x86 sysv.S is skipped under _MSC_VER: configure uses sysv_intel.S with
+  # MASM there. clang assembles the GNU syntax file for COFF as for MinGW.
+  set_source_files_properties("${FFI}/src/x86/sysv.S" PROPERTIES
+    COMPILE_OPTIONS "-U_MSC_VER")
+endif()
 
 check_type_size("double" FFI_SIZEOF_DOUBLE)
 check_type_size("long double" FFI_SIZEOF_LONG_DOUBLE)
@@ -76,9 +82,10 @@ if(NOT WIN32)
     string(APPEND _cfg "#define HAVE_ALLOCA_H 1\n")
   endif()
   string(APPEND _cfg "#define HAVE_AS_CFI_PSEUDO_OP 1\n#define HAVE_MMAP 1\n#define HAVE_MMAP_ANON 1\n")
-  if(GS_ARCH_X86_64 OR GS_ARCH_X86)
-    string(APPEND _cfg "#define HAVE_AS_X86_PCREL 1\n")
-  endif()
+endif()
+# configure's test (.long foo-.) passes with clang's assembler on ELF and COFF.
+if(GS_ARCH_X86_64 OR GS_ARCH_X86)
+  string(APPEND _cfg "#define HAVE_AS_X86_PCREL 1\n")
 endif()
 if(GS_ARCH_X86_64 AND NOT WIN32)
   string(APPEND _cfg "#define HAVE_AS_X86_64_UNWIND_SECTION_TYPE 1\n")

@@ -576,6 +576,28 @@ gs_write_if_changed("${GSB_GEN}/Info-gnustep.plist" "{
 ")
 
 # --- The library --------------------------------------------------------------
+# FlsAlloc callbacks must be WINAPI (stdcall on x86). Upstream marks its other
+# thread-key destructors GS_WINAPI but not these two, so i686 Windows fails to
+# compile them (and would call them with the wrong convention). The fixed
+# copies keep the original line numbers and file name.
+foreach(_f "NSBundle.m:localizationsMemoFree"
+           "NSKeyValueCoding+Caching.m:_KVCThreadCacheFree")
+  string(REPLACE ":" ";" _f "${_f}")
+  list(GET _f 0 _file)
+  list(GET _f 1 _fn)
+  file(READ "${GSB}/Source/${_file}" _src)
+  # A checkout with CRLF line endings must match too.
+  if(NOT _src MATCHES "static void(\r?\n)${_fn}\\(")
+    message(FATAL_ERROR "${_file}: ${_fn} not found for the GS_WINAPI fix")
+  endif()
+  string(REGEX REPLACE "static void(\r?\n)${_fn}\\("
+    "static void GS_WINAPI\\1${_fn}(" _src "${_src}")
+  gs_write_if_changed("${GSB_GEN}/Source/${_file}"
+    "#line 1 \"${GSB}/Source/${_file}\"\n${_src}")
+  list(FIND gsb_objc "${GSB}/Source/${_file}" _i)
+  list(REMOVE_AT gsb_objc ${_i})
+  list(INSERT gsb_objc ${_i} "${GSB_GEN}/Source/${_file}")
+endforeach()
 if(NOT GS_CFG_HAVE_INET_PTON)
   list(APPEND gsb_objc "${GSB}/Source/inet_pton.m")
 endif()

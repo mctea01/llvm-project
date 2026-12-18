@@ -289,7 +289,7 @@ clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
 
 - Linux 共享：程式不帶 rpath，執行時需要 `LD_LIBRARY_PATH` 或連結時加 `-Wl,-rpath,<prefix>/sysroot/gnustep/lib/<triple>`；隨程式散發時可把 `.so` 放在程式旁並用 `-Wl,-rpath,'$ORIGIN'`（`GNUstep.conf` 也一併放在 `.so` 旁）。
 - 共享：把 `bin\<triple>[\mt]` 的 `objc.dll`、`gnustep-base.dll`（MinGW 為 `libobjc.dll`、`libgnustep-base.dll`，另需 C++ 標準程式庫的 DLL）、`GNUstep.conf` 放在 exe 旁，`GNUstep.conf` 的路徑相對於該檔所在目錄，預設指向 `..\..\share\GNUstep\Library`，搬移時一併保留 `share\GNUstep` 的相對位置或修改 `GNUstep.conf`。
-- 靜態：`GNUstep.conf` 從 exe 所在目錄讀取，路徑相對於 exe 所在目錄；可複製 `bin\<triple>[\mt]\GNUstep.conf` 後把 `GNUSTEP_SYSTEM_LIBRARY` 改成資源的實際相對位置（例如 `./GNUstep/Library`，並複製 `share\GNUstep\Library`）。沒有 `GNUstep.conf` 或路徑不對時，`[NSBundle bundleForLibrary:@"gnustep-base"]` 為 nil，需要資源的功能失效。不需要資源（時區、本地化字串、字元集對照等）的程式可以只帶 exe。靜態連結的程式第一次查詢程式庫的 bundle 時會印出 `NSBundle -initWithPath: requires absolute path names, given '/no-bundle-for-...'`，這是上游對「靜態庫沒有自己的 bundle」的處理，與 `GNUstep.conf` 無關，可以忽略。
+- 靜態：`GNUstep.conf` 從 exe 所在目錄讀取，路徑相對於 exe 所在目錄；可複製 `bin\<triple>[\mt]\GNUstep.conf` 後把 `GNUSTEP_SYSTEM_LIBRARY` 改成資源的實際相對位置（例如 `./GNUstep/Library`，並複製 `share\GNUstep\Library`）。沒有 `GNUstep.conf` 或路徑不對時，`[NSBundle bundleForLibrary:@"gnustep-base"]` 為 nil，需要資源的功能失效。不需要資源（時區、本地化字串、字元集對照等）的程式可以只帶 exe。Windows 上不在 GNUstep Tools 目錄的程式（共享或靜態連結都一樣）第一次用到主 bundle 時會印出 `NSBundle -initWithPath: requires absolute path names, given '/no-bundle-for-<程式名稱>'`：上游 `NSBundle.m` 找不到工具的 bundle 時以 `/no-bundle-for-<程式名稱>` 當作主 bundle 的路徑，這在 Windows 不是絕對路徑。屬上游行為，與 `GNUstep.conf` 無關，可以忽略；Linux 不會出現。
 - MSVC /MT：每個 DLL（`objc.dll`、`gnustep-base.dll`）與 exe 各自帶一份靜態 CRT，`errno`、locale、`FILE*`、`malloc` 的記憶體都不共用；不要跨 DLL 傳遞 `FILE*` 或用另一邊的 `free` 釋放記憶體（GNUstep 的 API 本身不這樣做）。需要共用 CRT 狀態時用 /MD。
 - MSVC 的建置結果不可放進發行套件：`sysroot\msvc` 是使用者依 Microsoft 授權自行下載的檔案，用它建出的 /MT DLL 與靜態庫內含 Microsoft 的靜態 CRT 程式碼，/MD 版本依賴 Microsoft 的 CRT。發行工具鏈時只附建置腳本，由使用者在取得 `sysroot\msvc` 後自行建置；MinGW 與 Linux 的結果不受此限。
 - 授權：gnustep-base 為 LGPL 2.1 以上。散發靜態連結的程式時，LGPL 要求讓使用者能以修改過的程式庫重新連結（例如提供目的檔）；共享連結只需附上授權與原始碼取得方式。授權文字在 `share\GNUstep\licenses`。
@@ -304,8 +304,11 @@ clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
 - 建置 MinGW 時 CMake 沒有 Objective-C 的 Windows-GNU 平台檔，會套用 MSVC 的程式庫命名；`CMakeLists.txt` 在啟用 OBJC 前後保存並還原命名變數。
 - 靜態庫以 `-Xclang --dependent-lib=` 在每個物件記錄所需的 Windows 程式庫；ELF 沒有對應機制，改寫 `libgnustep-base.deps`。libffi 一律是靜態庫，連結進 `gnustep-base` DLL 或程式；Linux 的 `libgnustep-base.so` 以 `--exclude-libs,libffi.a` 不匯出 libffi 的符號，避免與系統的 libffi 互相覆蓋。
 - 編譯時以 `-ffile-prefix-map` 把原始碼與建置目錄換成 `libffi`、`libobjc2`、`libs-base`、`build`，函式庫內（`__FILE__`、除錯資訊）不含建置機器的路徑。
-- CMake 沒有辨識強制指定的 Objective-C 編譯器，MSVC 目標不會傳 `--target`、所有目標也不產生標頭相依檔（改了 `GSConfig.h` 不會重編）；`CMakeLists.txt` 在啟用 OBJC 後沿用 C/C++ 的 `--target` 與 depfile 選項。
+- CMake 沒有辨識強制指定的 Objective-C 編譯器，MSVC 目標不會傳 `--target`、所有目標也不產生標頭相依檔（改了 `GSConfig.h` 不會重編）；`CMakeLists.txt` 在啟用 OBJC 後沿用 C/C++ 的 `--target` 與 depfile 選項；MSVC 目標的 ASM 也沒有 depfile 選項（libffi 的 `.S` 包含 `fficonfig.h`），同樣沿用 C 的設定。
 - MSVC：`GSConfig.h` 的 `<WinSDKVer.h>` 改為 `<winsdkver.h>`（Windows SDK 的實際檔名，以便在區分大小寫的檔案系統交叉建置）；UCRT 沒有 `strtok_r`，`NSHost.m` 以簽名相同的 `strtok_s` 代替。
+- libffi：x86 的 `sysv.S` 整個包在 `#ifndef _MSC_VER` 裡（configure 在 MSVC 改用 MASM 語法的 `sysv_intel.S`），MSVC 目標編譯它時加 `-U_MSC_VER`，與 MinGW 一樣由 clang 組譯 GNU 語法；`HAVE_AS_X86_PCREL` 在 COFF 也開啟（configure 的測試在 clang 上通過），否則 x86 的 `.eh_frame` 會參照不存在的 `@rel` 符號。
+- gnustep-base：`NSBundle.m` 的 `localizationsMemoFree` 與 `NSKeyValueCoding+Caching.m` 的 `_KVCThreadCacheFree` 是 `FlsAlloc` 的回呼，上游漏標 `GS_WINAPI`（其他同類回呼都有標），x86 的 stdcall 與 cdecl 不符而編不過。建置時複製這兩個檔案補上 `GS_WINAPI`，副本以 `#line` 保留原始檔名與行號。
+- 32 位元 Windows：`i686-pc-windows-msvc` 可以建置；`i686-w64-windows-gnu` 不支援：libobjc2 的 MinGW 例外處理（`objcxx_eh_mingw.cc`）使用 SEH 的 `PDISPATCHER_CONTEXT`，32 位元 Windows 標頭沒有這個型別，上游 libobjc2 本身就編不過。
 - MSVC 靜態：libobjc2 的 `mutation.m` 與 gnustep-base 的 `NSObject.m` 都以弱符號定義 `objc_enumerationMutation`，COFF 的弱符號在 lld-link 會重複定義；靜態 libobjc 改用 `/alternatename` 提供預設實作，gnustep-base 的版本優先。`/alternatename` 使用修飾後的名稱，x86（i686）加上前置底線。
 
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
