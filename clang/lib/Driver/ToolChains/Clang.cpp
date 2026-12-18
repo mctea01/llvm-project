@@ -15,6 +15,7 @@
 #include "Arch/RISCV.h"
 #include "Arch/Sparc.h"
 #include "Arch/SystemZ.h"
+#include "GNUstep.h"
 #include "Hexagon.h"
 #include "PS4CPU.h"
 #include "ToolChains/Cuda.h"
@@ -1106,6 +1107,11 @@ void Clang::AddPreprocessingOptions(Compilation &C, const JobAction &JA,
     }
   }
 
+  // Portable GNUstep sysroot macros, before the user's -D/-U.
+  if (!Inputs.empty())
+    tools::gnustep::addPreprocessorArgs(getToolChain(), Args, CmdArgs,
+                                        Inputs[0].getType());
+
   Args.addAllArgs(CmdArgs,
                   {options::OPT_D, options::OPT_U, options::OPT_I_Group,
                    options::OPT_F, options::OPT_embed_dir_EQ});
@@ -1180,6 +1186,11 @@ void Clang::AddPreprocessingOptions(Compilation &C, const JobAction &JA,
     CmdArgs.push_back("-internal-isystem");
     CmdArgs.push_back(Args.MakeArgString(P));
   }
+
+  // Portable GNUstep sysroot headers, ahead of the system directories.
+  if (!Inputs.empty())
+    tools::gnustep::addIncludeArgs(getToolChain(), Args, CmdArgs,
+                                   Inputs[0].getType());
 
   // Add system include arguments for all targets but IAMCU.
   if (!IsIAMCU)
@@ -7467,9 +7478,11 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
                    options::OPT_fno_swift_version_independent_apinotes, false))
     CmdArgs.push_back("-fswift-version-independent-apinotes");
 
-  // -fblocks=0 is default.
+  // -fblocks=0 is default, except for Objective-C with the portable GNUstep
+  // sysroot (gnustep-config --objc-flags has -fblocks).
   if (Args.hasFlag(options::OPT_fblocks, options::OPT_fno_blocks,
-                   TC.IsBlocksDefault()) ||
+                   TC.IsBlocksDefault() ||
+                       tools::gnustep::usedFor(TC, Args, InputType)) ||
       (Args.hasArg(options::OPT_fgnu_runtime) &&
        Args.hasArg(options::OPT_fobjc_nonfragile_abi) &&
        !Args.hasArg(options::OPT_fno_blocks))) {
@@ -7478,6 +7491,8 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     if (!Args.hasArg(options::OPT_fgnu_runtime) && !TC.hasBlocksRuntime())
       CmdArgs.push_back("-fblocks-runtime-optional");
   }
+
+  tools::gnustep::addCodeGenArgs(TC, Args, CmdArgs, InputType);
 
   // -fencode-extended-block-signature=1 is default.
   if (TC.IsEncodeExtendedBlockSignatureDefault())
@@ -8657,10 +8672,15 @@ ObjCRuntime Clang::AddObjCRuntimeArgs(const ArgList &args,
       getToolChain().getDriver().Diag(diag::err_drv_clang_unsupported) << value;
   } else {
     // Otherwise, determine if we are using the non-fragile ABI.
+    // The portable GNUstep sysroot needs the non-fragile ABI (libobjc2).
+    bool UsesGNUstepSysroot =
+        rewriteKind == RK_None && llvm::any_of(inputs, [&](const InputInfo &I) {
+          return tools::gnustep::usedFor(getToolChain(), args, I.getType());
+        });
     bool nonFragileABIIsDefault =
         (rewriteKind == RK_NonFragile ||
          (rewriteKind == RK_None &&
-          getToolChain().IsObjCNonFragileABIDefault()));
+          (getToolChain().IsObjCNonFragileABIDefault() || UsesGNUstepSysroot)));
     if (args.hasFlag(options::OPT_fobjc_nonfragile_abi,
                      options::OPT_fno_objc_nonfragile_abi,
                      nonFragileABIIsDefault)) {
@@ -8700,6 +8720,13 @@ ObjCRuntime Clang::AddObjCRuntimeArgs(const ArgList &args,
     switch (rewriteKind) {
     case RK_None:
       runtime = getToolChain().getDefaultObjCRuntime(isNonFragile);
+      // The portable GNUstep sysroot is built for the gnustep-2.2 ABI.
+      if (isNonFragile && runtime.getKind() == ObjCRuntime::GNUstep &&
+          runtime.getVersion().empty() &&
+          llvm::any_of(inputs, [&](const InputInfo &I) {
+            return tools::gnustep::usedFor(getToolChain(), args, I.getType());
+          }))
+        runtime = ObjCRuntime(ObjCRuntime::GNUstep, VersionTuple(2, 2));
       break;
     case RK_Fragile:
       runtime = ObjCRuntime(ObjCRuntime::FragileMacOSX, VersionTuple());

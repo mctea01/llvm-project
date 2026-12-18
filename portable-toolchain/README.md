@@ -19,6 +19,8 @@
 | MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
 | ASan CRT | `clang/lib/Driver/ToolChains/MSVC.cpp`、`clang/lib/Driver/SanitizerArgs.cpp` | ASan thunk 依最後一個 `/MD`/`/MT`（含 d）選擇，`-fms-runtime-lib=` 優先；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`/`/MDd` 一樣報錯 |
+| GNUstep sysroot | `clang/lib/Driver/ToolChains/GNUstep.cpp`、`ToolChains/Clang.cpp`、`ToolChains/Gnu.cpp`、`ToolChains/MinGW.cpp`、`ToolChains/MSVC.cpp`、`clang/include/clang/Options/Options.td` | `<prefix>/sysroot/gnustep` 有目前目標的 libobjc 時，Objective-C 預設改用 GNUstep 2.2 執行期（非 Darwin 上游預設為 fragile 的 GCC 執行期）、開啟 blocks、定義 `gnustep-config --objc-flags` 的巨集、加入標頭與程式庫目錄，連結含 Objective-C 原始檔（或 `-fobjc-link-runtime`）時自動連結 gnustep-base 與 libobjc。新增 `-static-libobjc`、`-no-gnustep-sysroot`。詳見下方「Objective-C 與 GNUstep」 |
+| GNUstep 2 ivar 位移 | `clang/lib/CodeGen/CGObjCGNU.cpp` | 上游錯誤修正：子類別的 ivar 放在父類別尾端的 padding 時（例如父類別最後是 `char`），GNUstep 2 ABI 的 ivar 位移為負值，上游以無號數建立常數，開啟 assertion 的 clang 會當掉（編譯 gnustep-base 的 `GSMime.m` 時發生）；未開 assertion 的輸出不變 |
 | PGO 建置 | `llvm/cmake/modules/HandleLLVMOptions.cmake` | 以 clang-cl + lld-link 且開啟 LTO 建置時，`LLVM_BUILD_INSTRUMENTED=CSIR` 會把 `/lto-cs-profile-generate /lto-cs-profile-file:` 傳給 lld-link，`LLVM_PROFDATA_FILE` 會加上 `/lto-cs-profile-file:`（clang 驅動程式在 ELF 上本來就會傳，直接呼叫 lld-link 時缺少，導致 CS-PGO 的插樁與使用都不會發生）。不含情境敏感資料的設定檔在 LTO 後端會被略過 |
 
 ## DLL 匯出（`ld.lld --msvc-coff`）
@@ -220,6 +222,167 @@ cmake --build build --target install
 - 用 `-ContextSensitive` 時把正式建置的 `PORTABLE_PGO_PROFILE` 改成 `cs.profdata`。
 - 手動方式：`-DPORTABLE_PGO=IR`（或 `CSIR` 加 `-DPORTABLE_PGO_PROFILE=<IR 設定檔>`）寫在 `-C` 之前即為插樁建置，會強制只建 clang、lld 並略過 runtimes，請用獨立的 build 目錄。
 - 正式建置的 `-DPORTABLE_PGO_PROFILE=` 設為空字串即可關閉，會一併清掉先前設定的 `LLVM_PROFDATA_FILE`。原始碼變更後舊設定檔仍可使用，變動的函式只是沒有設定檔資料（可能出現 profile hash mismatch 警告），變動多時建議重新產生。
+
+## Objective-C 與 GNUstep（`sysroot/gnustep`）
+
+`gnustep/` 以 CMake 建置 libffi、libobjc2 與 gnustep-base（Foundation），另可選擇建置 gnustep-gui 等程式庫（見「可選程式庫（實驗性）」），不需要 bash、autotools、GNU make 或 gnustep-make。`build-gnustep.cmake` 下載固定版本的原始碼、核對 commit，再依目標建置各種變體並安裝到 `<prefix>\sysroot\gnustep`。需要 Git、CMake 3.20 以上（部分可選程式庫需要 3.24 或 3.26，見下）、Ninja 和已安裝的本工具鏈（MSVC 目標另需 `sysroot\msvc`）。
+
+```cmd
+cmake -DPREFIX=D:/Toolchain -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
+cmake -DPREFIX=D:/Toolchain "-DTARGETS=x86_64-pc-windows-msvc;aarch64-pc-windows-msvc" -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
+```
+
+| 參數 | 預設 | 說明 |
+|---|---|---|
+| `PREFIX` | 必填 | 工具鏈安裝目錄 |
+| `TARGETS` | `x86_64-pc-windows-msvc` | 目標 triple，可多個 |
+| `LINKAGES` | `SHARED;STATIC` | libobjc 與 gnustep-base 的 DLL 與靜態庫 |
+| `CRTS` | `DLL;STATIC` | 只用於 MSVC 目標：/MD 與 /MT |
+| `WORK_DIR` | `.\gnustep-work` | 原始碼與建置目錄；`CLANG`、`CLANGXX` 或 `RC` 與上次不同時，腳本刪除該目標的舊建置目錄後重建（建置目錄會保留第一次設定的編譯器） |
+| `CLANG`、`CLANGXX` | `<PREFIX>\bin\clang`、`clang++` | 編譯器 |
+| `ICU` | Windows 目標開、其他關 | 是否使用 ICU（見下方「與上游建置的差異」）；`COREBASE=ON` 且未指定時開啟 |
+| `ZLIB`、`LIBXML2`、`LIBXSLT`、`LIBDISPATCH`、`LIBCURL`、`COREBASE`、`GUI` | 關 | 可選程式庫，見「可選程式庫（實驗性）」 |
+| `LIBCURL_TLS` | 開 | libcurl 的 TLS（Windows 為 Schannel，其他為系統的 OpenSSL）；關閉時不支援 https |
+| `GUI_BACKEND` | `auto` | `auto`：Windows 為 win32 + winlib，其他為 x11 + cairo；`headless`：不繪圖的後端 |
+| `RC` | `CLANG` 旁的 `llvm-rc` | Windows 目標的可選程式庫用來編譯資源檔 |
+| `FETCH_ONLY` | 關 | 只下載並核對原始碼 |
+
+| 原始碼 | 版本 | commit | 授權 |
+|---|---|---|---|
+| libffi | v3.5.2 | `e2eda0cf72a0` | MIT |
+| libobjc2 | v2.3 | `e877e782fb96` | MIT |
+| robin-map（libobjc2 使用） | v1.4.1 | `bd14e6830a14` | MIT |
+| gnustep-base（libs-base） | base-1_32_0 | `15dd3752e86c` | LGPL 2.1 以上（`gdnc` 為 GPL 2 以上） |
+| zlib（`ZLIB`、`GUI`） | v1.3.1 | `51b7f2abdade` | zlib |
+| libxml2（`LIBXML2`、`LIBXSLT`、`GUI`） | v2.13.5 | `de918d45e1b2` | MIT |
+| libxslt（`LIBXSLT`） | v1.1.42 | `165219e5a3fc` | MIT |
+| swift-corelibs-libdispatch（`LIBDISPATCH`、`LIBCURL`） | swift-6.4.4-RELEASE | `024805abec6d` | Apache 2.0 |
+| curl（`LIBCURL`） | curl-8_11_1 | `75a2079d5c28` | curl（MIT 類） |
+| gnustep-corebase（`COREBASE`） | master（0.1.1 之後沒有發行版） | `67a6f90601e7` | LGPL 2.1 以上 |
+| libtiff（`GUI`） | v4.7.0 | `9dff73bebc56` | libtiff（BSD 類） |
+| libpng（`GUI`） | v1.6.44 | `f5e92d76973a` | PNG Reference Library License v2 |
+| gnustep-gui（libs-gui，`GUI`） | gui-0_33_0 | `0f05c42f426b` | LGPL 2 以上，但程式庫內的 `GSIconManager.m` 為 GPL 3 以上（`make_services` 也是 GPL 3 以上），見下方「授權」 |
+| gnustep-back（libs-back，`GUI`） | back-0_33_0 | `6e815e92b489` | LGPL 2 以上（`gpbs` 為 GPL 3 以上） |
+
+目標與宿主不同（作業系統或架構）時以交叉建置設定，需要執行測試程式的檢查改用目標平台的已知結果。安裝配置：
+
+| 目錄 | 內容 |
+|---|---|
+| `include` | `objc\`、`Foundation\`、`GNUstepBase\`、`CoreFoundation\`、`Block.h` |
+| `include\<triple>\GNUstepBase` | 該目標的 `GSConfig.h` |
+| `lib\<triple>` | /MD（非 MSVC 目標則是唯一一份）：MSVC 為 `objc.lib`、`gnustep-base.lib`（DLL 的 import library）與 `libobjc.lib`、`libgnustep-base.lib`、`libffi.lib`（靜態）；MinGW 為 `libobjc.dll.a`、`libobjc.a` 等；Linux 為 `.so` 與 `.a` |
+| `lib\<triple>\mt` | MSVC /MT 的同一組檔案 |
+| `lib\<triple>\libgnustep-base.deps` | 非 Windows 目標：靜態 `libgnustep-base.a` 需要的系統程式庫，一行一個 `-l<name>`（含 ICU），由 clang 讀取 |
+| `bin\<triple>[\mt]` | Windows 的 `objc.dll`、`gnustep-base.dll` 與 `GNUstep.conf`（Linux 在 `lib\<triple>`） |
+| `share\GNUstep` | gnustep-base 的資源（含時區資料）、各元件授權文字、`sources.txt`（建置所用的 commit） |
+
+### 使用
+
+```cmd
+clang main.m -o main.exe                     :: /MT（MSVC 預設），連結 DLL
+clang main.m -fms-runtime-lib=dll -o main.exe :: /MD
+clang main.m -static-libobjc -o main.exe      :: 靜態連結 libobjc 與 gnustep-base
+clang -c a.m b.m && clang a.o b.o -fobjc-link-runtime -o app.exe
+```
+
+- 編譯 Objective-C 時 clang 自動加入：`-fobjc-runtime=gnustep-2.2`、`-fblocks`、`-DGNUSTEP -DGNUSTEP_BASE_LIBRARY=1 -DGNUSTEP_RUNTIME=1 -D_NONFRAGILE_ABI=1 -D_NATIVE_OBJC_EXCEPTIONS`、Windows 共享時 `-DGNUSTEP_WITH_DLL`、靜態時 `-DOBJC_STATIC`（COFF 另加 `-static-libclosure`），以及 `include\<triple>`、`include`。使用者的 `-D`/`-U` 在後，可覆蓋。`-fobjc-exceptions` 本來就是 Objective-C 的預設。
+- 只有 Objective-C/Objective-C++ 原始檔、且執行期是 GNUstep 時才套用（`-fgnu-runtime` 在 non-fragile ABI 下就是 GNUstep 執行期，同樣套用）：寫明 `-fobjc-runtime=gcc`、`-fobjc-runtime=objfw`、`-fno-objc-nonfragile-abi` 或 `-fobjc-abi-version=1` 時不使用；`-fobjc-runtime=gnustep-2.0` 等其他 GNUstep 版本仍使用。Darwin 目標不使用。`-nostdinc` 不加標頭；`-nodefaultlibs` 只加程式庫目錄；`-nostdlib` 都不加。
+- 只連結 `.o` 時不會自動連結 GNUstep，需加 `-fobjc-link-runtime` 或自行寫 `-lgnustep-base -lobjc`（程式庫目錄一律會加入）。
+- MSVC 目標依 CRT 選 `lib\<triple>` 或 `lib\<triple>\mt`（判斷方式同 libc++：最後一個 `/MD`、`/MT`，`-fms-runtime-lib=` 優先）；`/MDd`、`/MTd` 會使用 release CRT 版本的程式庫，不建議。該目錄沒有 libobjc 時發出 `-Wgnustep-sysroot` 警告並不使用 sysroot。
+- `-no-gnustep-sysroot` 完全不使用 sysroot（巨集、標頭、程式庫與預設的執行期、blocks 都回到上游行為），建置 sysroot 本身時使用。建置系統把它傳給 C 原始檔也不會有未使用參數的警告。
+- `-static-libobjc`（MinGW 的 `-static` 亦同）以 whole-archive 連結 `libgnustep-base` 與 `libobjc`：類別與 category 只在執行期查找，一般的靜態連結會漏掉它們而在啟動時當掉。MSVC 靜態庫的 Windows 系統程式庫已記錄在物件的 `/DEFAULTLIB`；MinGW 與 Linux 由 clang 補上系統程式庫與 C++ 標準程式庫（libobjc 含 C++）。MinGW 共享連結也會加 C++ 標準程式庫，因 `@catch` 使用 C++ 的例外處理。
+- Linux（glibc）請用 `-static-libobjc`，不支援完整 `-static`：可以連結，但 gnustep-base 以 `dladdr` 找自己的位置，靜態 glibc 下失敗，程式啟動時在 `NSSearchPathForDirectoriesInDomains` 中止（`Path utilities without initialisation!`）。這是上游限制。
+- 只建置靜態庫（`-DLINKAGES=STATIC`）的目錄沒有共享的 libobjc，clang 對該目錄自動當作 `-static-libobjc`（巨集與連結方式都一致）。
+- Linux 靜態連結的系統程式庫來自建置寫出的 `libgnustep-base.deps`（沒有這個檔的舊 sysroot 使用 `-lm -ldl -lrt -lpthread`）。依賴的程式庫（例如 ICU）不在連結器的預設目錄時，檔內另有 `-L<目錄>`；這些 `-L` 排在 clang 自己加入的系統目錄之後，兩處都有同名程式庫時用系統的。clang 只採用檔內 `-l`、`-L` 開頭的行。
+- 與 `gnustep-config --base-libs` 的差異：不加 `-rdynamic`、`-pthread`、`-latomic`、`-lresolv`。這份 gnustep-base 在 glibc 上只依賴 libobjc、libm、libgcc_s、libc（`readelf -d` 的 NEEDED），不需要後兩者；執行期查類別不需要 `-rdynamic`，只有希望 `NSException` 的呼叫堆疊顯示執行檔內的函式名稱時才需要自行加 `-rdynamic`；程式自己用到 pthread 時照常加 `-pthread`。
+- MSVC 目標的 `-static-libobjc` 同時影響編譯（`-DOBJC_STATIC` 或 `-DGNUSTEP_WITH_DLL`、`-static-libclosure`）與連結，分開編譯與連結時兩邊都要一致，否則會出現 `__imp_` 未定義或 LNK4217 之類的連結錯誤或警告。
+- 以 `-static-libobjc` 連結 MinGW 或 MSVC 程式時，lld 會印出約 180 行 LNK4217 警告（`NSConstantString` 等在 COFF 上一律以 dllimport 參照，卻在同一個程式內定義），無害，可以忽略；MSVC 目標可加 `-Wl,/ignore:4217` 關掉。
+- MSVC 已知問題：沒有任何訊息傳送的 `.m`（例如只呼叫 `NSLog` 的 hello world）在共享連結時，lld-link 會報 `relocation against symbol in discarded section: __start_.objcrt$SEL` 等 16 個錯誤。本 fork 的 lld-link 與系統的 lld-link 18 都會發生；產生這些區段的 clang 程式碼與上游 main 相同，屬上游問題。只要該檔有一個訊息傳送（例如 `[NSObject class];`）就能連結，只用 `@selector` 不夠；`-static-libobjc` 的 whole-archive 會帶進其他物件而不受影響。MinGW 與 Linux 沒有這個問題。
+- MSVC 共享連結的另一個情形：程式若沒有參照 gnustep-base 的任何符號（例如只對 `@"abc"` 這類短字串常值傳送訊息；64 位元目標把 8 個字元以內的 ASCII 字串常值編成不需要類別符號的 small object），lld-link 不會匯入 `gnustep-base.dll`，執行時找不到字串類別而當掉。只要參照任一個 Foundation 符號（類別、函式或常數，例如 `NSLog`）即可。Linux 不受影響；MinGW 未測試。
+
+### 部署
+
+- Linux 共享：程式不帶 rpath，執行時需要 `LD_LIBRARY_PATH` 或連結時加 `-Wl,-rpath,<prefix>/sysroot/gnustep/lib/<triple>`；隨程式散發時可把 `.so` 放在程式旁並用 `-Wl,-rpath,'$ORIGIN'`（`GNUstep.conf` 也一併放在 `.so` 旁）。
+- 共享：把 `bin\<triple>[\mt]` 的 `objc.dll`、`gnustep-base.dll`（MinGW 為 `libobjc.dll`、`libgnustep-base.dll`，另需 C++ 標準程式庫的 DLL）、`GNUstep.conf` 放在 exe 旁，`GNUstep.conf` 的路徑相對於該檔所在目錄，預設指向 `..\..\share\GNUstep\Library`，搬移時一併保留 `share\GNUstep` 的相對位置或修改 `GNUstep.conf`。
+- 靜態：`GNUstep.conf` 從 exe 所在目錄讀取，路徑相對於 exe 所在目錄；可複製 `bin\<triple>[\mt]\GNUstep.conf` 後把 `GNUSTEP_SYSTEM_LIBRARY` 改成資源的實際相對位置（例如 `./GNUstep/Library`，並複製 `share\GNUstep\Library`）。沒有 `GNUstep.conf` 或路徑不對時，`[NSBundle bundleForLibrary:@"gnustep-base"]` 為 nil，需要資源的功能失效。不需要資源（時區、本地化字串、字元集對照等）的程式可以只帶 exe。Windows 上不在 GNUstep Tools 目錄的程式（共享或靜態連結都一樣）第一次用到主 bundle 時會印出 `NSBundle -initWithPath: requires absolute path names, given '/no-bundle-for-<程式名稱>'`：上游 `NSBundle.m` 找不到工具的 bundle 時以 `/no-bundle-for-<程式名稱>` 當作主 bundle 的路徑，這在 Windows 不是絕對路徑。屬上游行為，與 `GNUstep.conf` 無關，可以忽略；Linux 不會出現。
+- MSVC /MT：每個 DLL（`objc.dll`、`gnustep-base.dll`）與 exe 各自帶一份靜態 CRT，`errno`、locale、`FILE*`、`malloc` 的記憶體都不共用；不要跨 DLL 傳遞 `FILE*` 或用另一邊的 `free` 釋放記憶體（GNUstep 的 API 本身不這樣做）。需要共用 CRT 狀態時用 /MD。
+- MSVC 的建置結果不可放進發行套件：`sysroot\msvc` 是使用者依 Microsoft 授權自行下載的檔案，用它建出的 /MT DLL 與靜態庫內含 Microsoft 的靜態 CRT 程式碼，/MD 版本依賴 Microsoft 的 CRT。發行工具鏈時只附建置腳本，由使用者在取得 `sysroot\msvc` 後自行建置；MinGW 與 Linux 的結果不受此限。
+- 授權：gnustep-base 為 LGPL 2.1 以上。散發靜態連結的程式時，LGPL 要求讓使用者能以修改過的程式庫重新連結（例如提供目的檔）；共享連結只需附上授權與原始碼取得方式。授權文字在 `share\GNUstep\licenses`。
+
+### 可選程式庫（實驗性）
+
+`build-gnustep.cmake` 的下列開關預設全部關閉。關閉時 libobjc 與 gnustep-base 的建置方式不變，只有兩處與加入這些開關之前不同：MinGW 的共享 gnustep-base 改以 `--export-all-symbols` 連結（見下方的上游問題）；clang 對 Windows 的靜態 ObjC 編譯一律加 `-Ddispatch_STATIC`。
+
+開啟 `LIBDISPATCH` 或 `LIBCURL` 需要 CMake 3.26 以上（swift-corelibs-libdispatch 的要求），開啟 `ZLIB`、`LIBXML2`、`LIBXSLT` 或 `GUI` 需要 3.24 以上（靜態變體以 `ZLIB_USE_STATIC_LIBS` 找靜態 zlib，較舊的版本會找到共享版）；版本不足時腳本會停止。開啟後每個開關依 `LINKAGES`、`CRTS` 為每種變體各建一份，與 gnustep-base 一起安裝到同一個 sysroot。同一目標的所有變體共用 `include\<triple>` 的 `GSConfig.h` 等標頭，因此必須以相同開關建置（腳本一次建置全部變體即符合）；選項不同的變體在安裝時會停止，而不是互相覆蓋。
+
+```cmd
+cmake -DPREFIX=D:/Toolchain -DZLIB=ON -DLIBXSLT=ON -DLIBCURL=ON -DGUI=ON -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
+```
+
+| 開關 | 內容 | 帶動 |
+|---|---|---|
+| `ZLIB` | gnustep-base 的 gzip（`NSData` 等） | |
+| `LIBXML2` | `NSXMLDocument`、`NSXMLElement`、XPath、`GSXML` | |
+| `LIBXSLT` | `GSXML` 的 XSLT | `LIBXML2` |
+| `LIBDISPATCH` | libdispatch（GCD），使用 libobjc2 的 blocks 執行期；`NSOperationQueue` 等改用它 | |
+| `LIBCURL` | `NSURLSession` | `LIBDISPATCH` |
+| `COREBASE` | gnustep-corebase（CoreFoundation，`-lgnustep-corebase`） | 未指定 `ICU` 時開啟 ICU |
+| `GUI` | gnustep-gui（AppKit，`-lgnustep-gui`）、gnustep-back，以及工具程式 `gdnc`、`gpbs`、`make_services` | `ZLIB`、`LIBXML2`（gnustep-gui 使用 `NSXMLElement`），並建置 libtiff、libpng |
+
+- 依目標略過（建置時以訊息說明，其他部分照常）：libdispatch 與 libcurl 在 MinGW 與 i686 Windows 不建置（上游 libdispatch 不支援）；gnustep-corebase 在 MinGW 不建置（需要 ICU，MinGW 沒有 `icu.h`）。
+- 所有 C 程式庫都以各自上游的 CMake 建置，不需要 autotools；GNUstep 程式庫（corebase、gui、back）由 `cmake\gnustep-*.cmake` 建置，檔案清單取自上游的 `GNUmakefile`，`config.h` 依 `configure.ac` 的檢查產生。
+- 共享：依賴的 DLL（`zlib1.dll`、`libxml2.dll`、`dispatch.dll`、`libcurl.dll`、`tiff.dll` 等，MinGW 為 `lib*.dll`）與 gnustep-base 一起放在 `bin\<triple>[\mt]`，Linux 的 `.so` 在 `lib\<triple>`；不安裝這些依賴的 import library 與標頭，`-l` 不會意外找到它們（libdispatch 例外，標頭在 `include\<triple>\dispatch`，因 `GSConfig.h` 會包含它）。
+- 靜態：每個 archive 以固定名稱安裝（`libz`、`libxml2`、`libxslt`、`libcurl`、`libdispatch`、`libtiff`、`libpng`，MSVC 為 `lib<name>.lib`）。COFF 的物件以 `/DEFAULTLIB` 記錄需要的程式庫；ELF 以 `lib<name>.deps` 記錄，依連結次序寫出，依賴在 sysroot 外時寫 `-L<目錄>`。clang 以 `-static-libobjc` 連結時讀取 `libgnustep-base.deps`，程式寫了 `-lgnustep-gui`、`-lgnustep-corebase` 時同樣改為 whole-archive 並讀取它們的 `.deps`；`-ldispatch` 改為靜態的 libdispatch（旁邊的 import library 或 `.so` 不會被選上）。直接使用 CoreFoundation 或 libdispatch API 的程式，共享與靜態都要寫 `-lgnustep-corebase`、`-ldispatch`。
+- 靜態 libdispatch：gnustep-base 的設定檢查只編譯不連結（libdispatch 此時是靜態庫或尚未建好）；Windows 靜態連結時 clang 另加 `-Ddispatch_STATIC`。
+- gnustep-back：共享建置時是 bundle，安裝在 `bin\<triple>[\mt]\Library\Bundles\libgnustep-back-033.bundle`（Linux 在 `lib\<triple>\Library\Bundles`），`GNUstep.conf` 的 `GNUSTEP_NETWORK_LIBRARY` 指向該 `Library`，gnustep-gui 在執行期載入；靜態建置時是 `libgnustep-back` 靜態庫，以 `-static-libobjc -lgnustep-gui` 連結時 clang 自動在 gnustep-gui 之後以 whole-archive 連結它。部署時連同 `Library\Bundles` 一起複製。
+- 工具程式 `gdnc`、`gpbs`、`make_services` 只在共享建置時建置，安裝在 `bin\<triple>[\mt]`；`GNUstep.conf` 的 `GNUSTEP_SYSTEM_TOOLS` 指向該處。gnustep-gui 需要時自動啟動 `gdnc` 與 `gpbs`。靜態連結的 GUI 程式也需要 exe 旁的 `GNUstep.conf`（指向共享建置的工具目錄），否則找不到 `gdnc` 而顯示例外對話框；這是上游行為。
+- `GUI_BACKEND=headless` 的後端不繪圖、沒有視窗，供不需要畫面的程式（例如只用 `NSImage` 轉檔或測試）使用。
+- Linux 的 x11 + cairo 後端使用系統的 X11（libX11、libXext、libXt、libXmu 等）、Freetype、Fontconfig 與 cairo 的開發檔（上游 cairo 只能用 meson 建置，因此不自行建置）。Windows 的 win32 + winlib 後端只用 Windows SDK。
+- gnustep-gui 不建置選用的 bundle 與功能：`Model`（gorm 檔）、`ColorPickers`、`TextConverters`、`Printing`、`Themes`，以及 jpeg、gif、ImageMagick、aspell、CUPS、音效與語音，與 `configure` 找不到這些依賴時相同。
+- libcurl 的 TLS：Windows 使用 Schannel（系統元件），Linux 使用系統的 OpenSSL，不建置 GnuTLS。
+- 上游問題的修正，均在建置目錄的副本或建置參數上進行，不修改下載的原始碼：
+  - gnustep-base 1.32 的 `GSXML.m` 在沒有 libxslt 時仍呼叫 `xsltFreeStylesheet`，只開 `LIBXML2` 會編不過；副本與上游 master 一樣在沒有 libxslt 時不呼叫（`_xslt` 不會被設定），以 `#line` 保留原始行號。
+  - MinGW：gnustep-make 以 `--export-all-symbols` 連結 DLL 與 bundle，部分標頭函式（例如 `GNUstep.h` 的 `GS_FOR_IN` 在 MinGW 呼叫的 `GSEnumerationMutation`）沒有 `GS_EXPORT`；共享的 gnustep-base、gnustep-gui 與 gnustep-back 照樣以 `--export-all-symbols` 連結（gnustep-base 以 `--exclude-libs,libffi.a` 不匯出內建的 libffi）。
+  - libxslt 的 `libxslt.h` 在非 MinGW 的 Windows 包含 `<win32config.h>`，而 clang 的 GNU 風格命令列讓 CMake 的 `MSVC` 為假、不加入該目錄；MSVC 目標建置時補上 `-I`。
+  - libpng 1.6.44 只為非 Windows 目標寫出 `.pc`，卻在宿主不是 Windows 時安裝它們，交叉建置失敗；以 `SKIP_INSTALL_FILES=ON` 不安裝 `.pc` 與 man page。
+  - zlib、libxml2、libcurl、libtiff 在 Windows 編譯資源檔：MSVC 目標直接用 `llvm-rc`，MinGW 目標透過 `<WORK_DIR>\build\<triple>\bin\<triple>-windres` 這個連結以 windres 模式呼叫它。
+  - libdispatch：如 tools-windows-msvc（MIT）的做法，副本改為使用 libobjc2 的 blocks 執行期（上游會另建一份 BlocksRuntime，使程式有兩套 blocks 執行期），並套用其兩項 Windows 修正；Windows 程式庫名稱改為小寫（`AdvAPI32` 等只在不分大小寫的檔案系統找得到，Windows SDK 的實際檔名是 `advapi32.lib`）；靜態 libdispatch 另記錄 `ole32`（`CoInitializeEx`，DLL 從 CMake 預設的 Windows 程式庫取得）。
+  - gnustep-gui 0.33 在 MSVC 目標編不過，上游 master 已修正：`NSDataLinkManager.m` 未檢查 `HAVE_UNISTD_H` 就包含 `<unistd.h>`；`NSDatePickerCell.m` 使用的 `M_PI` 在 UCRT 的 `<math.h>` 需要 `_USE_MATH_DEFINES`。MSVC 目標以副本套用 master 的修正（`#line` 保留原始檔名與行號）。
+  - gnustep-gui 的 `GSFontAssetDownloader.h` 以 gnustep-base 的 `GS_EXPORT_CLASS`（在 gnustep-base 以外是 dllimport）標示類別，其他 gui 標頭都用 `APPKIT_EXPORT_CLASS`，因此 Windows 的 gnustep-gui DLL 沒有匯出這個類別（開啟 assertion 的 clang 會中止）；上游 master 仍是如此。建置與安裝都改用改為 `APPKIT_EXPORT_CLASS` 的副本，ELF 上兩者都是空的，結果不變。
+  - libdispatch 在非 MSVC 目標以 `-Werror` 建置，`queue.c` 有只寫入不讀取的全域變數，本工具鏈的 clang 會以 `-Wunused-but-set-global` 報錯（clang 20 沒有這個警告）；編譯器支援這個警告時加 `-Wno-error=unused-but-set-global`。
+  - gnustep-corebase 的 `CFRuntime.c` 在 MSVC 目標定義只呼叫 `CFInitialize`（本身已是 constructor）的 `DllMain`；靜態庫與 gnustep-base 一起 whole-archive 連結時重複定義，MSVC 靜態建置以副本去掉它。
+- gnustep-corebase 的標頭全部安裝到 `include\<triple>\CoreFoundation`：gnustep-base 的 `Foundation.h`、`NSRunLoop.h` 以 `__has_include` 判斷是否包含 CoreFoundation，放在共用的 `include` 會讓沒有建置 corebase 的目標也包含它。
+- 關閉先前開啟過的開關時，已安裝的檔案不會自動刪除。關閉 `COREBASE` 後請刪除 `include\<triple>\CoreFoundation`，否則 gnustep-base 的標頭仍會找到並包含它。
+- 授權：gnustep-corebase、gnustep-gui、gnustep-back 為 LGPL，靜態連結時的義務同 gnustep-base；但 gnustep-gui 內的 `GSIconManager.m`（`NSApplication`、`NSWindow`、`NSDockTile` 使用，上游也把它編進程式庫）檔頭是 GPL 3 以上，因此散發連結 gnustep-gui 的程式（共享或靜態）時，可能須依 GPL 3 處理；這是上游授權本身的不一致，GPL 3 全文已安裝在 `share\GNUstep\licenses\gnustep-gui\COPYING`；工具程式 `gdnc`（GPL 2 以上）、`gpbs`、`make_services`（GPL 3 以上）是 GPL，散發時需提供原始碼。其餘依賴為 MIT、zlib、curl、libtiff、PNG、Apache 2.0 等寬鬆授權；各元件的授權文字都安裝在 `share\GNUstep\licenses`。
+- 不提供的依賴：GnuTLS 只能以 autotools 建置，並帶入 LGPL 3／GPL 的 nettle、GMP 等依賴，與不使用 autotools 的要求衝突（TLS 由 libcurl 的 Schannel／OpenSSL 提供）；opal（CoreGraphics）與 quartzcore 上游已多年沒有維護、依賴 cairo 與 OpenGL，評估後不建議納入。
+
+測試結果（本 fork 的 clang 交叉建置）：
+
+| 目標 | 建置 | 執行 |
+|---|---|---|
+| Linux x86_64 | 全部開關，共享與靜態 | Xvfb 上 x11 + cairo 繪製視窗並輸出 PNG、pasteboard（`gpbs`）、XML/XPath、XSLT、gzip、`NSOperationQueue`、libdispatch、corebase、`NSURLSession` 讀取 `file://`；`headless` 共享與靜態 |
+| MinGW x86_64 | 全部開關（corebase、libdispatch、libcurl 依上述略過），共享與靜態 | wine：XML/XPath、XSLT、gzip、`NSOperationQueue` 共享與靜態皆正常；GUI 程式可以連結，執行未驗證（見下） |
+| MSVC x86_64 | 全部開關，/MD 與 /MT 各自共享與靜態（xwin 的 SDK）；另以 `ICU=OFF` 不含 corebase 重建 | 四種變體的 GUI 程式與使用 corebase、libdispatch 的程式都能連結；wine（無 ICU，故用 `ICU=OFF` 的建置）：XML/XPath、XSLT、gzip、`NSOperationQueue`、libdispatch 四種變體皆正常；corebase 與 GUI 只驗證到連結，`NSURLSession` 卡在下述 wine 的 mailslot 問題 |
+
+- GUI 程式與 `NSURLSession` 在 Windows 的執行未能驗證：wine 9.0 對 mailslot 的重疊式 `ReadFile` 不會返回，`NSMessagePort`（gnustep-base 在 Windows 的 distributed objects 傳輸）因此卡住，`gdnc`、`gpbs` 無法回應，GUI 程式啟動時回報 `unable to contact GDNC server`；`[NSURLSession sharedSession]` 也停在同一個 `ReadFile`。這是 wine 的限制，需在實際的 Windows 上確認。
+- aarch64、i686 與 libcurl 的實際 https 連線未測試。
+
+### 與上游建置的差異
+
+- 預設只建置 libffi、libobjc2、gnustep-base，不含 gnustep-make 與工具程式（`plmerge` 等；gnustep-gui 與 `gdnc` 等見「可選程式庫（實驗性）」）；`gnustep-config` 不需要，旗標由 clang 加入。
+- 預設不使用選用依賴（libxml2、libxslt、libcurl、zlib、libdispatch 可用開關啟用；GnuTLS、GMP、Avahi 不提供），相當於 `configure --disable-<feature>`：`NSXMLParser` 使用內建剖析器仍可用；XML DOM 與 XSLT、TLS 連線、`NSURLSession` 等需要依賴的功能不提供或在執行期回報不可用。ICU 在 Windows 使用系統的 `icu.dll`（Windows 10 1903 以上，Windows SDK 的 `icu.h`），Linux 預設不用（`build-gnustep.cmake` 的 `-DICU=ON` 可開，需要系統的 libicu 與開發標頭）。不用 ICU 時 `NSDateFormatter` 只支援舊式（`%Y-%m-%d`）格式，Unicode 樣式（例如 `yyyy-MM-dd`）會原樣輸出；`NSRegularExpression`、`NSNumberFormatter` 的本地化、`NSCalendar` 的非公曆等也需要 ICU。
+- `config.h` 與 `GSConfig.h` 由 `cmake/gnustep-base-config.cmake` 依 `configure.ac` 的檢查順序產生，已與 Linux 上的 autotools 結果逐項比對，只差在上列選用依賴與路徑。`PTHREAD_GETNAME` 維持上游結果（未定義：`configure.ac` 1.32 的 m4 引號讓該測試永遠失敗）。
+- 路徑：`GNUSTEP_TARGET_CONFIG_FILE` 為相對於程式庫的 `./GNUstep.conf`，`GNUstep.conf` 內的路徑相對於該檔，因此整個工具鏈可搬移。
+- libobjc2：建置時複製原始碼並修改副本：`objc-visibility.h` 在 `OBJC_STATIC` 時不加 dllimport/dllexport（上游只有 DLL 版）；`safewindows.h` 的 `<Windows.h>` 改為 `<windows.h>`，以便在區分大小寫的檔案系統交叉建置 MinGW。
+- 建置 MinGW 時 CMake 沒有 Objective-C 的 Windows-GNU 平台檔，會套用 MSVC 的程式庫命名；`CMakeLists.txt` 在啟用 OBJC 前後保存並還原命名變數。
+- 靜態庫以 `-Xclang --dependent-lib=` 在每個物件記錄所需的 Windows 程式庫；ELF 沒有對應機制，改寫 `libgnustep-base.deps`。libffi 一律是靜態庫，連結進 `gnustep-base` DLL 或程式；Linux 的 `libgnustep-base.so` 以 `--exclude-libs,libffi.a` 不匯出 libffi 的符號，避免與系統的 libffi 互相覆蓋。
+- 編譯時以 `-ffile-prefix-map` 把原始碼與建置目錄換成 `libffi`、`libobjc2`、`libs-base`、`build`，函式庫內（`__FILE__`、除錯資訊）不含建置機器的路徑。
+- CMake 沒有辨識強制指定的 Objective-C 編譯器，MSVC 目標不會傳 `--target`、所有目標也不產生標頭相依檔（改了 `GSConfig.h` 不會重編）；`CMakeLists.txt` 在啟用 OBJC 後沿用 C/C++ 的 `--target` 與 depfile 選項；MSVC 目標的 ASM 也沒有 depfile 選項（libffi 的 `.S` 包含 `fficonfig.h`），同樣沿用 C 的設定。
+- MSVC：`GSConfig.h` 的 `<WinSDKVer.h>` 改為 `<winsdkver.h>`（Windows SDK 的實際檔名，以便在區分大小寫的檔案系統交叉建置）；UCRT 沒有 `strtok_r`，`NSHost.m` 以簽名相同的 `strtok_s` 代替。
+- libffi：x86 的 `sysv.S` 整個包在 `#ifndef _MSC_VER` 裡（configure 在 MSVC 改用 MASM 語法的 `sysv_intel.S`），MSVC 目標編譯它時加 `-U_MSC_VER`，與 MinGW 一樣由 clang 組譯 GNU 語法；`HAVE_AS_X86_PCREL` 在 COFF 也開啟（configure 的測試在 clang 上通過），否則 x86 的 `.eh_frame` 會參照不存在的 `@rel` 符號。
+- gnustep-base：`NSBundle.m` 的 `localizationsMemoFree` 與 `NSKeyValueCoding+Caching.m` 的 `_KVCThreadCacheFree` 是 `FlsAlloc` 的回呼，上游漏標 `GS_WINAPI`（其他同類回呼都有標），x86 的 stdcall 與 cdecl 不符而編不過。建置時複製這兩個檔案補上 `GS_WINAPI`，副本以 `#line` 保留原始檔名與行號。
+- 32 位元 Windows：`i686-pc-windows-msvc` 可以建置；`i686-w64-windows-gnu` 不支援：libobjc2 的 MinGW 例外處理（`objcxx_eh_mingw.cc`）使用 SEH 的 `PDISPATCHER_CONTEXT`，32 位元 Windows 標頭沒有這個型別，上游 libobjc2 本身就編不過。
+- MSVC 靜態：libobjc2 的 `mutation.m` 與 gnustep-base 的 `NSObject.m` 都以弱符號定義 `objc_enumerationMutation`，COFF 的弱符號在 lld-link 會重複定義；靜態 libobjc 改用 `/alternatename` 提供預設實作，gnustep-base 的版本優先。`/alternatename` 使用修飾後的名稱，x86（i686）加上前置底線。
 
 ## Builtins 與 runtimes（`runtimes_targets.cmake`）
 

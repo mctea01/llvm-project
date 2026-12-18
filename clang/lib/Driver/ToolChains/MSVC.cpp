@@ -8,6 +8,7 @@
 
 #include "MSVC.h"
 #include "Darwin.h"
+#include "GNUstep.h"
 #include "clang/Config/config.h"
 #include "clang/Driver/CommonArgs.h"
 #include "clang/Driver/Compilation.h"
@@ -592,6 +593,14 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     A.renderAsInput(Args, CmdArgs);
   }
   size_t InputsEnd = CmdArgs.size();
+
+  // Portable GNUstep sysroot: gnustep-base and libobjc for Objective-C. The
+  // static libraries carry their CRT and system libraries as /DEFAULTLIB.
+  tools::gnustep::addLibraryPathArgs(TC, Args, CmdArgs,
+                                     tools::gnustep::LinkStyle::MSVC);
+  tools::gnustep::addLinkArgs(TC, Args, Inputs, CmdArgs,
+                              tools::gnustep::LinkStyle::MSVC, InputsBegin,
+                              &InputsEnd);
 
   TC.addOffloadRTLibs(C.getActiveOffloadKinds(), Args, CmdArgs);
 

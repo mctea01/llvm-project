@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "MinGW.h"
+#include "GNUstep.h"
 #include "clang/Config/config.h"
 #include "clang/Driver/CommonArgs.h"
 #include "clang/Driver/Compilation.h"
@@ -249,6 +250,8 @@ void tools::MinGW::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   }
 
   Args.AddAllArgs(CmdArgs, options::OPT_L);
+  tools::gnustep::addLibraryPathArgs(TC, Args, CmdArgs,
+                                     tools::gnustep::LinkStyle::GNU);
   TC.AddFilePathLibArgs(Args, CmdArgs);
 
   // Add the compiler-rt library directories if they exist to help
@@ -261,7 +264,12 @@ void tools::MinGW::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   if (TC.getVFS().exists(CRTPath))
     CmdArgs.push_back(Args.MakeArgString("-L" + CRTPath));
 
+  size_t InputsBegin = CmdArgs.size();
   AddLinkerInputs(TC, Inputs, Args, CmdArgs, JA);
+
+  // Portable GNUstep sysroot: gnustep-base and libobjc for Objective-C.
+  bool GNUstepNeedsCXXStdlib = tools::gnustep::addLinkArgs(
+      TC, Args, Inputs, CmdArgs, tools::gnustep::LinkStyle::GNU, InputsBegin);
 
   if (auto LTO = TC.getLTOMode(Args); LTO != LTOK_None)
     addLTOOptions(TC, Args, CmdArgs, Output, Inputs, LTO == LTOK_Thin);
@@ -274,7 +282,8 @@ void tools::MinGW::Linker::ConstructJob(Compilation &C, const JobAction &JA,
 
   // TODO: Add profile stuff here
 
-  if (TC.ShouldLinkCXXStdlib(Args)) {
+  if (TC.ShouldLinkCXXStdlib(Args) ||
+      (GNUstepNeedsCXXStdlib && !Args.hasArg(options::OPT_nostdlibxx))) {
     bool OnlyLibstdcxxStatic = Args.hasArg(options::OPT_static_libstdcxx) &&
                                !Args.hasArg(options::OPT_static);
     if (OnlyLibstdcxxStatic)
