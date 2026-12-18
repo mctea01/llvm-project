@@ -48,6 +48,18 @@ enable_language(OBJC OBJCXX)
 foreach(v IN LISTS _gs_naming_vars)
   set(${v} "${_gs_saved_${v}}")
 endforeach()
+# The forced ObjC compilers are not identified, so CMake may pass them no
+# --target (MSVC targets) and no depfile flags (headers such as GSConfig.h
+# would then not trigger rebuilds); use what C and C++ use.
+foreach(lang IN ITEMS C CXX)
+  foreach(v IN ITEMS CMAKE_@_COMPILE_OPTIONS_TARGET CMAKE_DEPFILE_FLAGS_@)
+    string(REPLACE "@" "OBJ${lang}" _to "${v}")
+    string(REPLACE "@" "${lang}" _from "${v}")
+    if(NOT ${_to})
+      set(${_to} "${${_from}}")
+    endif()
+  endforeach()
+endforeach()
 # This toolchain's clang uses an installed GNUstep sysroot for Objective-C by
 # default; the libraries are built from source here, without it.
 include(CheckOBJCCompilerFlag)
@@ -108,6 +120,21 @@ else()
   set(GS_BINDIR "${GS_LIBDIR}")
 endif()
 set(GS_ARCH_INCDIR "include/${GNUSTEP_TRIPLE}")
+
+# Keep build paths out of the libraries (__FILE__ in gnustep-base's warnings,
+# debug info): name each tree after its project.
+foreach(p IN ITEMS "LIBFFI_SOURCE_DIR=libffi" "LIBOBJC2_SOURCE_DIR=libobjc2"
+                   "ROBIN_MAP_SOURCE_DIR=robin-map"
+                   "GNUSTEP_BASE_SOURCE_DIR=libs-base"
+                   "CMAKE_BINARY_DIR=build")
+  string(REGEX MATCH "^[^=]+" _v "${p}")
+  string(REGEX REPLACE "^[^=]+=" "" _n "${p}")
+  file(REAL_PATH "${${_v}}" _d)
+  add_compile_options("-ffile-prefix-map=${_d}=${_n}")
+  if(NOT _d STREQUAL "${${_v}}")
+    add_compile_options("-ffile-prefix-map=${${_v}}=${_n}")
+  endif()
+endforeach()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_C_VISIBILITY_PRESET default)

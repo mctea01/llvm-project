@@ -37,7 +37,7 @@ struct Sysroot {
   std::string Root;        ///< <prefix>/sysroot/gnustep
   std::string ArchInclude; ///< include/<triple>
   std::string LibDir;      ///< lib/<triple>, or lib/<triple>/mt for MSVC /MT
-  bool Static = false;     ///< -static-libobjc, or -static off MSVC
+  bool Static = false; ///< -static-libobjc, -static off MSVC, or no shared lib
 };
 
 /// The GNUstep sysroot, if there is one and -no-gnustep-sysroot is not given.

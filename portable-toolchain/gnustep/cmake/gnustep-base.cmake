@@ -556,7 +556,12 @@ set(MAJOR_VERSION ${GSB_MAJOR_VERSION})
 set(MINOR_VERSION ${GSB_MINOR_VERSION})
 set(SUBMINOR_VERSION ${GSB_SUBMINOR_VERSION})
 set(GCC_VERSION ${GSB_GCC_VERSION})
-configure_file("${GSB}/Headers/GNUstepBase/GSConfig.h.in"
+# <WinSDKVer.h> is spelled as the Windows SDK file is named (winsdkver.h), so
+# the header also works on case-sensitive file systems (MSVC cross builds).
+file(READ "${GSB}/Headers/GNUstepBase/GSConfig.h.in" _gsc)
+string(REPLACE "<WinSDKVer.h>" "<winsdkver.h>" _gsc "${_gsc}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/GSConfig.h.in.tmp" "${_gsc}")
+configure_file("${CMAKE_CURRENT_BINARY_DIR}/GSConfig.h.in.tmp"
   "${GSB_GEN}/GNUstepBase/GSConfig.h" @ONLY)
 
 # Info-gnustep.plist (Source/Makefile.postamble)
@@ -628,6 +633,12 @@ foreach(f IN LISTS gsb_sub_objc gsb_sub_c)
     set_property(SOURCE "${f}" APPEND PROPERTY COMPILE_DEFINITIONS NO_GNUSTEP=1)
   endif()
 endforeach()
+# The UCRT has no strtok_r; its strtok_s has the same signature. NSHost.m
+# uses strtok_r unconditionally when getaddrinfo is found.
+if(GS_MSVC)
+  set_property(SOURCE "${GSB}/Source/NSHost.m" APPEND PROPERTY
+    COMPILE_DEFINITIONS strtok_r=strtok_s)
+endif()
 # Works around a clang miscompile of GSPrivateFormat (see configure.ac).
 set_property(SOURCE "${GSB}/Source/GSFormat.m" APPEND PROPERTY
   COMPILE_OPTIONS "-mllvm;-enable-dfa-jump-thread=false")
@@ -657,8 +668,30 @@ if(GNUSTEP_LINKAGE STREQUAL "SHARED")
   if(MINGW)
     set_target_properties(gnustep-base PROPERTIES PREFIX "lib")
   endif()
+  if(NOT WIN32)
+    # The bundled libffi is linked in; keep its symbols out of the dynamic
+    # symbol table so they cannot preempt or be mistaken for a system libffi.
+    target_link_options(gnustep-base PRIVATE "LINKER:--exclude-libs,libffi.a")
+  endif()
 else()
   gs_embed_defaultlibs(gnustep-base ${GSB_SYSTEM_LIBS})
+  if(NOT WIN32)
+    # COFF archives carry their system libraries as dependent-library
+    # directives. ELF archives cannot, so list them for clang's driver, one
+    # -l<name> per line next to the archive.
+    set(_deps "")
+    foreach(l IN LISTS GSB_SYSTEM_LIBS)
+      if(l STREQUAL "Threads::Threads")
+        set(l pthread)
+      elseif(IS_ABSOLUTE "${l}")
+        get_filename_component(l "${l}" NAME_WE)
+        string(REGEX REPLACE "^lib" "" l "${l}")
+      endif()
+      string(APPEND _deps "-l${l}\n")
+    endforeach()
+    gs_write_if_changed("${GSB_GEN}/libgnustep-base.deps" "${_deps}")
+    install(FILES "${GSB_GEN}/libgnustep-base.deps" DESTINATION "${GS_LIBDIR}")
+  endif()
 endif()
 
 install(TARGETS gnustep-base

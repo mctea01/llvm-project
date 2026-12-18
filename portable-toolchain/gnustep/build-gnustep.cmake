@@ -13,6 +13,7 @@
 #   WORK_DIR      sources and build trees (default ./gnustep-work)
 #   CLANG, CLANGXX  compilers (default <PREFIX>/bin/clang and clang++)
 #   GIT, NINJA    programs (default git, ninja from PATH)
+#   ICU           ON/OFF: use ICU (default: on for Windows targets, off elsewhere)
 #   FETCH_ONLY    ON: only fetch and verify the sources
 #
 # Every source is a pinned commit; the script stops if a checkout differs.
@@ -58,6 +59,10 @@ if(NOT CLANGXX)
   set(CLANGXX "${CLANG_DIR}/clang++${EXE}")
 endif()
 file(TO_CMAKE_PATH "${WORK_DIR}" WORK_DIR)
+set(icu_arg "")
+if(DEFINED ICU)
+  set(icu_arg "-DGNUSTEP_ICU=${ICU}")
+endif()
 file(TO_CMAKE_PATH "${PREFIX}" PREFIX)
 
 function(gs_run)
@@ -199,7 +204,8 @@ foreach(target IN LISTS TARGETS)
         "-DGNUSTEP_TRIPLE=${triple}"
         "-DGNUSTEP_LINKAGE=${linkage}"
         "-DGNUSTEP_CRT=${crt}"
-        "-DGNUSTEP_INSTALL_HEADERS=${first}")
+        "-DGNUSTEP_INSTALL_HEADERS=${first}"
+        ${icu_arg})
       gs_run(COMMAND "${CMAKE_COMMAND}" --build "${bin}")
       gs_run(COMMAND "${CMAKE_COMMAND}" --install "${bin}")
       set(first OFF)

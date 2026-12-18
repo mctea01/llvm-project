@@ -58,6 +58,8 @@ bool usesGNUstepRuntime(const ArgList &Args) {
 
 std::optional<gnustep::Sysroot>
 findFor(const ToolChain &TC, const ArgList &Args, types::ID Ty, bool Diagnose) {
+  // Build systems pass the flag to every compile; C sources need not warn.
+  Args.ClaimAllArgs(options::OPT_no_gnustep_sysroot);
   if (!types::isObjC(Ty) || !usesGNUstepRuntime(Args))
     return std::nullopt;
   std::optional<gnustep::Sysroot> S = gnustep::find(TC, Args);
@@ -107,24 +109,32 @@ std::optional<gnustep::Sysroot> gnustep::find(const ToolChain &TC,
   if (T.isWindowsMSVCEnvironment() && usesStaticMSVCRT(Args))
     llvm::sys::path::append(L, "mt");
   // The directory counts when it has libobjc, shared or static.
-  SmallVector<StringRef, 2> Names;
-  if (T.isWindowsMSVCEnvironment())
-    Names = {"objc.lib", "libobjc.lib"};
-  else if (T.isOSWindows())
-    Names = {"libobjc.dll.a", "libobjc.a"};
-  else
-    Names = {"libobjc.so", "libobjc.a"};
-  if (llvm::none_of(Names, [&](StringRef N) {
-        SmallString<128> P(L);
-        llvm::sys::path::append(P, N);
-        return TC.getVFS().exists(P);
-      }))
+  StringRef SharedName, StaticName;
+  if (T.isWindowsMSVCEnvironment()) {
+    SharedName = "objc.lib";
+    StaticName = "libobjc.lib";
+  } else if (T.isOSWindows()) {
+    SharedName = "libobjc.dll.a";
+    StaticName = "libobjc.a";
+  } else {
+    SharedName = "libobjc.so";
+    StaticName = "libobjc.a";
+  }
+  auto Has = [&](StringRef N) {
+    SmallString<128> P(L);
+    llvm::sys::path::append(P, N);
+    return TC.getVFS().exists(P);
+  };
+  bool HasShared = Has(SharedName);
+  if (!HasShared && !Has(StaticName))
     return S;
   S.ArchInclude = std::string(Inc);
   S.LibDir = std::string(L);
+  // A sysroot built with only the static libraries is used statically.
   S.Static = Args.hasArg(options::OPT_static_libobjc) ||
              (!T.isWindowsMSVCEnvironment() &&
-              Args.hasArgNoClaim(options::OPT_static));
+              Args.hasArgNoClaim(options::OPT_static)) ||
+             !HasShared;
   return S;
 }
 
@@ -174,6 +184,7 @@ void gnustep::addCodeGenArgs(const ToolChain &TC, const ArgList &Args,
 
 static std::optional<gnustep::Sysroot> findForLink(const ToolChain &TC,
                                                    const ArgList &Args) {
+  Args.ClaimAllArgs(options::OPT_no_gnustep_sysroot);
   if (Args.hasArg(options::OPT_nostdlib) || !usesGNUstepRuntime(Args))
     return std::nullopt;
   std::optional<gnustep::Sysroot> S = gnustep::find(TC, Args);
@@ -182,20 +193,25 @@ static std::optional<gnustep::Sysroot> findForLink(const ToolChain &TC,
   return S;
 }
 
-static bool usesICU(const ToolChain &TC, const gnustep::Sysroot &S) {
-  SmallString<128> P(S.ArchInclude);
-  llvm::sys::path::append(P, "GNUstepBase", "GSConfig.h");
-  auto Buf = TC.getVFS().getBufferForFile(P);
-  if (!Buf)
-    return false;
-  SmallVector<StringRef, 0> Lines;
-  (*Buf)->getBuffer().split(Lines, '\n');
-  return llvm::any_of(Lines, [](StringRef L) {
-    SmallVector<StringRef, 4> W;
-    L.split(W, ' ', -1, /*KeepEmpty=*/false);
-    return W.size() == 3 && W[0] == "#define" && W[1] == "GS_USE_ICU" &&
-           W[2].trim() == "1";
-  });
+// What a static libgnustep-base needs from the system: the build writes one
+// -l<name> per line to libgnustep-base.deps next to the archive (ICU when it
+// was built with it). Older sysroots without the file get the usual list.
+static void addStaticBaseDeps(const ToolChain &TC, const gnustep::Sysroot &S,
+                              const ArgList &Args, ArgStringList &CmdArgs) {
+  SmallString<128> P(S.LibDir);
+  llvm::sys::path::append(P, "libgnustep-base.deps");
+  if (auto Buf = TC.getVFS().getBufferForFile(P)) {
+    SmallVector<StringRef, 0> Lines;
+    (*Buf)->getBuffer().split(Lines, '\n');
+    for (StringRef L : Lines) {
+      L = L.trim();
+      if (L.size() > 2 && L.starts_with("-l"))
+        CmdArgs.push_back(Args.MakeArgString(L));
+    }
+    return;
+  }
+  for (const char *L : {"-lm", "-ldl", "-lrt", "-lpthread"})
+    CmdArgs.push_back(L);
 }
 
 void gnustep::addLibraryPathArgs(const ToolChain &TC, const ArgList &Args,
@@ -266,13 +282,9 @@ bool gnustep::addLinkArgs(const ToolChain &TC, const ArgList &Args,
           "-lmpr", "-lnetapi32", "-lshell32", "-lntdll"})
       CmdArgs.push_back(L);
   } else {
-    // Windows archives name ICU with a dependent-library directive; elsewhere
-    // GSConfig.h records whether gnustep-base was built with ICU.
-    if (usesICU(TC, *S))
-      for (const char *L : {"-licui18n", "-licuuc", "-licudata"})
-        CmdArgs.push_back(L);
-    for (const char *L : {"-lm", "-ldl", "-lrt", "-lpthread"})
-      CmdArgs.push_back(L);
+    // Windows archives name their system libraries with dependent-library
+    // directives; elsewhere the build lists them in a file.
+    addStaticBaseDeps(TC, *S, Args, CmdArgs);
   }
   // libobjc has C++ parts (Objective-C++ exception interoperation).
   return true;

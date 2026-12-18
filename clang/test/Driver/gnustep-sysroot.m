@@ -59,9 +59,13 @@
 // RUN:   -no-gnustep-sysroot -fuse-ld=ld -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=NOGS --implicit-check-not=warning: %s
 
-// C sources and -nostdinc do not get the headers.
+// C sources and -nostdinc do not get the headers. -no-gnustep-sysroot is
+// accepted quietly for C sources too.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -### -c -x c %s 2>&1 | FileCheck --check-prefix=NOGS %s
+// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
+// RUN:   -no-gnustep-sysroot -### -c -x c %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=NOGS --implicit-check-not=warning: %s
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -nostdinc -### -c %s 2>&1 | FileCheck --check-prefix=NOINC %s
 // NOINC: "-DGNUSTEP"
@@ -86,21 +90,25 @@
 // LDST-SAME: "-lm" "-ldl" "-lrt" "-lpthread"
 // LDST-SAME: "-l{{(std)?}}c++"
 
-// A static gnustep-base built with ICU (GSConfig.h says so) needs ICU too.
-// RUN: mkdir -p %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase
-// RUN: echo "#define GS_USE_ICU 0" > %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase/GSConfig.h
+// The build lists what a static gnustep-base needs, ICU included when it
+// was built with it, in libgnustep-base.deps; only -l lines are used.
+// RUN: printf '%%s\n' -licui18n -licuuc -licudata '# x' -lm -lpthread > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -static-libobjc -### %s 2>&1 \
-// RUN:   | FileCheck --check-prefix=LDST --implicit-check-not=-licu -DLIB=%t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu %s
-// RUN: echo "#define GS_USE_ICU 1" > %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase/GSConfig.h
-// RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
-// RUN:   -fuse-ld=ld -static-libobjc -### %s 2>&1 \
-// RUN:   | FileCheck --check-prefix=LDICU %s
+// RUN:   | FileCheck --check-prefix=LDDEPS %s
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LDSH --implicit-check-not=-licu -DROOT=%t %s
-// RUN: rm %t/sysroot/gnustep/include/x86_64-unknown-linux-gnu/GNUstepBase/GSConfig.h
-// LDICU: "--no-whole-archive" "{{.*}}libffi.a" "-licui18n" "-licuuc" "-licudata" "-lm"
+// RUN: rm %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
+// LDDEPS: "--no-whole-archive" "{{.*}}libffi.a" "-licui18n" "-licuuc" "-licudata" "-lm" "-lpthread" "-l{{(std)?}}c++"
+
+// A sysroot with only the static libraries is used statically.
+// RUN: mkdir -p %t/sysroot/gnustep/include/i686-w64-windows-gnu
+// RUN: mkdir -p %t/sysroot/gnustep/lib/i686-w64-windows-gnu
+// RUN: touch %t/sysroot/gnustep/lib/i686-w64-windows-gnu/libobjc.a
+// RUN: %t/bin/clang -no-canonical-prefixes --target=i686-w64-mingw32 \
+// RUN:   -### %s 2>&1 \
+// RUN:   | FileCheck --check-prefix=MINGWST -DLIB=%t/sysroot/gnustep/lib/i686-w64-windows-gnu %s
 
 // A relocatable link leaves the runtime unresolved.
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \

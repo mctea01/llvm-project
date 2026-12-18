@@ -7,7 +7,8 @@
 # OBJC_PUBLIC empty when OBJC_STATIC is defined.  Upstream always uses
 # dllimport for clients, which is wrong for a static runtime.  The static
 # library is built with OBJC_STATIC too, so it exports nothing.
-# Also <Windows.h> is spelled <windows.h>, see below.
+# Also <Windows.h> is spelled <windows.h>, and for static MSVC builds
+# mutation.m is replaced, see below.
 set(OBJC2 ${LIBOBJC2_SOURCE_DIR})
 if(NOT EXISTS "${OBJC2}/objc/objc-visibility.h")
   message(FATAL_ERROR "libobjc2 sources not found in ${OBJC2}")
@@ -36,6 +37,25 @@ file(WRITE "${OBJC2_SRC}/objc/objc-visibility.h" "${_vis}")
 file(READ "${OBJC2}/safewindows.h" _sw)
 string(REPLACE "#include <Windows.h>" "#include <windows.h>" _sw "${_sw}")
 file(WRITE "${OBJC2_SRC}/safewindows.h" "${_sw}")
+
+# objc_enumerationMutation is weak so that gnustep-base can replace it. In a
+# static link for MSVC both definitions are COFF weak externals, which
+# lld-link and link.exe report as duplicates; there the runtime's default
+# becomes an /alternatename fallback instead, as MSVC does for its own
+# defaults.
+if(GS_MSVC AND GNUSTEP_LINKAGE STREQUAL "STATIC")
+  file(WRITE "${OBJC2_SRC}/mutation.m" [=[
+#include <stdio.h>
+#include <stdlib.h>
+
+void __objc_enumerationMutation_default(void *obj)
+{
+	fprintf(stderr, "Mutation occurred during enumeration.");
+	abort();
+}
+#pragma comment(linker, "/alternatename:objc_enumerationMutation=__objc_enumerationMutation_default")
+]=])
+endif()
 
 set(libobjc_VERSION 4.6)
 set(_o ${OBJC2_SRC})
