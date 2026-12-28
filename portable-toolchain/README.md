@@ -243,6 +243,7 @@ cmake -DPREFIX=D:/Toolchain "-DTARGETS=x86_64-pc-windows-msvc;aarch64-pc-windows
 | `ICU` | Windows 目標開、其他關 | 是否使用 ICU（見下方「與上游建置的差異」）；`COREBASE=ON` 且未指定時開啟 |
 | `ZLIB`、`LIBXML2`、`LIBXSLT`、`LIBDISPATCH`、`LIBCURL`、`COREBASE`、`GUI` | 關 | 可選程式庫，見「可選程式庫（實驗性）」 |
 | `LIBCURL_TLS` | 開 | libcurl 的 TLS（Windows 為 Schannel，其他為系統的 OpenSSL）；關閉時不支援 https |
+| `TOOLS`、`GNUSTEP_MAKE` | 關 | gnustep-base 的命令列工具、gnustep-make，見「gnustep-make 與命令列工具（實驗性）」 |
 | `GUI_BACKEND` | `auto` | `auto`：Windows 為 win32 + winlib，其他為 x11 + cairo；`headless`：不繪圖的後端 |
 | `RC` | `CLANG` 旁的 `llvm-rc` | MSVC 目標一律需要（CMake 會啟用 RC 語言）；MinGW 目標只有可選程式庫的資源檔使用 |
 | `FETCH_ONLY` | 關 | 只下載並核對原始碼 |
@@ -253,6 +254,7 @@ cmake -DPREFIX=D:/Toolchain "-DTARGETS=x86_64-pc-windows-msvc;aarch64-pc-windows
 | libobjc2 | v2.3 | `e877e782fb96` | MIT |
 | robin-map（libobjc2 使用） | v1.4.1 | `bd14e6830a14` | MIT |
 | gnustep-base（libs-base） | base-1_32_0 | `15dd3752e86c` | LGPL 2.1 以上（`gdnc`、`gdomap` 為 GPL 2 以上） |
+| gnustep-make（tools-make，`GNUSTEP_MAKE`） | make-2_9_4 | `14b3387a721c` | GPL 3 以上 |
 | zlib（`ZLIB`、`GUI`） | v1.3.1 | `51b7f2abdade` | zlib |
 | libxml2（`LIBXML2`、`LIBXSLT`、`GUI`） | v2.13.5 | `de918d45e1b2` | MIT |
 | libxslt（`LIBXSLT`） | v1.1.42 | `165219e5a3fc` | MIT |
@@ -343,7 +345,8 @@ cmake -DPREFIX=D:/Toolchain -DZLIB=ON -DLIBXSLT=ON -DLIBCURL=ON -DGUI=ON -P llvm
 - 工具程式 `gpbs`、`make_services` 只在共享建置時建置，安裝在 `bin\<triple>[\mt]`；`GNUstep.conf` 的 `GNUSTEP_SYSTEM_TOOLS` 指向該處。gnustep-gui 需要時自動啟動 `gdnc` 與 `gpbs`。靜態連結的 GUI 程式也需要 exe 旁的 `GNUstep.conf`（指向共享建置的工具目錄），否則找不到 `gdnc` 而顯示例外對話框；這是上游行為。
 - `GUI_BACKEND=headless` 的後端不繪圖、沒有視窗，供不需要畫面的程式（例如只用 `NSImage` 轉檔或測試）使用。
 - Linux 的 x11 + cairo 後端使用系統的 X11（libX11、libXext、libXt、libXmu、libXft、libXrender；有 libXfixes、libXcursor、libXrandr 時也會使用）、Freetype、Fontconfig 與 cairo 的開發檔（上游 cairo 只能用 meson 建置，因此不自行建置）。Windows 的 win32 + winlib 後端只用 Windows SDK。
-- gnustep-gui 不建置選用的 bundle 與功能：`Model`（gorm 檔）、`ColorPickers`、`TextConverters`、`Printing`、`Themes`，以及 jpeg、gif、ImageMagick、aspell、CUPS、音效與語音，與 `configure` 找不到這些依賴時相同。
+- 共享的 gnustep-gui 另有執行期載入的 bundle，與 gnustep-back 放在同一個 `Library`：`Bundles\TextConverters\RTFConverter.bundle`（RTF）、`ColorPickers\*.bundle`（`NSColorPanel` 的三種選色器）、`Bundles\GSPrinting`（Windows 為 `GSWIN32`，其他為 `GSLPR`）、`Bundles\libgmodel.bundle`（`.gmodel`），以及工具程式 `set_show_service`、`gopen`、`gclose`、`gcloseall`。靜態連結的程式不能載入這些 bundle，因此沒有 RTF、選色器與列印。
+- gnustep-gui 不建置需要其他程式庫的功能：jpeg、gif、ImageMagick、aspell（拼字檢查服務）、CUPS、音效與語音，與 `configure` 找不到這些依賴時相同。
 - corebase：由 CFString 建立的字串對 `uppercaseString` 回傳 `nil`（上游 `NSCFString` 的限制），`length`、`stringWithFormat:` 與 CF 函式正常。
 - https 只有 `NSURLSession`（`LIBCURL=ON`）可用；`NSURLConnection` 與 `NSURLHandle` 的 https 需要 GnuTLS，會回報錯誤。
 - libcurl 的 TLS：Windows 使用 Schannel（系統元件），Linux 使用系統的 OpenSSL，不建置 GnuTLS。
@@ -376,9 +379,31 @@ cmake -DPREFIX=D:/Toolchain -DZLIB=ON -DLIBXSLT=ON -DLIBCURL=ON -DGUI=ON -P llvm
 - `aarch64-pc-windows-msvc`：/MT 共享與靜態可以建置，並連結 Objective-C、Objective-C++ 程式；沒有執行過。`i686-pc-windows-msvc`：/MT 共享的基本功能、ARC、例外與 `NSInvocation` 在 wine 正常。i686 MinGW 未測試。
 - libcurl 的實際 https 連線未測試。
 
+### gnustep-make 與命令列工具（實驗性）
+
+```cmd
+cmake -DPREFIX=D:/Toolchain -DTOOLS=ON -DGNUSTEP_MAKE=ON -P llvm-project/portable-toolchain/gnustep/build-gnustep.cmake
+```
+
+- `TOOLS`：gnustep-base 的 `plutil`、`plparse`、`plmerge`、`plget`、`plser`、`pldes`、`pl2link`、`defaults`、`autogsdoc`、`make_strings`、`cvtenc`、`sfparse`、`xmlparse`、`gspath`、`HTMLLinker` 等，安裝在 `bin\<triple>[\mt]`。只在共享建置時建置。
+- `GNUSTEP_MAKE`：不執行 `configure`，由 `cmake\gnustep-make.cmake` 直接產生設定檔。上游的 makefile 原樣放在 `share\GNUstep\Makefiles`，每個變體的 `config.make`、`filesystem.make` 等在 `share\GNUstep\Makefiles\<triple>[\mt]`，`gnustep-config`、`gnustep-tests`、`openapp`、`opentool`、`debugapp` 在 `bin\<triple>[\mt]`。
+- 變體以 `GNUSTEP_VARIANT` 選擇（`<triple>` 或 `<triple>/mt`），預設是最先安裝的一個。所有路徑都相對於 `GNUSTEP_MAKEFILES`，整個工具鏈可以搬移。
+- `make install` 安裝到 `sysroot\gnustep\Local\<triple>[\mt]`（LOCAL domain），不會改動 SYSTEM domain；clang 會一併搜尋的只有 SYSTEM，LOCAL 的標頭與程式庫由 gnustep-make 加入。
+- `make GNUSTEP_STATIC=yes` 以 `-static-libobjc` 連結 sysroot 的靜態庫，專案自己的程式庫也預設改為靜態（`shared=no`）。這個變數是本工具鏈加上的，上游沒有。專案的標頭若在 Windows 使用 `__declspec(dllimport)`，需自行在靜態時關閉。
+- `gnustep-tests` 上游需要 bash 4.3 以上；安裝的副本改寫成 POSIX sh 語法，不顯示每個測試的時間。
+- 執行 GNUmakefile 需要 GNU make 相容的 make 和 POSIX shell 及常用工具程式。
+- 不安裝 csh 用的 `GNUstep.csh`。
+- 授權：gnustep-make 與 `TOOLS` 的程式為 GPL 3 以上（`gdomap`、`gdnc` 為 GPL 2 以上），`GUI` 的 `gopen`、`gclose`、`gcloseall`、`set_show_service` 也是 GPL 3 以上；執行期載入的 bundle 為 LGPL。
+
+```cmd
+set GNUSTEP_MAKEFILES=D:/Toolchain/sysroot/gnustep/share/GNUstep/Makefiles
+make GNUSTEP_VARIANT=x86_64-pc-windows-msvc
+make install
+```
+
 ### 與上游建置的差異
 
-- 預設只建置 libffi、libobjc2、gnustep-base；不含 gnustep-make 與工具程式（`plmerge` 等），gnustep-gui 等見「可選程式庫（實驗性）」。直接使用 clang 時不需要 `gnustep-config`，旗標由 clang 加入。
+- 預設只建置 libffi、libobjc2、gnustep-base；gnustep-make 與工具程式（`plmerge` 等）以 `GNUSTEP_MAKE`、`TOOLS` 開啟，gnustep-gui 等見「可選程式庫（實驗性）」。直接使用 clang 時不需要 `gnustep-config`，旗標由 clang 加入。
 - 預設不使用選用依賴（libxml2、libxslt、libcurl、zlib、libdispatch 可用開關啟用；GnuTLS、GMP、Avahi 不提供），相當於 `configure --disable-<feature>`：`NSXMLParser` 使用內建剖析器仍可用；XML DOM 與 XSLT、TLS 連線、`NSURLSession` 等需要依賴的功能不提供或在執行期回報不可用。ICU 在 Windows 使用系統的 `icu.dll`（Windows 10 1903 以上，Windows SDK 的 `icu.h`），Linux 預設不用（`build-gnustep.cmake` 的 `-DICU=ON` 可開，需要系統的 libicu 與開發標頭）。不用 ICU 時 `NSDateFormatter` 只支援舊式（`%Y-%m-%d`）格式，Unicode 樣式（例如 `yyyy-MM-dd`）會原樣輸出；`NSRegularExpression`、`NSNumberFormatter` 的本地化、`NSCalendar` 的非公曆等也需要 ICU。
 - `config.h` 與 `GSConfig.h` 由 `cmake/gnustep-base-config.cmake` 依 `configure.ac` 的檢查順序產生，已與 Linux 上的 autotools 結果逐項比對，只差在上列選用依賴與路徑。`PTHREAD_GETNAME` 維持上游結果（未定義：`configure.ac` 1.32 的 m4 引號讓該測試永遠失敗）。
 - 路徑：`GNUSTEP_TARGET_CONFIG_FILE` 為相對於程式庫的 `./GNUstep.conf`，`GNUstep.conf` 內的路徑相對於該檔，因此整個工具鏈可搬移。

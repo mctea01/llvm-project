@@ -19,6 +19,8 @@
 #                               DLLs, GNUstep.conf and Library/ (the bundles
 #                               of gnustep-gui, with GNUSTEP_WITH_GUI)
 #   share/GNUstep/Library/      gnustep-base and gnustep-gui resources
+#   share/GNUstep/Makefiles/    gnustep-make (GNUSTEP_WITH_MAKE)
+#   Local/<triple>[/mt]/        what projects built with gnustep-make install
 cmake_minimum_required(VERSION 3.20)
 
 foreach(lang IN ITEMS C CXX)
@@ -101,6 +103,9 @@ option(GNUSTEP_WITH_LIBXSLT "gnustep-base: libxslt (GSXSLT; needs libxml2)" OFF)
 option(GNUSTEP_WITH_LIBDISPATCH "gnustep-base: libdispatch (GCD, NSOperationQueue)" OFF)
 option(GNUSTEP_WITH_LIBCURL "gnustep-base: libcurl (NSURLSession; needs libdispatch)" OFF)
 option(GNUSTEP_WITH_COREBASE "gnustep-corebase (CoreFoundation)" OFF)
+option(GNUSTEP_WITH_TOOLS "gnustep-base's command line tools (plmerge, defaults, autogsdoc, ...)" OFF)
+option(GNUSTEP_WITH_MAKE "gnustep-make: the makefiles for GNUmakefile projects, gnustep-config" OFF)
+set(GNUSTEP_MAKE_SOURCE_DIR "" CACHE PATH "gnustep-make (tools-make) source tree")
 option(GNUSTEP_WITH_GUI "gnustep-gui and gnustep-back (AppKit)" OFF)
 set(GNUSTEP_GUI_BACKEND auto CACHE STRING
   "gnustep-back: auto (Windows: winlib, elsewhere: cairo on X11) or headless")
@@ -283,10 +288,16 @@ endif()
 if(GNUSTEP_WITH_GUI)
   include(gnustep-gui)
   include(gnustep-back)
+  if(GNUSTEP_LINKAGE STREQUAL "SHARED")
+    include(gnustep-gui-bundles)
+  endif()
 endif()
 # The tools link the shared libraries; a static-only build has none.
 if(GNUSTEP_LINKAGE STREQUAL "SHARED")
   include(gnustep-base-tools)
+endif()
+if(GNUSTEP_WITH_MAKE)
+  include(gnustep-make)
 endif()
 
 # License texts of everything that ends up in the libraries.

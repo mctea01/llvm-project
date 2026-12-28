@@ -37,6 +37,10 @@
 #                 make_services; implies ZLIB and LIBXML2 (gnustep-gui uses
 #                 NSXMLElement, which gnustep-base has only with libxml2) and
 #                 builds libtiff and libpng
+#   TOOLS         gnustep-base's command line tools (plmerge, plutil, defaults,
+#                 autogsdoc, make_strings, ...); with the shared libraries
+#   GNUSTEP_MAKE  gnustep-make, for building projects that have a GNUmakefile;
+#                 generated here, without its configure script
 #   GUI_BACKEND   auto (win32 + winlib on Windows, x11 + cairo elsewhere, from
 #                 the system's X11 and cairo) or headless
 # Each one is built with its upstream CMake (or, for the GNUstep libraries, the
@@ -63,12 +67,13 @@ set(GS_OPTIONAL_SOURCES
   "LIBDISPATCH|swift-corelibs-libdispatch|https://github.com/swiftlang/swift-corelibs-libdispatch.git|swift-6.4.4-RELEASE|024805abec6daa9cdda569fd736b9c7686dfd735"
   "LIBCURL|curl|https://github.com/curl/curl.git|curl-8_11_1|75a2079d5c28debb2eaa848ca9430f1fe0d7844c"
   "COREBASE|libs-corebase|https://github.com/gnustep/libs-corebase.git|master|67a6f90601e7b143f173d1403f9a381a6d968fc2"
+  "GNUSTEP_MAKE|tools-make|https://github.com/gnustep/tools-make.git|make-2_9_4|14b3387a721c0bd74c83facb03a0b21bda2ea00f"
   "GUI|libtiff|https://gitlab.com/libtiff/libtiff.git|v4.7.0|9dff73bebc5661f2dace6f16e14cf9e857172f4e"
   "GUI|libpng|https://github.com/pnggroup/libpng.git|v1.6.44|f5e92d76973a7a53f517579bc95d61483bf108c0"
   "GUI|libs-gui|https://github.com/gnustep/libs-gui.git|gui-0_33_0|0f05c42f426b3f9ef5f49964429c53ebd0eea6eb"
   "GUI|libs-back|https://github.com/gnustep/libs-back.git|back-0_33_0|6e815e92b4892322e259d1fdc8a2f5307d29f3b7")
 
-foreach(o ZLIB LIBXML2 LIBXSLT LIBDISPATCH LIBCURL COREBASE GUI)
+foreach(o ZLIB LIBXML2 LIBXSLT LIBDISPATCH LIBCURL COREBASE GUI TOOLS GNUSTEP_MAKE)
   if(NOT ${o})
     set(${o} OFF)
   endif()
@@ -465,6 +470,9 @@ foreach(target IN LISTS TARGETS)
         "-DGNUSTEP_WITH_LIBCURL=${t_curl}"
         "-DGNUSTEP_WITH_COREBASE=${t_corebase}"
         "-DGNUSTEP_WITH_GUI=${GUI}"
+        "-DGNUSTEP_WITH_TOOLS=${TOOLS}"
+        "-DGNUSTEP_WITH_MAKE=${GNUSTEP_MAKE}"
+        "-DGNUSTEP_MAKE_SOURCE_DIR=${WORK_DIR}/src/tools-make"
         "-DGNUSTEP_GUI_BACKEND=${GUI_BACKEND}"
         "-DGNUSTEP_REPLACE_ARCH_HEADERS=${first_of_target}")
       foreach(p "LIBDISPATCH|swift-corelibs-libdispatch" "COREBASE|libs-corebase"
