@@ -38,7 +38,8 @@
 #                 NSXMLElement, which gnustep-base has only with libxml2) and
 #                 builds libtiff and libpng
 #   TOOLS         gnustep-base's command line tools (plmerge, plutil, defaults,
-#                 autogsdoc, make_strings, ...); with the shared libraries
+#                 autogsdoc, make_strings, ...); with the shared libraries.
+#                 GUI together with GNUSTEP_MAKE turns them on
 #   GNUSTEP_MAKE  gnustep-make, for building projects that have a GNUmakefile;
 #                 generated here, without its configure script
 #   GUI_BACKEND   auto (win32 + winlib on Windows, x11 + cairo elsewhere, from
@@ -73,6 +74,10 @@ set(GS_OPTIONAL_SOURCES
   "GUI|libs-gui|https://github.com/gnustep/libs-gui.git|gui-0_33_0|0f05c42f426b3f9ef5f49964429c53ebd0eea6eb"
   "GUI|libs-back|https://github.com/gnustep/libs-back.git|back-0_33_0|6e815e92b4892322e259d1fdc8a2f5307d29f3b7")
 
+# Applications of gnustep-make need pl2link and plmerge.
+if(GUI AND GNUSTEP_MAKE AND NOT DEFINED TOOLS)
+  set(TOOLS ON)
+endif()
 foreach(o ZLIB LIBXML2 LIBXSLT LIBDISPATCH LIBCURL COREBASE GUI TOOLS GNUSTEP_MAKE)
   if(NOT ${o})
     set(${o} OFF)

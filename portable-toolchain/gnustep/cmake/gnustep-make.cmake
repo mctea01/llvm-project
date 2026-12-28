@@ -10,8 +10,8 @@
 #                                        openapp, opentool, debugapp
 #   Local/<triple>[/mt]/                 where "make install" puts things
 # The variant is GNUSTEP_VARIANT (<triple> or <triple>/mt), by default the
-# first one that was installed.  All paths follow GNUSTEP_MAKEFILES, so the
-# toolchain can be moved.
+# first one that was installed (default-variant.conf).  All paths follow
+# GNUSTEP_MAKEFILES, so the toolchain can be moved.
 
 set(GSM "${GNUSTEP_MAKE_SOURCE_DIR}")
 if(NOT EXISTS "${GSM}/config.make.in")
@@ -134,6 +134,7 @@ set(GNUSTEP_USER_DEFAULTS_DIR "GNUstep/Defaults")
 set(GNUSTEP_USER_DIR GNUstep)
 set(GNUSTEP_SYSTEM_ROOT "${_root}")
 foreach(domain LOCAL NETWORK)
+  # NETWORK is LOCAL again, but for its library with GNUSTEP_WITH_GUI, below.
   set(_d "${_root}/Local/${_variant}")
   set(_l "${_d}/Library")
   set(GNUSTEP_${domain}_ROOT "${_d}")
@@ -151,6 +152,10 @@ foreach(domain LOCAL NETWORK)
   set(GNUSTEP_${domain}_DOC_INFO "${_l}/Documentation/info")
   set(GNUSTEP_${domain}_USERS_DIR "")
 endforeach()
+if(GNUSTEP_WITH_GUI)
+  # As in GNUstep.conf: where the gnustep-back bundle is.
+  set(GNUSTEP_NETWORK_LIBRARY "${_root}/${GS_ARCH_LIBRARY}")
+endif()
 set(_l "${_root}/share/GNUstep/Library")
 set(GNUSTEP_SYSTEM_APPS "${_root}/share/GNUstep/Applications")
 set(GNUSTEP_SYSTEM_ADMIN_APPS "${_root}/share/GNUstep/Applications/Admin")
@@ -178,8 +183,10 @@ foreach(p APPS:/Applications ADMIN_APPS:/Applications/Admin
 endforeach()
 
 # --- Files of the variant --------------------------------------------------
+# The GPL asks for a note, with a date, in files that were changed.
+set(GSM_CHANGED "# Changed on 2026-12-28 for this LLVM toolchain, by gnustep-make.cmake.\n")
 set(GNUMAKE "\$(MAKE_COMMAND)")
-configure_file("${GSM}/config.make.in" "${_gen}/config.make" @ONLY)
+configure_file("${GSM}/config.make.in" "${_gen}/config.make" @ONLY NEWLINE_STYLE UNIX)
 # configure has no answer for strip; the host's may not know the target.
 file(READ "${_gen}/config.make" _t)
 string(REGEX REPLACE "\nSTRIP[ \t]*= strip" "\nSTRIP           = \${GS_LLVM_BIN}llvm-strip" _t "${_t}")
@@ -191,11 +198,22 @@ override TARGET_SYSTEM_LIBS = $(CONFIG_SYSTEM_LIBS) -lws2_32 -ladvapi32 \\
   -lcomctl32 -luser32 -lcomdlg32 -lmpr -lnetapi32 -lkernel32 -lshell32
 ")
 endif()
-gs_write_if_changed("${_gen}/config.make" "${_t}")
+gs_write_if_changed("${_gen}/config.make" "${GSM_CHANGED}${_t}")
 set(GNUMAKE make)
 foreach(f config-noarch.make filesystem.make filesystem.sh GNUstep.sh)
-  configure_file("${GSM}/${f}.in" "${_gen}/${f}" @ONLY)
+  configure_file("${GSM}/${f}.in" "${_gen}/${f}" @ONLY NEWLINE_STYLE UNIX)
 endforeach()
+# openapp and opentool have GNUstep.sh export everything.  gnustep-base reads
+# the GNUstep.conf next to it only if GNUSTEP_CONFIG_FILE is not in the
+# environment, and the file named here is not installed.
+file(READ "${_gen}/GNUstep.sh" _t)
+set(_from "  export GNUSTEP_CONFIG_FILE GNUSTEP_USER_CONFIG_FILE\n")
+string(FIND "${_t}" "${_from}" _i)
+if(_i EQUAL -1)
+  message(FATAL_ERROR "gnustep-make: export of GNUSTEP_CONFIG_FILE not found in GNUstep.sh.in")
+endif()
+string(REPLACE "${_from}" "  export GNUSTEP_USER_CONFIG_FILE\n" _t "${_t}")
+gs_write_if_changed("${_gen}/GNUstep.sh" "${GSM_CHANGED}${_t}")
 install(FILES "${_gen}/config.make" "${_gen}/config-noarch.make"
   "${_gen}/filesystem.make" "${_gen}/filesystem.sh" "${_gen}/GNUstep.sh"
   DESTINATION "${_mk}/${_variant}")
@@ -225,7 +243,7 @@ string(REPLACE "." ";" _v "${GSB_VERSION}")
 list(GET _v 0 MAJOR_VERSION)
 list(GET _v 1 MINOR_VERSION)
 list(GET _v 2 SUBMINOR_VERSION)
-configure_file("${GNUSTEP_BASE_SOURCE_DIR}/base.make.in" "${_gen}/base.make" @ONLY)
+configure_file("${GNUSTEP_BASE_SOURCE_DIR}/base.make.in" "${_gen}/base.make" @ONLY NEWLINE_STYLE UNIX)
 file(READ "${_gen}/base.make" _t)
 string(APPEND _t "
 ifeq ($(GNUSTEP_STATIC),yes)
@@ -256,7 +274,7 @@ ifneq ($(GNUSTEP_STATIC),yes)
 endif
 ")
 endif()
-gs_write_if_changed("${_gen}/base.make" "${_t}")
+gs_write_if_changed("${_gen}/base.make" "${GSM_CHANGED}${_t}")
 install(FILES "${_gen}/base.make" DESTINATION "${_mk}/${_variant}")
 if(GNUSTEP_WITH_GUI)
   set(GNUSTEP_GUI_VERSION "${GSG_VERSION}")
@@ -264,12 +282,12 @@ if(GNUSTEP_WITH_GUI)
   list(GET _v 0 GNUSTEP_GUI_MAJOR_VERSION)
   list(GET _v 1 GNUSTEP_GUI_MINOR_VERSION)
   list(GET _v 2 GNUSTEP_GUI_SUBMINOR_VERSION)
-  configure_file("${GNUSTEP_GUI_SOURCE_DIR}/gui.make.in" "${_gen}/gui.make" @ONLY)
+  configure_file("${GNUSTEP_GUI_SOURCE_DIR}/gui.make.in" "${_gen}/gui.make" @ONLY NEWLINE_STYLE UNIX)
   install(FILES "${_gen}/gui.make" DESTINATION "${_mk}/${_variant}")
 endif()
 
 # Scripts of the variant find the sysroot from where they are.
-set(_sh_head "GS_SYSROOT=`dirname \"$0\"`
+set(_sh_head "${GSM_CHANGED}GS_SYSROOT=`dirname \"$0\"`
 GS_SYSROOT=`cd \"\${GS_SYSROOT}/${_up}\" && pwd`
 GNUSTEP_VARIANT=${_variant}
 export GS_SYSROOT GNUSTEP_VARIANT
@@ -307,7 +325,10 @@ function(gsm_posix_tests var)
         }]=]
       [=[TESTMAP["$TESTNAME"]="$TESTFILE"|TESTMAP="$TESTMAP $TESTNAME=$TESTFILE"]=]
       [=[TESTFILE=${TESTMAP[$TESTNAME]}|testmap $TESTNAME]=]
-      [=[((i+=1))|i=$((i+1))]=])
+      [=[((i+=1))|i=$((i+1))]=]
+      [=[GSMAKEOPTIONS+=" --debug"|GSMAKEOPTIONS="$GSMAKEOPTIONS --debug"]=]
+      [=[GSMAKEOPTIONS+=" --no-silent"|GSMAKEOPTIONS="$GSMAKEOPTIONS --no-silent"]=]
+      [=[GSMAKEOPTIONS+=" messages=yes"|GSMAKEOPTIONS="$GSMAKEOPTIONS messages=yes"]=])
     # The last "|": the first part has "||" in one of them.
     string(FIND "${p}" "|" i REVERSE)
     string(SUBSTRING "${p}" 0 ${i} from)
@@ -322,12 +343,14 @@ function(gsm_posix_tests var)
   set(${var} "${t}" PARENT_SCOPE)
 endfunction()
 foreach(f gnustep-config openapp opentool TestFramework/gnustep-tests)
-  configure_file("${GSM}/${f}.in" "${_gen}/${f}" @ONLY)
+  set(_note "")
+  configure_file("${GSM}/${f}.in" "${_gen}/${f}" @ONLY NEWLINE_STYLE UNIX)
   file(READ "${_gen}/${f}" _t)
   if(f MATCHES "gnustep-tests")
     gsm_posix_tests(_t)
+    set(_note "# The bash syntax was replaced by that of a POSIX sh.\n")
   endif()
-  string(REGEX REPLACE "^(#![^\n]*\n)" "\\1${_sh_head}" _t "${_t}")
+  string(REGEX REPLACE "^(#![^\n]*\n)" "\\1${_note}${_sh_head}" _t "${_t}")
   gs_write_if_changed("${_gen}/${f}" "${_t}")
   install(PROGRAMS "${_gen}/${f}" DESTINATION "${GS_TOOLDIR}")
 endforeach()
@@ -341,7 +364,7 @@ endif()
 set(_head "# Written by the toolchain's gnustep-make.cmake.\n")
 gs_write_if_changed("${_gen}/top/config-noarch.make" "${_head}
 ifeq ($(GNUSTEP_VARIANT),)
-  GNUSTEP_VARIANT := ${_variant}
+  include $(GNUSTEP_MAKEFILES)/default-variant.conf
 endif
 export GNUSTEP_VARIANT
 ifeq ($(wildcard $(GNUSTEP_MAKEFILES)/$(GNUSTEP_VARIANT)/config-noarch.make),)
@@ -350,6 +373,31 @@ endif
 GS_SYSROOT := $(abspath $(GNUSTEP_MAKEFILES)/../../..)
 # The programs of this toolchain, or the ones on the PATH.
 GS_LLVM_BIN := $(dir $(firstword $(wildcard $(abspath $(GS_SYSROOT)/../../bin)/clang $(abspath $(GS_SYSROOT)/../../bin)/clang.exe)))
+# Rules call pl2link, plmerge and the like by name.  When the target is another
+# system, the ones of a variant for this machine.
+ifneq ($(GS_PATH_VARIANT),$(GNUSTEP_VARIANT))
+  GS_TOOLDIR := $(GS_SYSROOT)/bin/$(GNUSTEP_VARIANT)
+  ifeq ($(wildcard $(GS_TOOLDIR)/pl2link)$(OS),)
+    GS_TOOLDIR += $(patsubst %/,%,$(dir $(firstword $(wildcard $(GS_SYSROOT)/bin/$(shell uname -m)-*-linux-*/pl2link))))
+  endif
+  ifneq ($(findstring ;,$(PATH))$(findstring \\,$(PATH)),)
+    PATH := $(subst $() ,;,$(strip $(GS_TOOLDIR)));$(PATH)
+  else
+    # In MSYS2 the colon of D:/x would divide the list: /D/x.
+    ifeq ($(OS),Windows_NT)
+      GS_TOOLDIR := $(foreach d,$(GS_TOOLDIR),$(if $(findstring :/,$(d)),/$(subst :/,/,$(d)),$(d)))
+    endif
+    PATH := $(subst $() ,:,$(strip $(GS_TOOLDIR))):$(PATH)
+  endif
+  export PATH
+  GS_PATH_VARIANT := $(GNUSTEP_VARIANT)
+  export GS_PATH_VARIANT
+endif
+# cmd has no HOME, without which the user domain would be /GNUstep.  A path with
+# spaces would divide the -I options.
+ifeq ($(HOME)$(words $(USERPROFILE)),1)
+  HOME := $(subst \\,/,$(USERPROFILE))
+endif
 include $(GNUSTEP_MAKEFILES)/$(GNUSTEP_VARIANT)/config-noarch.make
 ")
 foreach(f config.make filesystem.make)
@@ -366,7 +414,7 @@ if [ -z \"$GNUSTEP_MAKEFILES\" ]; then
   GNUSTEP_MAKEFILES=\"${CMAKE_INSTALL_PREFIX}/${_mk}\"
 fi
 if [ -z \"$GNUSTEP_VARIANT\" ]; then
-  GNUSTEP_VARIANT=${_variant}
+  . \"$GNUSTEP_MAKEFILES/default-variant.conf\"
 fi
 GS_SYSROOT=`cd \"$GNUSTEP_MAKEFILES/../../..\" && pwd`
 export GNUSTEP_MAKEFILES GNUSTEP_VARIANT GS_SYSROOT
@@ -375,13 +423,30 @@ export GNUSTEP_MAKEFILES GNUSTEP_VARIANT GS_SYSROOT
 gs_write_if_changed("${_gen}/top/filesystem.sh"
   "${_head}. \"$GNUSTEP_MAKEFILES/$GNUSTEP_VARIANT/filesystem.sh\"\n")
 foreach(f fixpath.sh executable.template)
-  configure_file("${GSM}/${f}.in" "${_gen}/top/${f}" @ONLY)
+  configure_file("${GSM}/${f}.in" "${_gen}/top/${f}" @ONLY NEWLINE_STYLE UNIX)
 endforeach()
 file(GLOB _top "${_gen}/top/*.make" "${_gen}/top/*.sh")
 list(REMOVE_ITEM _top "${_gen}/top/fixpath.sh")
 install(FILES ${_top} DESTINATION "${_mk}")
 install(PROGRAMS "${_gen}/top/fixpath.sh" "${_gen}/top/executable.template"
   DESTINATION "${_mk}")
+
+# The variant that was installed first stays the default.
+gs_write_if_changed("${_gen}/default-variant.conf"
+  "# The default of GNUSTEP_VARIANT; make and sh read this file.
+GNUSTEP_VARIANT=${_variant}
+")
+install(CODE "
+  set(_dir \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_mk}\")
+  set(_old \"\")
+  if(EXISTS \"\${_dir}/default-variant.conf\")
+    file(STRINGS \"\${_dir}/default-variant.conf\" _old REGEX \"^GNUSTEP_VARIANT=\")
+    string(REGEX REPLACE \"^GNUSTEP_VARIANT=\" \"\" _old \"\${_old}\")
+  endif()
+  if(_old STREQUAL \"\" OR NOT EXISTS \"\${_dir}/\${_old}/config.make\")
+    file(INSTALL \"${_gen}/default-variant.conf\" DESTINATION \"\${_dir}\")
+  endif()
+")
 
 # The lists of GNUmakefile.in.
 set(GSMK__NAMES "")

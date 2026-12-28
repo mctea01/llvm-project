@@ -233,14 +233,13 @@ function(gs_embed_defaultlibs target)
   endforeach()
 endfunction()
 
+# Always with LF: file(WRITE) writes CR LF on Windows, which sh does not take.
+# file(CONFIGURE) leaves a file that would not change alone; GS_AT keeps the
+# "@" of the text.
 function(gs_write_if_changed file text)
-  set(old "")
-  if(EXISTS "${file}")
-    file(READ "${file}" old)
-  endif()
-  if(NOT old STREQUAL text)
-    file(WRITE "${file}" "${text}")
-  endif()
+  set(GS_AT "@")
+  string(REPLACE "@" "@GS_AT@" text "${text}")
+  file(CONFIGURE OUTPUT "${file}" CONTENT "${text}" @ONLY NEWLINE_STYLE UNIX)
 endfunction()
 
 # A header of include/<triple>/<subdir>, which every variant of the target

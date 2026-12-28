@@ -454,7 +454,10 @@ foreach(domain SYSTEM LOCAL NETWORK)
   gs_cfg_set(GNUSTEP_TARGET_${domain}_DOC_MAN "\"${lib}/Documentation/man\"")
   gs_cfg_set(GNUSTEP_TARGET_${domain}_USERS_DIR "\"\"")
 endforeach()
-foreach(p APPS:/Applications ADMIN_APPS:/Applications/Admin WEB_APPS:
+# Below the home directory; a value that starts with "/" would be an absolute
+# path.
+foreach(p APPS:/Applications ADMIN_APPS:/Applications/Admin
+          WEB_APPS:/Library/WebApplications
           TOOLS:/Tools ADMIN_TOOLS:/Tools/Admin LIBRARY:/Library
           HEADERS:/Library/Headers LIBRARIES:/Library/Libraries
           RESOURCES:/Library/Tools/Resources SERVICES:/Library/Services
@@ -462,12 +465,8 @@ foreach(p APPS:/Applications ADMIN_APPS:/Applications/Admin WEB_APPS:
           DOC_MAN:/Library/Documentation/man)
   string(REPLACE ":" ";" p "${p}")
   list(GET p 0 k)
-  list(LENGTH p n)
-  set(v "")
-  if(n GREATER 1)
-    list(GET p 1 v)
-  endif()
-  gs_cfg_set(GNUSTEP_TARGET_USER_DIR_${k} "\"${v}\"")
+  list(GET p 1 v)
+  gs_cfg_set(GNUSTEP_TARGET_USER_DIR_${k} "\"GNUstep${v}\"")
 endforeach()
 
 # Optional libraries (configure.ac's checks for them).  The checks only

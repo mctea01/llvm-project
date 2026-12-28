@@ -387,10 +387,12 @@ cmake -DPREFIX=D:/Toolchain -DTOOLS=ON -DGNUSTEP_MAKE=ON -P llvm-project/portabl
 
 - `TOOLS`：gnustep-base 的 `plutil`、`plparse`、`plmerge`、`plget`、`plser`、`pldes`、`pl2link`、`defaults`、`autogsdoc`、`make_strings`、`cvtenc`、`sfparse`、`xmlparse`、`gspath`、`HTMLLinker` 等，安裝在 `bin\<triple>[\mt]`。只在共享建置時建置。
 - `GNUSTEP_MAKE`：不執行 `configure`，由 `cmake\gnustep-make.cmake` 直接產生設定檔。上游的 makefile 原樣放在 `share\GNUstep\Makefiles`，每個變體的 `config.make`、`filesystem.make` 等在 `share\GNUstep\Makefiles\<triple>[\mt]`，`gnustep-config`、`gnustep-tests`、`openapp`、`opentool`、`debugapp` 在 `bin\<triple>[\mt]`。
-- 變體以 `GNUSTEP_VARIANT` 選擇（`<triple>` 或 `<triple>/mt`），預設是最先安裝的一個。所有路徑都相對於 `GNUSTEP_MAKEFILES`，整個工具鏈可以搬移。
+- 變體以 `GNUSTEP_VARIANT` 選擇（`<triple>` 或 `<triple>/mt`），預設是最先安裝的一個，記在 `share\GNUstep\Makefiles\default-variant.conf`，可直接修改。所有路徑都相對於 `GNUSTEP_MAKEFILES`，整個工具鏈可以搬移。
+- 專案的中間檔都在同一個 `obj` 目錄。切換 `GNUSTEP_VARIANT` 或 `GNUSTEP_STATIC` 前先執行 `make distclean`，否則 make 會沿用另一個變體（例如 /MD）的目的檔。
+- makefile 會把該變體的 `bin\<triple>[\mt]` 加到 `PATH`，所以規則找得到 `pl2link`、`plmerge`。目標是其他系統時（例如在 Linux 建置 Windows 的 `.app`），改用同一個 sysroot 內 Linux 變體的工具，需要一併建置 Linux 目標。`GUI` 與 `GNUSTEP_MAKE` 都開啟時會自動開啟 `TOOLS`。
 - `make install` 安裝到 `sysroot\gnustep\Local\<triple>[\mt]`（LOCAL domain），不會改動 SYSTEM domain；clang 會一併搜尋的只有 SYSTEM，LOCAL 的標頭與程式庫由 gnustep-make 加入。
 - `make GNUSTEP_STATIC=yes` 以 `-static-libobjc` 連結 sysroot 的靜態庫，專案自己的程式庫也預設改為靜態（`shared=no`）。這個變數是本工具鏈加上的，上游沒有。專案的標頭若在 Windows 使用 `__declspec(dllimport)`，需自行在靜態時關閉。
-- `gnustep-tests` 上游需要 bash 4.3 以上；安裝的副本改寫成 POSIX sh 語法，不顯示每個測試的時間。
+- `gnustep-tests` 上游需要 bash 4.3 以上；安裝的副本改寫成 POSIX sh 語法，不顯示每個測試的時間。經過修改的 GPL 檔案都在檔頭註明。
 - 執行 GNUmakefile 需要 GNU make 相容的 make 和 POSIX shell 及常用工具程式。
 - 不安裝 csh 用的 `GNUstep.csh`。
 - 授權：gnustep-make 與 `TOOLS` 的程式為 GPL 3 以上（`gdomap`、`gdnc` 為 GPL 2 以上），`GUI` 的 `gopen`、`gclose`、`gcloseall`、`set_show_service` 也是 GPL 3 以上；執行期載入的 bundle 為 LGPL。
@@ -415,6 +417,7 @@ make install
 - MSVC：`GSConfig.h` 的 `<WinSDKVer.h>` 改為 `<winsdkver.h>`（Windows SDK 的實際檔名，以便在區分大小寫的檔案系統交叉建置）；UCRT 沒有 `strtok_r`，`NSHost.m` 以簽名相同的 `strtok_s` 代替。
 - libffi：x86 的 `sysv.S` 整個包在 `#ifndef _MSC_VER` 裡（configure 在 MSVC 改用 MASM 語法的 `sysv_intel.S`），MSVC 目標編譯它時加 `-U_MSC_VER`，與 MinGW 一樣由 clang 組譯 GNU 語法；`HAVE_AS_X86_PCREL` 在 COFF 也開啟（configure 的測試在 clang 上通過），否則 x86 的 `.eh_frame` 會參照不存在的 `@rel` 符號。
 - gnustep-base：`NSBundle.m` 的 `localizationsMemoFree` 與 `NSKeyValueCoding+Caching.m` 的 `_KVCThreadCacheFree` 是 `FlsAlloc` 的回呼，上游漏標 `GS_WINAPI`（其他同類回呼都有標），x86 的 stdcall 與 cdecl 不符而編不過。建置時複製這兩個檔案補上 `GS_WINAPI`，副本以 `#line` 保留原始檔名與行號。
+- 使用者目錄：與上游相同，在家目錄的 `GNUstep` 下（例如 `~/GNUstep/Library`）。本功能較早的測試版曾誤用根目錄的 `/Library`（Windows 為 `%USERPROFILE%\Library`），用過的人可自行把資料移過去。從 cmd 執行 make 而沒有 `HOME` 時，使用 `%USERPROFILE%`（路徑不含空格時）。
 - 字元編碼：gnustep-base 以 iconv 轉換自己沒有對照表的編碼（Big5、GBK、GB18030、Shift-JIS、EUC、Windows-125x 等）。Windows 沒有 iconv，改用 `gnustep\win32-iconv`，以系統的字碼頁（`MultiByteToWideChar`、`WideCharToMultiByte`）轉換，可用的編碼與對照依 Windows 而定（例如沒有 ISO-8859-10、-14）。libxml2 在 Windows 仍沒有 iconv，只能剖析 UTF-8、UTF-16 與 ISO-8859-1 的文件。
 - MinGW 共享：gnustep-base 的 `objc_enumerationMutation` 因 libobjc2 標頭的宣告成為弱符號而沒有匯出，for-in 期間修改集合時程式會直接中止；副本去掉弱符號並明確匯出，行為與其他目標相同（丟出例外）。
 - `aarch64-pc-windows-msvc`：libffi 的 `ffi.c` 在 `_MSC_VER` 下改用 armasm64 語法檔案裡的兩個函式，副本改用同檔案的 GNU 語法版本。libffi 的 `sysv.S` 在 Windows 沒有展開資訊，例外應該無法穿過 `NSInvocation` 與訊息轉送（依目的檔判斷，沒有實機測試）。
