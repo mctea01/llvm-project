@@ -703,6 +703,124 @@ if(MINGW AND GNUSTEP_LINKAGE STREQUAL "SHARED")
   list(REMOVE_AT gsb_objc ${_i})
   list(INSERT gsb_objc ${_i} "${GSB_GEN}/Source/NSObject.m")
 endif()
+# gsb_copy(<list> <file> <prologue> <from> <to>): compiles a changed copy of a
+# file, which keeps the line numbers and the file name of the original.
+function(gsb_copy list file prologue from to)
+  file(READ "${GSB}/Source/${file}" _src)
+  # A checkout with CRLF line endings must match too.
+  string(REPLACE "\r" "" _src "${_src}")
+  string(FIND "${_src}" "${from}" _i)
+  if(_i EQUAL -1)
+    message(FATAL_ERROR "${file}: text to replace not found: ${from}")
+  endif()
+  string(REPLACE "${from}" "${to}" _src "${_src}")
+  gs_write_if_changed("${GSB_GEN}/Source/${file}"
+    "${prologue}\n#line 1 \"${GSB}/Source/${file}\"\n${_src}")
+  list(FIND ${list} "${GSB}/Source/${file}" _i)
+  if(_i EQUAL -1)
+    message(FATAL_ERROR "${file} is not in the source list")
+  endif()
+  list(REMOVE_AT ${list} ${_i})
+  list(INSERT ${list} ${_i} "${GSB_GEN}/Source/${file}")
+  set(${list} "${${list}}" PARENT_SCOPE)
+endfunction()
+# The default C string encoding is Latin-1 unless ICU names one gnustep-base
+# knows, which on Windows it never does.  UTF-8 is what clang compiles string
+# literals to; GNUSTEP_STRING_ENCODING still changes the default.
+if(WIN32 OR NOT GNUSTEP_ICU)
+  gsb_copy(gsb_sub_objc Additions/Unicode.m ""
+    "	  defEnc = GSPrivateICUCStringEncoding();\n"
+    "	  defEnc = NSUTF8StringEncoding;\n")
+  set_source_files_properties("${GSB_GEN}/Source/Additions/Unicode.m" PROPERTIES
+    INCLUDE_DIRECTORIES "${GSB}/Source/Additions")
+endif()
+# More of what matters where Windows does not speak English:
+if(WIN32)
+  # NSTimeZone looks the zone up in the registry by its standard name, but gets
+  # that name from GetDynamicTimeZoneInformation() in the display language.
+  # Where the two differ, the zone is not found and local time is UTC.  The
+  # copy takes the names from the registry.
+  gsb_copy(gsb_objc NSTimeZone.m "#import \"common.h\"
+#include <windows.h>
+#include <wchar.h>
+static inline wchar_t *
+gsZoneName(DYNAMIC_TIME_ZONE_INFORMATION *tz, const wchar_t *value,
+  wchar_t *name)
+{
+  wchar_t key[256] = L\"SOFTWARE\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Time Zones\\\\\";
+  size_t used = wcslen(key);
+  wchar_t buf[32];
+  DWORD size = sizeof(buf);
+
+  if (tz->TimeZoneKeyName[0] == 0)
+    return name;
+  memcpy(key + used, tz->TimeZoneKeyName, sizeof(tz->TimeZoneKeyName));
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, key, value, RRF_RT_REG_SZ, NULL, buf,
+      &size) == ERROR_SUCCESS)
+    memcpy(name, buf, size);
+  return name;
+}"
+    "          tzName = tz.DaylightName;
+        else
+          tzName = tz.StandardName;
+"
+    "          tzName = gsZoneName(&tz, L\"Dlt\", tz.DaylightName);
+        else
+          tzName = gsZoneName(&tz, L\"Std\", tz.StandardName);
+")
+  # argv is in the ANSI code page; the other arguments come from the wide
+  # command line already.
+  gsb_copy(gsb_objc NSProcessInfo.m "#import \"common.h\"
+#include <windows.h>
+#include <shellapi.h>
+static inline NSString *
+gsArgZero(const char *arg)
+{
+  int argc = 0;
+  wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  char ansi[4096];
+  NSString *s;
+
+  /* Unless a caller gave another name to GSInitializeProcess(). */
+  if (argc > 0
+    && WideCharToMultiByte(CP_ACP, 0, argv[0], -1, ansi, sizeof(ansi), NULL,
+      NULL) > 0
+    && strcmp(ansi, arg) == 0)
+    s = [[NSString alloc] initWithCharacters: (const unichar*)argv[0]
+				      length: wcslen(argv[0])];
+  else
+    s = [[NSString alloc] initWithCString: arg];
+  LocalFree(argv);
+  return s;
+}"
+    "      arg0 = [[NSString alloc] initWithCString: _gnu_arg_zero];"
+    "      arg0 = gsArgZero(_gnu_arg_zero);")
+  # A console shows bytes in its own code page.
+  gsb_copy(gsb_objc NSLog.m "#import \"common.h\"
+#include <windows.h>
+#include <io.h>
+static inline int
+gsLogWrite(int fd, const char *buf, unsigned len, NSString *message)
+{
+  HANDLE h = (HANDLE)_get_osfhandle(fd);
+  DWORD mode, done, n = (DWORD)[message length];
+  const wchar_t *text;
+
+  if (h == INVALID_HANDLE_VALUE || !GetConsoleMode(h, &mode))
+    return _write(fd, buf, len);
+  text = (const wchar_t*)[message cStringUsingEncoding: NSUnicodeStringEncoding];
+  while (n > 0)
+    {
+      if (!WriteConsoleW(h, text, n > 8192 ? 8192 : n, &done, NULL) || !done)
+	return -1;
+      text += done;
+      n -= done;
+    }
+  return (int)len;
+}"
+    "    || write(_NSLogDescriptor, buf, len) != (int)len) && !IsDebuggerPresent())"
+    "    || gsLogWrite(_NSLogDescriptor, buf, len, message) != (int)len) && !IsDebuggerPresent())")
+endif()
 # GSXML.m calls xsltFreeStylesheet in -[GSXMLDocument dealloc] without
 # HAVE_LIBXSLT, so libxml2 without libxslt fails to compile (implicit function
 # declarations are errors in C99). Upstream master puts the call under
