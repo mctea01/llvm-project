@@ -268,9 +268,7 @@ if(GNUSTEP_LINKAGE STREQUAL "SHARED")
   if(WIN32)
     set_target_properties(gnustep-corebase PROPERTIES LINKER_LANGUAGE CXX)
   endif()
-  if(MINGW)
-    set_target_properties(gnustep-corebase PROPERTIES PREFIX "lib")
-  endif()
+  gs_set_dll_name(gnustep-corebase gnustep-corebase ${GSCB_VERSION})
 endif()
 
 install(TARGETS gnustep-corebase

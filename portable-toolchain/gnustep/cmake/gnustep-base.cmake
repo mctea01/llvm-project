@@ -195,6 +195,8 @@ endif()
 
 gs_cfg_set(HAVE_PTS_STREAM_MODULES 0)
 if(WIN32)
+  # win32-iconv/iconv.h, on the system's code pages.
+  gs_cfg_set(HAVE_ICONV 1)
   gs_cfg_set(OPTION_NO_ENVIRONMENT 1)
   gs_cfg_set(HAVE_SLEEP 1)
   set(GS_CFG_EXTRA_SOURCE "#define GS_USE_WIN32_THREADS_AND_LOCKS 1\n#include \"${GSB}/Source/GSPThread.h\"\n")
@@ -683,6 +685,25 @@ foreach(_f "NSBundle.m:localizationsMemoFree"
   list(REMOVE_AT gsb_objc ${_i})
   list(INSERT gsb_objc ${_i} "${GSB_GEN}/Source/${_file}")
 endforeach()
+# NSObject.m overrides libobjc's weak objc_enumerationMutation, so that a
+# collection changed during for-in raises an exception instead of ending the
+# program.  runtime.h declares the function weak, which makes this definition
+# weak as well, and a MinGW DLL does not export it.  The copy hides the
+# declaration.  (ELF and MSVC targets work as they are.)
+if(MINGW AND GNUSTEP_LINKAGE STREQUAL "SHARED")
+  file(READ "${GSB}/Source/NSObject.m" _src)
+  if(NOT _src MATCHES "void objc_enumerationMutation\\(id obj\\)")
+    message(FATAL_ERROR "NSObject.m: objc_enumerationMutation not found")
+  endif()
+  gs_write_if_changed("${GSB_GEN}/Source/NSObject.m"
+    "#define objc_enumerationMutation gs_weak_enumerationMutation
+#include <objc/runtime.h>
+#undef objc_enumerationMutation
+#line 1 \"${GSB}/Source/NSObject.m\"\n${_src}")
+  list(FIND gsb_objc "${GSB}/Source/NSObject.m" _i)
+  list(REMOVE_AT gsb_objc ${_i})
+  list(INSERT gsb_objc ${_i} "${GSB_GEN}/Source/NSObject.m")
+endif()
 # GSXML.m calls xsltFreeStylesheet in -[GSXMLDocument dealloc] without
 # HAVE_LIBXSLT, so libxml2 without libxslt fails to compile (implicit function
 # declarations are errors in C99). Upstream master puts the call under
@@ -737,6 +758,12 @@ endif()
 add_library(gnustep-base ${GNUSTEP_LINKAGE}
   ${gsb_objc} ${gsb_sub_objc} ${gsb_sub_c})
 gs_set_output_name(gnustep-base gnustep-base)
+if(WIN32)
+  target_sources(gnustep-base PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/win32-iconv/iconv.c")
+  target_include_directories(gnustep-base PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/win32-iconv")
+endif()
 # Also for a static library, so ffi.h comes from the libffi built here and
 # not from the host.
 target_link_libraries(gnustep-base PRIVATE objc ffi)
@@ -826,14 +853,17 @@ if(GNUSTEP_LINKAGE STREQUAL "SHARED")
   endif()
   set_target_properties(gnustep-base PROPERTIES
     VERSION ${GSB_VERSION} SOVERSION ${GSB_INTERFACE})
+  gs_set_dll_name(gnustep-base gnustep-base ${GSB_INTERFACE})
   if(MINGW)
-    set_target_properties(gnustep-base PROPERTIES PREFIX "lib")
     # gnustep-make links MinGW DLLs with --export-all-symbols: headers declare
     # some functions without GS_EXPORT (GNUstep.h's GSEnumerationMutation,
     # which GS_FOR_IN calls on MinGW and gnustep-gui uses).  The bundled
-    # libffi stays unexported, as on ELF.
+    # libffi stays unexported, as on ELF.  objc_enumerationMutation (see
+    # NSObject.m above) needs its own -export: lld leaves a name out of
+    # --export-all-symbols when libobjc's import library has it too.
     target_link_options(gnustep-base PRIVATE "LINKER:--export-all-symbols"
-      "LINKER:--exclude-libs,libffi.a")
+      "LINKER:--exclude-libs,libffi.a"
+      "LINKER:-Xlink=-export:objc_enumerationMutation")
   endif()
   if(NOT WIN32)
     # The bundled libffi is linked in; keep its symbols out of the dynamic
@@ -848,22 +878,29 @@ install(TARGETS gnustep-base
   ARCHIVE DESTINATION "${GS_LIBDIR}")
 
 # GNUstep.conf next to the base library points at the shared resources:
-# bin/<triple>[/mt] on Windows, lib/<triple>[/mt] elsewhere.  With
-# GNUSTEP_WITH_GUI the tools are in GS_TOOLDIR, and the network domain is the
+# bin/<triple>[/mt] on Windows, lib/<triple>[/mt] elsewhere.  The tools are in
+# GS_TOOLDIR.  The local domain, where projects built with gnustep-make are
+# installed, is per variant.  With GNUSTEP_WITH_GUI the network domain is the
 # per-variant library with the gnustep-back bundle (gnustep-back.cmake).
 string(REGEX REPLACE "[^/]+" ".." _up "${GS_BINDIR}")
+set(_tools "${_up}/${GS_TOOLDIR}")
+set(_local "${_up}/Local/${GNUSTEP_TRIPLE}${GS_LIB_SUBDIR}")
 if(GNUSTEP_WITH_GUI)
-  set(_tools "${_up}/${GS_TOOLDIR}")
   set(_network "${_up}/${GS_ARCH_LIBRARY}")
 else()
-  set(_tools "${_up}/bin")
-  set(_network "${_up}/share/GNUstep/Local/Library")
+  set(_network "${_local}/Library")
 endif()
 gs_write_if_changed("${GSB_GEN}/GNUstep.conf"
 "GNUSTEP_SYSTEM_LIBRARY=${_up}/share/GNUstep/Library
 GNUSTEP_SYSTEM_HEADERS=${_up}/include
 GNUSTEP_SYSTEM_TOOLS=${_tools}
-GNUSTEP_LOCAL_LIBRARY=${_up}/share/GNUstep/Local/Library
+GNUSTEP_LOCAL_APPS=${_local}/Applications
+GNUSTEP_LOCAL_ADMIN_APPS=${_local}/Applications/Admin
+GNUSTEP_LOCAL_TOOLS=${_local}/Tools
+GNUSTEP_LOCAL_ADMIN_TOOLS=${_local}/Tools/Admin
+GNUSTEP_LOCAL_LIBRARY=${_local}/Library
+GNUSTEP_LOCAL_HEADERS=${_local}/Library/Headers
+GNUSTEP_LOCAL_LIBRARIES=${_local}/Library/Libraries
 GNUSTEP_NETWORK_LIBRARY=${_network}
 ")
 install(FILES "${GSB_GEN}/GNUstep.conf" DESTINATION "${GS_BINDIR}")
@@ -894,6 +931,16 @@ if(GNUSTEP_INSTALL_HEADERS)
         DESTINATION "${_res}/${lang}.lproj")
     endforeach()
   endforeach()
+  # GSXMLParser validates property lists and gsdoc files with them.
+  set(GSMK__NAMES "")
+  gs_make_set(GNUSTEP_TARGET_OS ${GS_TARGET_OS})
+  gs_make_read("${GSB}/Tools/GNUmakefile")
+  gs_make_words(gsb_dtds DTD_FILES)
+  if(NOT gsb_dtds)
+    message(FATAL_ERROR "gnustep-base: no DTD_FILES in Tools/GNUmakefile")
+  endif()
+  list(TRANSFORM gsb_dtds PREPEND "${GSB}/Tools/")
+  install(FILES ${gsb_dtds} DESTINATION share/GNUstep/Library/DTDs)
   # NSTimeZones/Makefile.postamble unpacks the archive into the resources.
   install(CODE "
     file(REMOVE_RECURSE \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${_res}/NSTimeZones\")

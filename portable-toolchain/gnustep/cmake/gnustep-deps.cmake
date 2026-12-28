@@ -8,10 +8,12 @@
 #   SHARED  the run-time files only: DLLs next to gnustep-base's DLL, and on
 #           ELF each shared object under its soname.  No import libraries or
 #           headers, so -l<name> never picks them up by accident.
-#   STATIC  each archive under one name on every target (libz, libxml2,
-#           libxslt, libcurl, libpng, libtiff; MSVC: lib<name>.lib),
-#           so the archives that need them can name them: COFF archives with
+#   STATIC  each archive under one name on every target (libgnustep-z,
+#           -xml2, -xslt, -curl, -png, -tiff; .a or, for MSVC, .lib), so the
+#           archives that need them can name them: COFF archives with
 #           dependent-library directives, ELF archives in lib<name>.deps.
+#           The directory is on every program's library search path, so the
+#           prefix keeps -lz and the like of other programs away from them.
 #
 # gs_deps_link(<target> <imported target>...) links the libraries and, for a
 # static <target>, records what the archive needs.
@@ -38,7 +40,7 @@ endif()
 # Uniform names of the imported targets (static archives in the sysroot).
 set(GS_DEP_NAMES "")
 macro(gs_dep_name target name)
-  set(GS_DEP_NAME_${target} ${name})
+  set(GS_DEP_NAME_${target} gnustep-${name})
   list(APPEND GS_DEP_NAMES ${target})
 endmacro()
 

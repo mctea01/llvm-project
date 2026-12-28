@@ -86,7 +86,7 @@
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -static -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LDST -DLIB=%t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu %s
-// LDST: "--whole-archive" "[[LIB]]/libgnustep-base.a" "[[LIB]]/libobjc.a" "--no-whole-archive" "[[LIB]]/libffi.a"
+// LDST: "--whole-archive" "[[LIB]]/libgnustep-base.a" "[[LIB]]/libobjc.a" "--no-whole-archive" "[[LIB]]/libgnustep-ffi.a"
 // LDST-SAME: "-lm" "-ldl" "-lrt" "-lpthread"
 // LDST-SAME: "-l{{(std)?}}c++"
 
@@ -100,7 +100,7 @@
 // RUN:   -fuse-ld=ld -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LDSH --implicit-check-not=-licu --implicit-check-not=/opt/icu -DROOT=%t %s
 // RUN: rm %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-base.deps
-// LDDEPS: "--no-whole-archive" "{{.*}}libffi.a" "-L/opt/icu/lib" "-licui18n" "-licuuc" "-licudata" "-lm" "-lpthread" "-l{{(std)?}}c++"
+// LDDEPS: "--no-whole-archive" "{{.*}}libgnustep-ffi.a" "-L/opt/icu/lib" "-licui18n" "-licuuc" "-licudata" "-lm" "-lpthread" "-l{{(std)?}}c++"
 
 // A static link replaces the program's -lgnustep-gui (with gnustep-back after
 // it), -lgnustep-corebase and -ldispatch with the archives, the GNUstep ones
@@ -109,13 +109,13 @@
 // RUN: touch %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-back.a
 // RUN: touch %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libdispatch.a
 // RUN: printf '%%s\n' -lX11 > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-back.deps
-// RUN: printf '%%s\n' -l:libtiff.a > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-gui.deps
+// RUN: printf '%%s\n' -l:libgnustep-tiff.a > %t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu/libgnustep-gui.deps
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -static-libobjc -lgnustep-gui -ldispatch -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LDGUI -DLIB=%t/sysroot/gnustep/lib/x86_64-unknown-linux-gnu %s
 // LDGUI: "--whole-archive" "[[LIB]]/libgnustep-gui.a" "--no-whole-archive" "--whole-archive" "[[LIB]]/libgnustep-back.a" "--no-whole-archive" "[[LIB]]/libdispatch.a"
 // LDGUI-SAME: "--whole-archive" "[[LIB]]/libgnustep-base.a"
-// LDGUI-SAME: "-lX11" "-l:libtiff.a" "-lm"
+// LDGUI-SAME: "-lX11" "-l:libgnustep-tiff.a" "-lm"
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -lgnustep-gui -ldispatch -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=LDGUISH --implicit-check-not=gnustep-back --implicit-check-not=libdispatch.a %s
@@ -165,7 +165,7 @@
 // MINGW-SAME: "-DGNUSTEP_WITH_DLL"
 // MINGW-SAME: "-internal-isystem" "[[ROOT]]/sysroot/gnustep/include/x86_64-w64-windows-gnu"
 // MINGW: "-L[[ROOT]]/sysroot/gnustep/lib/x86_64-w64-windows-gnu"
-// MINGW-SAME: "-lgnustep-base" "-lobjc"
+// MINGW-SAME: "-u" "NSLog" "-lgnustep-base" "-lobjc"
 // MINGW-SAME: "-l{{(std)?}}c++"
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-w64-mingw32 \
 // RUN:   -static-libobjc -### %s 2>&1 \
@@ -173,7 +173,7 @@
 // MINGWST: "-cc1"
 // MINGWST-SAME: "-DOBJC_STATIC"
 // MINGWST-SAME: "-static-libclosure"
-// MINGWST: "--whole-archive" "[[LIB]]/libgnustep-base.a" "[[LIB]]/libobjc.a" "--no-whole-archive" "[[LIB]]/libffi.a"
+// MINGWST: "--whole-archive" "[[LIB]]/libgnustep-base.a" "[[LIB]]/libobjc.a" "--no-whole-archive" "[[LIB]]/libgnustep-ffi.a"
 // MINGWST-SAME: "-lws2_32"
 
 // RUN: touch %t/sysroot/gnustep/lib/x86_64-w64-windows-gnu/libgnustep-gui.a
@@ -191,7 +191,7 @@
 // MSVCMT: "-cc1"
 // MSVCMT-SAME: "-DGNUSTEP_WITH_DLL"
 // MSVCMT: "-libpath:[[LIB]]"
-// MSVCMT-SAME: "[[LIB]]/gnustep-base.lib" "[[LIB]]/objc.lib"
+// MSVCMT-SAME: "-include:NSLog" "[[LIB]]/gnustep-base.lib" "[[LIB]]/objc.lib"
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-pc-windows-msvc \
 // RUN:   -fuse-ld=lld-link -static-libobjc -### %s 2>&1 \
 // RUN:   | FileCheck --check-prefix=MSVCST -DLIB=%t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt %s
@@ -199,7 +199,7 @@
 // MSVCST-SAME: "-DOBJC_STATIC"
 // MSVCST-NOT: "-Ddispatch_STATIC"
 // MSVCST-SAME: "-static-libclosure"
-// MSVCST: "-wholearchive:[[LIB]]/libgnustep-base.lib" "-wholearchive:[[LIB]]/libobjc.lib" "[[LIB]]/libffi.lib"
+// MSVCST: "-wholearchive:[[LIB]]/libgnustep-base.lib" "-wholearchive:[[LIB]]/libobjc.lib" "[[LIB]]/libgnustep-ffi.lib"
 // RUN: touch %t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt/libgnustep-gui.lib
 // RUN: touch %t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt/libgnustep-back.lib
 // RUN: touch %t/sysroot/gnustep/lib/x86_64-pc-windows-msvc/mt/libdispatch.lib

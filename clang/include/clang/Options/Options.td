@@ -6687,8 +6687,10 @@ def static_libclosure : Flag<["-"], "static-libclosure">,
     Visibility<[ClangOption, CC1Option]>,
     HelpText<"Generate code for statically linking libclosure (BlocksRuntime)">;
 def static_libobjc : Flag<["-"], "static-libobjc">,
+    Visibility<[ClangOption, CLOption]>,
     HelpText<"Use the static libobjc and gnustep-base of the GNUstep sysroot">;
 def no_gnustep_sysroot : Flag<["-"], "no-gnustep-sysroot">,
+    Visibility<[ClangOption, CLOption]>,
     HelpText<"Do not use the GNUstep sysroot next to the compiler">;
 def static : Flag<["-", "--"], "static">, Group<Link_Group>,
   Visibility<[ClangOption, FlangOption]>,

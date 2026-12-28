@@ -15,10 +15,9 @@
 #                               dispatch/, os/, CoreFoundation/CFBase.h)
 #   lib/<triple>/               /MD (or non-MSVC) libraries
 #   lib/<triple>/mt/            /MT libraries
-#   bin/<triple>[/mt]/          DLLs and GNUstep.conf (Windows); with
-#                               GNUSTEP_WITH_GUI also the tools (gdnc, gpbs,
-#                               make_services) on every target, and on Windows
-#                               Library/Bundles/ (the shared gnustep-back)
+#   bin/<triple>[/mt]/          gdnc and the other tools; on Windows also the
+#                               DLLs, GNUstep.conf and Library/ (the bundles
+#                               of gnustep-gui, with GNUSTEP_WITH_GUI)
 #   share/GNUstep/Library/      gnustep-base and gnustep-gui resources
 cmake_minimum_required(VERSION 3.20)
 
@@ -202,6 +201,20 @@ function(gs_set_output_name target base)
   endif()
 endfunction()
 
+# The DLL of a GNUstep library is <name>-<major>_<minor>.dll, as gnustep-make
+# names it: NSBundle takes the library's name and version from it.  The import
+# library has the plain name.
+function(gs_set_dll_name target base interface)
+  if(WIN32)
+    string(REPLACE "." "_" v "${interface}")
+    set_target_properties(${target} PROPERTIES PREFIX ""
+      RUNTIME_OUTPUT_NAME "${base}-${v}" ARCHIVE_OUTPUT_NAME "${base}")
+    if(MINGW)
+      set_target_properties(${target} PROPERTIES IMPORT_PREFIX "lib")
+    endif()
+  endif()
+endfunction()
+
 # Record the Windows libraries a static library needs, so programs that link
 # it statically need no extra -l options: every object carries /DEFAULTLIB
 # (an object of its own would not be pulled from the archive).
@@ -270,6 +283,10 @@ endif()
 if(GNUSTEP_WITH_GUI)
   include(gnustep-gui)
   include(gnustep-back)
+endif()
+# The tools link the shared libraries; a static-only build has none.
+if(GNUSTEP_LINKAGE STREQUAL "SHARED")
+  include(gnustep-base-tools)
 endif()
 
 # License texts of everything that ends up in the libraries.

@@ -2,6 +2,7 @@
 # the DLL/.so; programs that link gnustep-base statically also link it.
 include(CheckCSourceCompiles)
 include(CheckTypeSize)
+include(CheckFunctionExists)
 include(CheckIncludeFile)
 
 set(FFI ${LIBFFI_SOURCE_DIR})
@@ -48,6 +49,25 @@ else()
   message(FATAL_ERROR "libffi: unsupported target architecture")
 endif()
 list(TRANSFORM _ffi_src PREPEND "${FFI}/src/${_ffi_dir}/")
+if(GS_ARCH_AARCH64 AND GS_MSVC)
+  # Under _MSC_VER ffi.c leaves extend_hfa_type and compress_hfa_type to
+  # win64_armasm.S, which only armasm64 reads.  The GNU sysv.S, built here,
+  # does not have them, so a copy of ffi.c keeps its own (GNU inline
+  # assembly).  #line keeps the original name and line numbers.
+  set(_ffi_c "${FFI}/src/aarch64/ffi.c")
+  file(READ "${_ffi_c}" _t)
+  foreach(f "void extend_hfa_type" "void* compress_hfa_type")
+    string(FIND "${_t}" "#if defined(_MSC_VER)\n${f}" _i)
+    if(_i LESS 0)
+      message(FATAL_ERROR "libffi: '${f}' not found in aarch64/ffi.c")
+    endif()
+    string(REPLACE "#if defined(_MSC_VER)\n${f}" "#if 0\n${f}" _t "${_t}")
+  endforeach()
+  gs_write_if_changed("${CMAKE_CURRENT_BINARY_DIR}/libffi/aarch64/ffi.c"
+    "#include <basetsd.h>\ntypedef SSIZE_T ssize_t;\n#line 1 \"${_ffi_c}\"\n${_t}")
+  list(REMOVE_ITEM _ffi_src "${_ffi_c}")
+  list(APPEND _ffi_src "${CMAKE_CURRENT_BINARY_DIR}/libffi/aarch64/ffi.c")
+endif()
 if(GS_ARCH_X86 AND GS_MSVC)
   # x86 sysv.S is skipped under _MSC_VER: configure uses sysv_intel.S with
   # MASM there. clang assembles the GNU syntax file for COFF as for MinGW.
@@ -82,6 +102,17 @@ if(NOT WIN32)
     string(APPEND _cfg "#define HAVE_ALLOCA_H 1\n")
   endif()
   string(APPEND _cfg "#define HAVE_AS_CFI_PSEUDO_OP 1\n#define HAVE_MMAP 1\n#define HAVE_MMAP_ANON 1\n")
+  # Closures without memory that is writable and executable; configure turns
+  # it on for Linux on all of these architectures.
+  string(APPEND _cfg "#define FFI_EXEC_STATIC_TRAMP 1\n")
+  check_include_file(sys/memfd.h FFI_HAVE_SYS_MEMFD_H)
+  if(FFI_HAVE_SYS_MEMFD_H)
+    string(APPEND _cfg "#define HAVE_SYS_MEMFD_H 1\n")
+  endif()
+  check_function_exists(memfd_create FFI_HAVE_MEMFD_CREATE)
+  if(FFI_HAVE_MEMFD_CREATE)
+    string(APPEND _cfg "#define HAVE_MEMFD_CREATE 1\n")
+  endif()
 endif()
 # configure's test (.long foo-.) passes with clang's assembler on ELF and COFF.
 if(GS_ARCH_X86_64 OR GS_ARCH_X86)
@@ -131,7 +162,12 @@ target_compile_options(ffi PRIVATE "$<$<COMPILE_LANGUAGE:C>:-Wno-deprecated-decl
 gs_set_output_name(ffi ffi)
 
 # A shared gnustep-base carries libffi inside it; a static one needs the
-# archive next to it.
+# archive next to it, under a name that no other program's -lffi finds.
 if(GNUSTEP_LINKAGE STREQUAL "STATIC")
-  install(TARGETS ffi ARCHIVE DESTINATION "${GS_LIBDIR}")
+  if(GS_MSVC)
+    set(_n libgnustep-ffi.lib)
+  else()
+    set(_n libgnustep-ffi.a)
+  endif()
+  install(FILES "$<TARGET_FILE:ffi>" DESTINATION "${GS_LIBDIR}" RENAME ${_n})
 endif()

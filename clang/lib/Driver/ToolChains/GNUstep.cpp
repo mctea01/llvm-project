@@ -58,8 +58,9 @@ bool usesGNUstepRuntime(const ArgList &Args) {
 
 std::optional<gnustep::Sysroot>
 findFor(const ToolChain &TC, const ArgList &Args, types::ID Ty, bool Diagnose) {
-  // Build systems pass the flag to every compile; C sources need not warn.
+  // Build systems pass the flags to every compile; C sources need not warn.
   Args.ClaimAllArgs(options::OPT_no_gnustep_sysroot);
+  Args.ClaimAllArgs(options::OPT_static_libobjc);
   if (!types::isObjC(Ty) || !usesGNUstepRuntime(Args))
     return std::nullopt;
   std::optional<gnustep::Sysroot> S = gnustep::find(TC, Args);
@@ -294,6 +295,9 @@ replaceStaticExtraLibs(const ToolChain &TC, const gnustep::Sysroot &S,
   return Found;
 }
 
+// Every link gets the directory, for -lgnustep-base, -lobjc and so on.  The
+// libraries in it that are not GNUstep's own have a "gnustep-" prefix
+// (libgnustep-z.a), so that -lz of any program still finds the system's.
 void gnustep::addLibraryPathArgs(const ToolChain &TC, const ArgList &Args,
                                  ArgStringList &CmdArgs, LinkStyle Style) {
   std::optional<Sysroot> S = findForLink(TC, Args);
@@ -328,8 +332,13 @@ bool gnustep::addLinkArgs(const ToolChain &TC, const ArgList &Args,
   };
 
   const llvm::Triple &T = TC.getTriple();
+  // Windows programs load only the DLLs they import something from.  One that
+  // just sends messages to short string literals (tagged pointers) imports
+  // nothing from gnustep-base, which has their class, so import a function.
+  const char *Import = T.getArch() == llvm::Triple::x86 ? "_NSLog" : "NSLog";
   if (Style == LinkStyle::MSVC) {
     if (!S->Static) {
+      CmdArgs.push_back(Args.MakeArgString(Twine("-include:") + Import));
       CmdArgs.push_back(LibFile("gnustep-base.lib"));
       CmdArgs.push_back(LibFile("objc.lib"));
       return false;
@@ -343,11 +352,15 @@ bool gnustep::addLinkArgs(const ToolChain &TC, const ArgList &Args,
                                          LibFile("libgnustep-base.lib")));
     CmdArgs.push_back(
         Args.MakeArgString(Twine("-wholearchive:") + LibFile("libobjc.lib")));
-    CmdArgs.push_back(LibFile("libffi.lib"));
+    CmdArgs.push_back(LibFile("libgnustep-ffi.lib"));
     return false;
   }
 
   if (!S->Static) {
+    if (T.isOSWindows()) {
+      CmdArgs.push_back("-u");
+      CmdArgs.push_back(Import);
+    }
     CmdArgs.push_back("-lgnustep-base");
     CmdArgs.push_back("-lobjc");
     // On MinGW @catch uses the C++ personality and __cxa_* routines.
@@ -359,7 +372,7 @@ bool gnustep::addLinkArgs(const ToolChain &TC, const ArgList &Args,
   CmdArgs.push_back(LibFile("libgnustep-base.a"));
   CmdArgs.push_back(LibFile("libobjc.a"));
   CmdArgs.push_back("--no-whole-archive");
-  CmdArgs.push_back(LibFile("libffi.a"));
+  CmdArgs.push_back(LibFile("libgnustep-ffi.a"));
   if (T.isOSWindows()) {
     // gnustep-make's TARGET_SYSTEM_LIBS for mingw32.
     for (const char *L :

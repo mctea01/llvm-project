@@ -140,25 +140,27 @@ set(EXE "")
 if(CMAKE_HOST_WIN32)
   set(EXE ".exe")
 endif()
+# Paths come as the user's shell writes them: backslashes on Windows, and
+# relative ones start at the directory the script runs in.  GIT and NINJA can
+# also be names to look up on the PATH.
+foreach(v PREFIX WORK_DIR CLANG CLANGXX RC GIT NINJA)
+  if(${v})
+    file(TO_CMAKE_PATH "${${v}}" ${v})
+    if(NOT v MATCHES "^(GIT|NINJA)$" OR ${v} MATCHES "/")
+      get_filename_component(${v} "${${v}}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+    endif()
+  endif()
+endforeach()
 if(NOT CLANG)
   set(CLANG "${PREFIX}/bin/clang${EXE}")
 endif()
+get_filename_component(CLANG_DIR "${CLANG}" DIRECTORY)
 if(NOT CLANGXX)
-  get_filename_component(CLANG_DIR "${CLANG}" DIRECTORY)
   set(CLANGXX "${CLANG_DIR}/clang++${EXE}")
 endif()
-if(NOT RC)
-  get_filename_component(CLANG_DIR "${CLANG}" DIRECTORY)
-  if(EXISTS "${CLANG_DIR}/llvm-rc${EXE}")
-    set(RC "${CLANG_DIR}/llvm-rc${EXE}")
-  endif()
+if(NOT RC AND EXISTS "${CLANG_DIR}/llvm-rc${EXE}")
+  set(RC "${CLANG_DIR}/llvm-rc${EXE}")
 endif()
-file(TO_CMAKE_PATH "${WORK_DIR}" WORK_DIR)
-set(icu_arg "")
-if(DEFINED ICU)
-  set(icu_arg "-DGNUSTEP_ICU=${ICU}")
-endif()
-file(TO_CMAKE_PATH "${PREFIX}" PREFIX)
 
 function(gs_run)
   cmake_parse_arguments(R "" "WORKING_DIRECTORY;OUTPUT_VARIABLE" "COMMAND" ${ARGN})
@@ -299,11 +301,11 @@ function(gs_build_deps dir tc linkage crt msvc system curl)
     # the source's copy, the file the MSVC branch would copy.
     set(xslt_flags "")
     if(msvc)
-      set(xslt_flags "-DCMAKE_C_FLAGS=-I${WORK_DIR}/src/libxslt/libxslt")
+      set(xslt_flags "-DCMAKE_C_FLAGS=-I\"${WORK_DIR}/src/libxslt/libxslt\"")
     endif()
     gs_build_dep("${dir}" "${tc}" ${linkage} ${crt} libxslt "${WORK_DIR}/src/libxslt"
       -DLIBXSLT_WITH_PYTHON=OFF -DLIBXSLT_WITH_PROGRAMS=OFF
-      -DLIBXSLT_WITH_TESTS=OFF -DLIBXSLT_WITH_CRYPTO=OFF ${xslt_flags})
+      -DLIBXSLT_WITH_TESTS=OFF -DLIBXSLT_WITH_CRYPTO=OFF "${xslt_flags}")
   endif()
   if(curl)
     set(tls -DCURL_ENABLE_SSL=OFF)
@@ -343,10 +345,8 @@ foreach(target IN LISTS TARGETS)
     set(system Windows)
   elseif(triple MATCHES "linux")
     set(system Linux)
-  elseif(triple MATCHES "freebsd")
-    set(system FreeBSD)
   else()
-    message(FATAL_ERROR "${triple}: unsupported target.")
+    message(FATAL_ERROR "${triple}: unsupported target (Windows and Linux are supported).")
   endif()
   set(msvc OFF)
   if(triple MATCHES "-windows-msvc$")
@@ -370,24 +370,26 @@ foreach(target IN LISTS TARGETS)
     "endforeach()\n"
     "foreach(k EXE SHARED MODULE)\n"
     "  set(CMAKE_\${k}_LINKER_FLAGS_INIT -fuse-ld=lld)\n"
-    "endforeach()\n")
-  # zlib, libxml2, libcurl and libtiff add version resources on Windows.
-  # llvm-rc runs in windres mode under a name ending in "windres" and takes
-  # the target from the name's prefix, as MinGW's CMake rules and zlib's own
-  # rule call it.
-  if(system STREQUAL "Windows" AND (ZLIB OR LIBXML2 OR LIBCURL OR GUI))
+    "endforeach()\n"
+    # sysroot/msvc may have no debug CRT, which the checks use by default.
+    "set(CMAKE_TRY_COMPILE_CONFIGURATION Release)\n")
+  # CMake enables the RC language for every MSVC target and looks for rc or
+  # llvm-rc on the PATH only; zlib, libxml2, libcurl and libtiff add version
+  # resources on MinGW too.  llvm-rc runs in windres mode under a name ending
+  # in "windres" and takes the target from the name's prefix, as MinGW's CMake
+  # rules and zlib's own rule call it.
+  if(msvc OR (system STREQUAL "Windows" AND (ZLIB OR LIBXML2 OR LIBCURL OR GUI)))
     if(NOT RC)
-      message(FATAL_ERROR "${triple}: the optional libraries need llvm-rc for their resource files; pass -DRC=<path to llvm-rc>.")
+      message(FATAL_ERROR "${triple}: no llvm-rc next to ${CLANG}; pass -DRC=<path to llvm-rc>.")
     endif()
-    file(TO_CMAKE_PATH "${RC}" rc_path)
     if(msvc)
-      string(APPEND content "set(CMAKE_RC_COMPILER \"${rc_path}\")\n")
+      string(APPEND content "set(CMAKE_RC_COMPILER \"${RC}\")\n")
     else()
       set(windres "${WORK_DIR}/build/${triple}/bin/${triple}-windres${EXE}")
       # Made again on every run, so that it follows RC.
       file(MAKE_DIRECTORY "${WORK_DIR}/build/${triple}/bin")
       file(REMOVE "${windres}")
-      file(CREATE_LINK "${rc_path}" "${windres}" COPY_ON_ERROR SYMBOLIC)
+      file(CREATE_LINK "${RC}" "${windres}" COPY_ON_ERROR SYMBOLIC)
       string(APPEND content "set(CMAKE_RC_COMPILER \"${windres}\")\n")
     endif()
   endif()
@@ -422,6 +424,15 @@ foreach(target IN LISTS TARGETS)
   if(t_corebase AND triple MATCHES "-windows-gnu$")
     message(STATUS "${triple}: no gnustep-corebase for this target (no ICU)")
     set(t_corebase OFF)
+  endif()
+
+  # Always passed, so that a build tree does not keep the last run's value.
+  if(DEFINED ICU)
+    set(t_icu ${ICU})
+  elseif(system STREQUAL "Windows")
+    set(t_icu ON)
+  else()
+    set(t_icu OFF)
   endif()
 
   set(crts DLL)
@@ -480,7 +491,8 @@ foreach(target IN LISTS TARGETS)
         "-DGNUSTEP_LINKAGE=${linkage}"
         "-DGNUSTEP_CRT=${crt}"
         "-DGNUSTEP_INSTALL_HEADERS=${first}"
-        ${icu_arg} ${dep_args})
+        "-DGNUSTEP_ICU=${t_icu}"
+        ${dep_args})
       gs_run(COMMAND "${CMAKE_COMMAND}" --build "${bin}")
       gs_run(COMMAND "${CMAKE_COMMAND}" --install "${bin}")
       set(first OFF)
@@ -489,11 +501,19 @@ foreach(target IN LISTS TARGETS)
   endforeach()
 endforeach()
 
-# Record what the libraries were built from.
-set(manifest "")
+# Record what the libraries were built from.  Runs for other targets or with
+# other options add to the file; a source they share is listed as last built.
+set(sources_txt "${PREFIX}/sysroot/gnustep/share/GNUstep/sources.txt")
+set(lines "")
+if(EXISTS "${sources_txt}")
+  file(STRINGS "${sources_txt}" lines)
+endif()
 foreach(entry IN LISTS GS_SOURCES)
   string(REPLACE "|" " " line "${entry}")
-  string(APPEND manifest "${line}\n")
+  string(REGEX MATCH "^[^ ]+ " name "${line}")
+  list(FILTER lines EXCLUDE REGEX "^${name}")
+  list(APPEND lines "${line}")
 endforeach()
-file(WRITE "${PREFIX}/sysroot/gnustep/share/GNUstep/sources.txt" "${manifest}")
+list(JOIN lines "\n" manifest)
+file(WRITE "${sources_txt}" "${manifest}\n")
 message(STATUS "GNUstep sysroot installed in ${PREFIX}/sysroot/gnustep")

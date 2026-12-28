@@ -171,4 +171,3 @@ function(gs_cfg_write_config_h in out)
     text "${text}")
   gs_write_if_changed("${out}" "${text}")
 endfunction()
-

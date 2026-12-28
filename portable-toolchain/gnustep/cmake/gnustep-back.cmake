@@ -307,23 +307,6 @@ endif()
 # GS_TOOLDIR, which GNUstep.conf names as the system tools directory: gnustep-gui
 # starts gpbs, and NSDistributedNotificationCenter gdnc, from there.
 if(GNUSTEP_LINKAGE STREQUAL "SHARED")
-  file(RELATIVE_PATH _rp "/${GS_TOOLDIR}" "/${GS_LIBDIR}")
-  function(gs_tool name)
-    cmake_parse_arguments(T "" "" "SOURCES;INCLUDES;LIBS" ${ARGN})
-    add_executable(${name} ${T_SOURCES})
-    gs_objc_flags(${name} CLIENT)
-    # BEFORE: the tool's own config.h comes before gnustep-gui's.
-    target_include_directories(${name} BEFORE PRIVATE ${T_INCLUDES})
-    target_link_libraries(${name} PRIVATE ${T_LIBS} gnustep-base objc)
-    if(NOT WIN32)
-      set_target_properties(${name} PROPERTIES INSTALL_RPATH "$ORIGIN/${_rp}")
-    endif()
-    install(TARGETS ${name} RUNTIME DESTINATION "${GS_TOOLDIR}")
-  endfunction()
-
-  # base Tools/GNUmakefile and Makefile.preamble.
-  gs_tool(gdnc SOURCES "${GSB}/Tools/gdnc.m"
-    INCLUDES "${GSB_GEN}" "${GSB}/Tools" "${GSB}/Source")
   # gui Tools/GNUmakefile.
   gs_tool(make_services SOURCES "${GSG}/Tools/make_services.m")
   # back Tools/GNUmakefile, bundle mode: gpbs has its own copy of the window
@@ -338,9 +321,6 @@ if(GNUSTEP_LINKAGE STREQUAL "SHARED")
     list(APPEND _libs ${GSBK_LIBS})
   endif()
   gs_tool(gpbs SOURCES ${_src} INCLUDES "${GSBK_GEN}" "${GSBK}/Headers" LIBS ${_libs})
-  # The tools are GPL (gdnc version 2 or later, make_services and gpbs
-  # version 3 or later), unlike the libraries.
-  install(FILES "${GSB}/COPYING" DESTINATION share/GNUstep/licenses/gnustep-base)
-  install(FILES "${GSG}/COPYING" DESTINATION share/GNUstep/licenses/gnustep-gui)
+  # GPL version 3 or later, unlike the library.
   install(FILES "${GSBK}/COPYING" DESTINATION share/GNUstep/licenses/gnustep-back)
 endif()
