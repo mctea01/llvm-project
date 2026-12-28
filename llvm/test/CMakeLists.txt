@@ -127,6 +127,7 @@ set(LLVM_TEST_DEPENDS
   llvm-modextract
   llvm-msvc-shim
   llvm-nm
+  llvm-gmake
   llvm-nmake
   llvm-objcopy
   llvm-objdump

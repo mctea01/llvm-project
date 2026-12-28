@@ -1,0 +1,50 @@
+# The built-in utilities that gnustep-make, configure scripts and ordinary
+# makefiles use.
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh | FileCheck --match-full-lines --strict-whitespace %s
+
+#--- run.sh
+# A new directory, so that the test can run again.
+cd "$(mktemp -d ./run.XXXXXX)" || exit 1
+printf 'b 2\na 10\nc 1\n' > f
+sort -k2n f | sed -n -e '1s/ .*//p' -e '$s/^\(.\) \(.*\)/\2-\1/p'
+#      CHECK:c
+# CHECK-NEXT:10-a
+grep -c '^[ab]' f; grep -v a f | grep -q c && echo found; echo x.y | grep -F .y
+# CHECK-NEXT:2
+# CHECK-NEXT:found
+# CHECK-NEXT:x.y
+awk '{ s += $2; n[$1] = NR } END { printf "%d %.2f %s\n", s, s / 3, ("a" in n) }' f
+# CHECK-NEXT:13 4.33 1
+awk -F: -v p=2 'function twice(x) { return x x } { print twice($p), NF; gsub(/b/, "[&]"); print }' <<EOF
+a:b:c
+EOF
+# CHECK-NEXT:bb 3
+# CHECK-NEXT:a:[b]:c
+echo path/to/file.c | sed 's,.*/,,;s/\.c$/.o/;y/fo/FO/'
+# CHECK-NEXT:File.O
+mkdir -p src/sub && echo 1 > src/a && echo 2 > src/sub/b
+(cd src && tar cf - .) | (mkdir dst && cd dst && tar xf -)
+find dst -type f | sort
+# CHECK-NEXT:dst/a
+# CHECK-NEXT:dst/sub/b
+install -d inst/bin && install -c -m 644 f inst/bin && test -f inst/bin/f && echo installed
+# CHECK-NEXT:installed
+cp -r src copy && mv copy/a copy/z && ls copy
+# CHECK-NEXT:sub
+# CHECK-NEXT:z
+cmp -s f inst/bin/f && echo same; diff f src/a > /dev/null || echo different
+# CHECK-NEXT:same
+# CHECK-NEXT:different
+expr 3 + 4 \* 2; expr foo.bar : '\(.*\)\.bar'
+# CHECK-NEXT:11
+# CHECK-NEXT:foo
+basename /a/b.c .c; dirname /a/b.c; echo 'a b' | tr ' ' '\n' | wc -l | tr -d ' '
+# CHECK-NEXT:b
+# CHECK-NEXT:/a
+# CHECK-NEXT:2
+echo 'x  y' | cut -d' ' -f1,3; printf '%s\n' 1 2 3 4 | head -n 3 | tail -n 1; echo a b | xargs -n1 echo n
+# CHECK-NEXT:x y
+# CHECK-NEXT:3
+# CHECK-NEXT:n a
+# CHECK-NEXT:n b

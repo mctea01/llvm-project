@@ -1,0 +1,53 @@
+# Paths as cmd.exe, MSYS2 (Git Bash), Cygwin and WSL write them.
+# REQUIRES: system-windows
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake --applet cygpath -u %t > u.txt
+# RUN: llvm-gmake --applet sh run.sh | FileCheck %s
+
+#--- run.sh
+read u < u.txt
+llvm-gmake -C "$u" -f "$u/a.mk" "W=`cygpath -w "$u"`"
+
+#--- a.mk
+U := $(shell cygpath -u '$(W)')
+VPATH = $(U)/one:$(U)/two
+include $(U)/inc.mk
+all: path test tools args
+# Both spellings are one target; the directory of a rule is found by either.
+path: $(U)/x.o b.txt
+	@echo "same: $(notdir $^)"
+# CHECK: made {{.*}}/x.o
+# CHECK: same: x.o b.txt
+$(abspath $(U))/x.o:
+	@echo made $@ > $@; cat $(W)/x.o
+test:
+	@cd "$(U)" && test -d /cygdrive$(U) && test "$$PWD" = "$(CURDIR)" && echo cd
+	@cp $(firstword $(wildcard /c/Windows/System32/where.exe) $(U)/a.mk) p.exe; test -f p && echo exe
+	@test -c /dev/null && cat /dev/null && cp /dev/null e && test ! -s e && echo null
+	@test -d /tmp && cd /tmp && echo tmp
+# CHECK: cd
+# CHECK: exe
+# CHECK: null
+# CHECK: tmp
+tools:
+	@uname -s
+	@cygpath -m /c/a; cygpath -w /c/a/b; cygpath -u 'C:\a\b'; cygpath -wp /c/a:/c/b; cygpath -up 'C:\a;C:\b'
+	@PATH='C:\a;C:/b:/c/d'; echo $$PATH
+# CHECK: MINGW{{32|64}}_NT-
+# CHECK-NEXT: C:/a
+# CHECK-NEXT: C:\a\b
+# CHECK-NEXT: /c/a/b
+# CHECK-NEXT: C:\a;C:\b
+# CHECK-NEXT: /c/a:/c/b
+# CHECK-NEXT: /c/a:/c/b:/c/d
+# Native programs get native paths, and nothing else is touched.
+args:
+	@V=/c/Windows:/c/Windows cmd //c 'echo %V%'
+	@cmd /c echo /c/Windows -I/c/Windows --p=/c/Windows -Wl,-L,/c/Windows /dev/null /c '/c/{x}' -Ia/c/Windows
+# CHECK-NEXT: C:/Windows;C:/Windows
+# CHECK-NEXT: C:/Windows -IC:/Windows --p=C:/Windows -Wl,-L,C:/Windows NUL /c /c/{x} -Ia/c/Windows
+
+#--- inc.mk
+# included
+
+#--- two/b.txt

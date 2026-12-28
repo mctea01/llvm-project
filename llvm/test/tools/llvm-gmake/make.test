@@ -1,0 +1,121 @@
+# Makefile language: variables, functions, conditionals, rules.
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake -f vars.mk | FileCheck --check-prefix=VARS --match-full-lines %s
+# RUN: llvm-gmake -f rules.mk | FileCheck --check-prefix=RULES --match-full-lines %s
+# RUN: llvm-gmake -f rules.mk | FileCheck --check-prefix=AGAIN --match-full-lines %s
+# RUN: not llvm-gmake -f fail.mk 2>&1 | FileCheck --check-prefix=FAIL %s
+# RUN: not llvm-gmake -k -f fail.mk 2>&1 | FileCheck --check-prefix=KEEP %s
+# RUN: llvm-gmake -f sub.mk A='x y' | FileCheck --check-prefix=SUB %s
+# RUN: llvm-gmake -f remake.mk | FileCheck --check-prefix=REMAKE --match-full-lines %s
+
+#--- vars.mk
+SRCS = main.m sub/util.m gen.c
+OBJS := $(SRCS:%.m=obj/%.o)
+define pair
+$(1)-$(2)
+endef
+rec = $(if $(1),[$(firstword $(1))]$(call rec,$(wordlist 2,99,$(1))))
+late = $(now)
+now = later
+$(foreach v,one two,$(eval val_$(v) = $(v)!))
+empty :=
+space := $(empty) $(empty)
+ifeq ($(words $(SRCS)),3)
+  count = three
+else ifeq (1,2)
+  count = wrong
+else
+  count = other
+endif
+ifneq (,$(findstring util,$(SRCS)))
+  has = util
+endif
+ifdef undefined_name
+  has += never
+endif
+CFLAGS += -O2
+CFLAGS += -g
+long = a \
+       b   \
+  c
+.PHONY: all
+all: tgt := $(late)
+all:
+	@echo '$(OBJS)'
+	@echo '$(call pair,a,b) $(call rec,x y z)'
+	@echo '$(val_one) $(val_two) $(count) $(has)'
+	@echo '$(filter %.m,$(SRCS)) / $(filter-out %.m,$(SRCS)) / $(notdir $(SRCS))'
+	@echo '$(dir $(SRCS)) / $(basename $(SRCS)) / $(suffix $(SRCS))'
+	@echo '$(sort b a c a) $(strip  a   b ) $(subst $(space),:,a b c) $(word 2,a b c)'
+	@echo '$(addprefix -I,a b) $(addsuffix .h,a b) $(join a b,1 2) $(patsubst %a,%b,xa ya z)'
+	@echo '$(CFLAGS) | $(long) | $(tgt)'
+	@echo '$(shell echo from; echo shell) $(origin late) $(flavor OBJS) $(value late)'
+	@echo '$(or ,b) $(and a,b) $(lastword a b c) $(@) $$HOME'
+
+# VARS: obj/main.o obj/sub/util.o gen.c
+# VARS-NEXT: a-b [x][y][z]
+# VARS-NEXT: one! two! three util
+# VARS-NEXT: main.m sub/util.m / gen.c / main.m util.m gen.c
+# VARS-NEXT: ./ sub/ ./ / main sub/util gen / .m .m .c
+# VARS-NEXT: a b c a b a:b:c b
+# VARS-NEXT: -Ia -Ib a.h b.h a1 b2 xb yb z
+# VARS-NEXT: -O2 -g | a b c | later
+# VARS-NEXT: from shell file simple $(now)
+# VARS-NEXT: b b c all $HOME
+
+#--- rules.mk
+all: out/a.o out/b.o prog dc
+	@echo done
+out/%.o: %.src | out
+	@echo compile $< to $@ stem $*; cp $< $@
+out:
+	@mkdir $@
+prog: out/a.o out/b.o out/a.o
+	@echo link $^ all $+ newer $?; cat $^ > $@
+st1 st2: st%: a.src
+	@echo static $@ $*
+dc:: st1
+	@echo dc one
+dc:: st2
+	@echo dc two
+
+# RULES:      compile a.src to out/a.o stem a
+# RULES-NEXT: compile b.src to out/b.o stem b
+# RULES-NEXT: link out/a.o out/b.o all out/a.o out/b.o out/a.o newer out/a.o out/b.o
+# RULES-NEXT: static st1 1
+# RULES-NEXT: dc one
+# RULES-NEXT: static st2 2
+# RULES-NEXT: dc two
+# RULES-NEXT: done
+# AGAIN-NOT:  {{compile|link}}
+# AGAIN:      done
+
+#--- a.src
+a
+#--- b.src
+b
+
+#--- fail.mk
+all: one two
+one: ; @exit 3
+two: ; @echo second
+# FAIL: *** [fail.mk:2: one] Error 3
+# FAIL-NOT: second
+# KEEP-DAG: *** [fail.mk:2: one] Error 3
+# KEEP-DAG: second
+
+#--- sub.mk
+export V = exported
+all:
+	@$(MAKE) --no-print-directory -f sub.mk inner
+inner:
+	@echo "$(A)|$$V|$(MAKELEVEL)|$(origin A)"
+# SUB: x y|exported|1|command line
+
+#--- remake.mk
+include made.inc
+all: ; @echo $(MADE)
+made.inc: remake.mk
+	@echo making; echo MADE = yes > $@
+# REMAKE: making
+# REMAKE: yes

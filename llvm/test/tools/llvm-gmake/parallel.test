@@ -1,0 +1,22 @@
+# -j runs independent targets at the same time, and sub-makes share the jobs.
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake -j4 -f wait.mk | FileCheck %s
+# RUN: llvm-gmake -j3 -f many.mk | FileCheck --check-prefix=MANY %s
+
+#--- wait.mk
+# "one" ends only after "two" has started.
+F := $(shell mktemp -u started.XXXXXX)
+all: one two
+one:
+	@i=0; while [ ! -f $(F) ] && [ $$i -lt 200 ]; do sleep 0.05; i=$$((i+1)); done; \
+	  test -f $(F) && echo together
+two:
+	@touch $(F)
+# CHECK: together
+
+#--- many.mk
+all: ; @$(MAKE) --no-print-directory -f many.mk sub
+sub: $(foreach i,1 2 3 4 5 6 7 8 9,t$(i)) ; @echo sum `cat t? | wc -l`
+t%: ; @echo $* > $@
+# MANY-NOT: warning
+# MANY: sum 9

@@ -1,0 +1,67 @@
+# The built-in POSIX shell: recipes need no sh on the PATH.
+# RUN: split-file %s %t && cd %t
+# RUN: not llvm-gmake --applet sh script.sh one 'two words' | FileCheck --match-full-lines --strict-whitespace %s
+# RUN: llvm-gmake -f recipe.mk | FileCheck --check-prefix=RECIPE --match-full-lines %s
+# RUN: not llvm-gmake --applet sh -c 'echo a; if then' 2>&1 | FileCheck --check-prefix=SYNTAX %s
+
+#--- script.sh
+#!/bin/sh
+echo "$# $1 $2"
+#      CHECK:2 one two words
+x=abc.tar.gz
+echo "${x%.*} ${x%%.*} ${x#*.} ${x##*.} ${#x} ${y:-def} ${y:=set} $y"
+# CHECK-NEXT:abc.tar abc tar.gz gz 10 def set set
+w=全形Ａ; case $w in 全形?) echo "${#w} ${w%?} ${w#[全]}";; esac
+# CHECK-NEXT:3 全形 形Ａ
+case Ａ in [A-Z]) echo ascii;; *) echo wide;; esac
+# CHECK-NEXT:wide
+f() { local_=$1; shift; for a; do printf '<%s>' "$a"; done; echo; return 4; }
+f a "b c" d || echo "status $?"
+# CHECK-NEXT:<b c><d>
+# CHECK-NEXT:status 4
+i=0; while [ $i -lt 3 ]; do i=$((i + 1)); [ $i = 2 ] && continue; echo "i$i"; done
+# CHECK-NEXT:i1
+# CHECK-NEXT:i3
+case foo.m in *.c|*.h) echo c;; *.m) echo objc;; esac
+# CHECK-NEXT:objc
+v=`echo "a  b" | sed 's/a/x/'`; echo $v "$v"
+# CHECK-NEXT:x b x  b
+(cd / && x=changed); echo $x
+# CHECK-NEXT:abc.tar.gz
+cat <<EOF | tr a-z A-Z
+here $x $((2 * 3))
+EOF
+# CHECK-NEXT:HERE ABC.TAR.GZ 6
+cat <<'EOF'
+quoted $x
+EOF
+# CHECK-NEXT:quoted $x
+{ echo out; echo err >&2; } 2>/dev/null
+# CHECK-NEXT:out
+set -- p q r; echo $# "$*" "$@"
+# CHECK-NEXT:3 p q r p q r
+false; echo $?; ! false; echo $?
+# CHECK-NEXT:1
+# CHECK-NEXT:0
+false; v=1; echo $? $LINENO
+# CHECK-NEXT:0 39
+trap 'echo bye $?; exit' 0
+exit 5
+# CHECK-NEXT:bye 5
+
+# SYNTAX: syntax error
+
+#--- recipe.mk
+all:
+	@for f in a b; do \
+	  if [ "$$f" = b ]; then echo "last $$f"; fi; \
+	done
+	@mkdir -p d/e && cd d && echo "in d: `ls`"
+	@test -f none || echo missing; (exit 0) && echo ok
+	@{ echo err > /dev/stderr; echo tee | tee /dev/fd/2 > /dev/null; } 2> e.txt; cat e.txt
+# RECIPE:      last b
+# RECIPE-NEXT: in d: e
+# RECIPE-NEXT: missing
+# RECIPE-NEXT: ok
+# RECIPE-NEXT: err
+# RECIPE-NEXT: tee

@@ -298,6 +298,7 @@ tools.extend(
         "llvm-msvc-shim",
         "llvm-nasm",
         "llvm-ndisasm",
+        "llvm-gmake",
         "llvm-nmake",
         "llvm-objdump",
         "llvm-otool",
