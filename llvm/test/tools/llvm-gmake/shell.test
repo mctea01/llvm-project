@@ -45,6 +45,14 @@ false; echo $?; ! false; echo $?
 # CHECK-NEXT:0
 false; v=1; echo $? $LINENO
 # CHECK-NEXT:0 39
+x=outer; y=k; unset z; g() { echo "$x $y"; }
+f() { local x=inner y z=1; y=2; g; return 3; }; f; echo "$? $x $y ${z-unset}"
+# CHECK-NEXT:inner 2
+# CHECK-NEXT:3 outer k unset
+umask 027; umask; (umask u=rwx,go=; umask); umask -S
+# CHECK-NEXT:0027
+# CHECK-NEXT:0077
+# CHECK-NEXT:u=rwx,g=rx,o=
 trap 'echo bye $?; exit' 0
 exit 5
 # CHECK-NEXT:bye 5

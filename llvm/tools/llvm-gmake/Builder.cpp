@@ -651,14 +651,15 @@ bool Make::update(Target &T, Target *Parent) {
       finishTarget(T, true, false);
       return true;
     }
-    if (RemakingMakefiles) {
+    std::string M = "No rule to make target '" + T.Name + "'";
+    if (Parent)
+      M += ", needed by '" + Parent->Name + "'";
+    if (RemakingMakefiles) { // reported if the makefile is required
+      NoRule[T.Name] = M;
       finishTarget(T, false, false);
       return true;
     }
     outs().flush();
-    std::string M = "No rule to make target '" + T.Name + "'";
-    if (Parent)
-      M += ", needed by '" + Parent->Name + "'";
     errs() << Program << ": *** " << M << "."
            << (Opts.KeepGoing ? "" : "  Stop.") << "\n";
     finishTarget(T, false, false);
@@ -1173,6 +1174,23 @@ int Make::runGoals(const Strings &Goals, bool Quiet) {
   return AnyFailed ? 2 : 0;
 }
 
+/// The missing file for which T failed, if that was the reason.
+std::string Make::whyNoRule(Target &T, std::set<std::string> &Seen) {
+  if (!T.Failed || !Seen.insert(T.Name).second)
+    return "";
+  auto It = NoRule.find(T.Name);
+  if (It != NoRule.end())
+    return It->second;
+  for (const RuleInst &R : T.Rules)
+    for (const Dep &D : R.Deps)
+      if (Target *DT = findTarget(D.Name)) {
+        std::string W = whyNoRule(*DT, Seen);
+        if (!W.empty())
+          return W;
+      }
+  return "";
+}
+
 bool Make::remakeMakefiles() {
   Server = std::make_unique<JobServer>(Opts.Jobs, Opts.JobserverAuth);
   if (Opts.PrintDir == 1) {
@@ -1182,11 +1200,14 @@ bool Make::remakeMakefiles() {
   RemakingMakefiles = true;
   Strings Goals;
   std::map<std::string, std::pair<bool, sys::TimePoint<>>> Old;
+  std::set<std::string> Needed;
   auto Consider = [&](const std::string &F) {
     Strings N = splitNames(F, false);
     if (N.empty())
       return;
     Target &T = target(N[0]);
+    if (Required.count(F))
+      Needed.insert(T.Name);
     if (T.Phony || Old.count(T.Name))
       return;
     // Double-colon rules without prerequisites would loop.
@@ -1223,6 +1244,23 @@ bool Make::remakeMakefiles() {
       Target &T = target(G);
       T.TimeKnown = false;
       stat(T);
+      // Going on would use what may be out of date.  MissingIncludes has the
+      // makefiles that do not exist.
+      if (T.Failed && T.Exists && Needed.count(G)) {
+        MakefileFailed = true;
+        outs().flush();
+        std::set<std::string> Seen;
+        std::string Why = whyNoRule(T, Seen);
+        if (!Why.empty())
+          errs() << Program << ": *** " << Why << (KG ? "." : ".  Stop.")
+                 << "\n";
+        if (!KG) {
+          errs().flush();
+          std::_Exit(2);
+        }
+        errs() << Program << ": Failed to remake makefile '" << G << "'.\n";
+        continue;
+      }
       auto &O = Old[G];
       Changed |= T.Exists != O.first || (T.Exists && T.Time != O.second);
     }
@@ -1269,6 +1307,8 @@ int Make::build() {
       outs() << G.first() << (G.second.Recursive ? " = " : " := ")
              << G.second.Value << "\n";
   int RC = runGoals(Goals, false);
+  if (MakefileFailed)
+    RC = 2;
   if (!RC && NeedsUpdate)
     RC = 1;
   // Intermediate files go away again.

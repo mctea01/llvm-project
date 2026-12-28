@@ -850,7 +850,8 @@ int Sed::run(const Strings &Files, bool Quiet, bool InPlace, StringRef Suffix) {
   for (Group &G : Groups) {
     std::string Err;
     std::string Tmp = S.path(G.File) + ".sed-tmp";
-    FileRef OutF = InPlace ? openFile(Tmp, OpenMode::Write, &Err) : fdOf(S, 1);
+    FileRef OutF =
+        InPlace ? openFile(Tmp, OpenMode::Write, &Err, S.Umask) : fdOf(S, 1);
     if (InPlace && !OutF)
       return S.fail("sed", "couldn't open temporary file: " + Err, 4);
     {
@@ -1644,8 +1645,9 @@ static int doSort(ShellState &S, const Strings &Args) {
                             }),
                 Store.end());
   std::string Err;
-  Writer W(O.has('o') ? openFile(S.path(O.value('o')), OpenMode::Write, &Err)
-                      : fdOf(S, 1));
+  Writer W(O.has('o')
+               ? openFile(S.path(O.value('o')), OpenMode::Write, &Err, S.Umask)
+               : fdOf(S, 1));
   if (!W.F)
     return S.fail("sort", "open failed: " + O.value('o').str() + ": " + Err, 2);
   for (const std::string &L : Store) {
@@ -1663,7 +1665,7 @@ static int doUniq(ShellState &S, const Strings &Args) {
   if (!slurp(S, O.Rest.empty() ? "-" : O.Rest[0], T, &Err))
     return S.fail("uniq", O.Rest[0] + ": " + Err);
   Writer W(O.Rest.size() > 1
-               ? openFile(S.path(O.Rest[1]), OpenMode::Write, &Err)
+               ? openFile(S.path(O.Rest[1]), OpenMode::Write, &Err, S.Umask)
                : fdOf(S, 1));
   auto L = splitLines(T);
   for (size_t I = 0; I < L.size();) {

@@ -186,7 +186,8 @@ static std::error_code removeTree(const std::string &P) {
   return removeFile(P);
 }
 
-static bool parseMode(StringRef M, unsigned Old, bool Dir, unsigned &Mode) {
+bool parseMode(StringRef M, unsigned Old, bool Dir, unsigned &Mode,
+               unsigned Umask) {
   if (!M.getAsInteger(8, Mode))
     return true;
   Mode = Old;
@@ -202,7 +203,7 @@ static bool parseMode(StringRef M, unsigned Old, bool Dir, unsigned &Mode) {
       C = C.drop_front();
     }
     if (!Who)
-      Who = 0777 & ~currentUmask();
+      Who = 0777 & ~Umask;
     if (C.empty())
       return false;
     while (!C.empty()) {
@@ -277,7 +278,7 @@ static bool copyOne(ShellState &S, StringRef Name, const std::string &From,
   if (St.type() == fs::file_type::directory_file) {
     if (!F.Recursive)
       return Fail("-r not specified; omitting directory '" + From + "'");
-    if (std::error_code EC = fs::create_directories(B, true, fs::all_all))
+    if (std::error_code EC = makeDirectory(B, true, S.Umask))
       return Fail("cannot create directory '" + To + "': " + EC.message());
     std::error_code EC;
     bool Ok = true;
@@ -300,13 +301,17 @@ static bool copyOne(ShellState &S, StringRef Name, const std::string &From,
     if (F.Force)
       removeFile(B);
   }
+#ifndef _WIN32
+  // Nobody may read it before it has its permissions.
+  if (!exists(B))
+    openFile(B, OpenMode::Write, nullptr, 077);
+#endif
   if (std::error_code EC = fs::copy_file(A, B))
     return Fail("cannot create regular file '" + To + "': " + EC.message());
-  // copy_file() creates with the default permissions.
+#ifndef _WIN32
   unsigned Mode = St.permissions() & 07777;
   if (!F.Preserve)
-    Mode &= ~currentUmask();
-#ifndef _WIN32
+    Mode &= ~S.Umask;
   fs::setPermissions(B, static_cast<fs::perms>(Mode));
 #endif
   if (F.Preserve)
@@ -351,16 +356,14 @@ static int doMkdir(ShellState &S, const Strings &Args) {
   int RC = 0;
   for (const std::string &D : O.Rest) {
     std::string P = S.path(D);
-    std::error_code EC = O.has('p')
-                             ? fs::create_directories(P, true, fs::all_all)
-                             : fs::create_directory(P, false, fs::all_all);
+    std::error_code EC = makeDirectory(P, O.has('p'), S.Umask);
     if (EC) {
       RC = S.fail("mkdir",
                   "cannot create directory '" + D + "': " + EC.message());
       continue;
     }
     unsigned Mode;
-    if (O.has('m') && parseMode(O.value('m'), 0777, true, Mode))
+    if (O.has('m') && parseMode(O.value('m'), 0777, true, Mode, S.Umask))
       fs::setPermissions(P, static_cast<fs::perms>(Mode));
   }
   return RC;
@@ -610,7 +613,7 @@ static int doTouch(ShellState &S, const Strings &Args) {
       if (O.has('c'))
         continue;
       std::string Err;
-      if (!openFile(P, OpenMode::Append, &Err)) {
+      if (!openFile(P, OpenMode::Append, &Err, S.Umask)) {
         RC = S.fail("touch", "cannot touch '" + F + "': " + Err);
         continue;
       }
@@ -646,7 +649,7 @@ static int doChmod(ShellState &S, const Strings &Args) {
       return;
     }
     unsigned Mode;
-    if (!parseMode(M, modeOf(P), isDir(P), Mode)) {
+    if (!parseMode(M, modeOf(P), isDir(P), Mode, S.Umask)) {
       RC = S.fail("chmod", "invalid mode: '" + M.str() + "'");
       return;
     }
@@ -674,7 +677,7 @@ static int doChown(ShellState &S, const Strings &Args) {
     return S.fail(Args[0], "not found", 127);
   FileRef FDs[3] = {S.FDs[0], S.FDs[1], S.FDs[2]};
   std::string Err;
-  return runProcess(P, Args, S.envStrings(), S.Cwd, FDs, &Err);
+  return runProcess(P, Args, S.envStrings(), S.Cwd, FDs, &Err, S.Umask);
 #endif
 }
 
@@ -691,13 +694,12 @@ static int doInstall(ShellState &S, const Strings &Args) {
                 {"no-target-directory", 'T'}}))
     return 1;
   unsigned Mode = 0755;
-  if (O.has('m') && !parseMode(O.value('m'), 0, false, Mode))
+  if (O.has('m') && !parseMode(O.value('m'), 0, false, Mode, S.Umask))
     return S.fail("install", "invalid mode '" + O.value('m').str() + "'");
   int RC = 0;
   if (O.has('d')) {
     for (const std::string &D : O.Rest) {
-      if (std::error_code EC =
-              fs::create_directories(S.path(D), true, fs::all_all))
+      if (std::error_code EC = makeDirectory(S.path(D), true, S.Umask))
         RC = S.fail("install",
                     "cannot create directory '" + D + "': " + EC.message());
       else
@@ -709,7 +711,7 @@ static int doInstall(ShellState &S, const Strings &Args) {
     std::string T = O.has('t') ? O.value('t').str()
                                : sys::path::parent_path(O.Rest.back()).str();
     if (!T.empty())
-      fs::create_directories(S.path(T), true, fs::all_all);
+      makeDirectory(S.path(T), true, S.Umask);
   }
   std::string To;
   bool Into;
@@ -1109,7 +1111,7 @@ static int doMktemp(ShellState &S, const Strings &Args) {
   if (O.has('d')) {
     for (int Try = 0; Try < 100; ++Try) {
       fs::createUniquePath(S.path(Model), R, false);
-      if (!fs::create_directory(R, false)) {
+      if (!fs::create_directory(R, false, fs::owner_all)) {
         S.out((R + "\n").str());
         return 0;
       }
@@ -1117,7 +1119,8 @@ static int doMktemp(ShellState &S, const Strings &Args) {
     return S.fail("mktemp", "cannot create a directory");
   }
   int FD;
-  if (std::error_code EC = fs::createUniqueFile(S.path(Model), FD, R))
+  if (std::error_code EC = fs::createUniqueFile(
+          S.path(Model), FD, R, fs::OF_None, fs::owner_read | fs::owner_write))
     return S.fail("mktemp", EC.message());
   sys::Process::SafelyCloseFileDescriptor(FD);
   std::string Out(R);
@@ -1650,8 +1653,29 @@ struct Tar {
     }
     return true;
   }
+
+  struct PendingLink {
+    std::string Path, To;
+    bool Hard;
+  };
+  int makeLink(const PendingLink &L) {
+    std::error_code EC;
+    if (L.Hard)
+      EC = fs::create_hard_link(L.To, L.Path);
+#ifndef _WIN32
+    else
+      EC = fs::create_link(L.To, L.Path);
+#endif
+    if (!EC)
+      return 0;
+    return S.fail("tar",
+                  L.Path + ": Cannot link to " + L.To + ": " + EC.message(), 2);
+  }
   int extract(const std::string &Dir, const Strings &Only, bool List) {
     char H[512];
+    // Links that may lead out of the directory are made when all else is done,
+    // so that no member goes through them.
+    SmallVector<PendingLink, 0> Links;
     std::string LongName;
     int RC = 0;
     while (get(H, 512)) {
@@ -1702,23 +1726,41 @@ struct Tar {
           Want = false;
         } else {
           P = joinPath(Dir, C);
-          if (Type == '5') {
-            fs::create_directories(P, true, fs::all_all);
+          bool Through = false;
+          llvm::erase_if(Links, [&](const PendingLink &L) {
+            Through |= StringRef(P).starts_with(L.Path + "/");
+            return L.Path == P; // replaced by this member
+          });
+          std::string To = cleanPath(StringRef(Link).ltrim('/'));
+          bool Leaves = To == ".." || StringRef(To).starts_with("../");
+          if (Through) {
+            RC = S.fail("tar", Name + ": Cannot open: Not a directory", 2);
+          } else if (Type == '5') {
+            if (std::error_code EC = makeDirectory(P, true, S.Umask))
+              RC = S.fail("tar", Name + ": Cannot mkdir: " + EC.message(), 2);
+          } else if (Type == '1' && !Absolute && Leaves) {
+            RC = S.fail("tar", Name + ": Link leaves the directory", 2);
           } else {
-            fs::create_directories(sys::path::parent_path(P), true,
-                                   fs::all_all);
+            makeDirectory(sys::path::parent_path(P).str(), true, S.Umask);
             if (exists(P))
               removeFile(P);
             if (Type == '2') {
-#ifndef _WIN32
-              if (fs::create_link(Link, P))
-                RC = S.fail("tar", Name + ": Cannot create symlink", 2);
-#endif
+              bool Safe =
+                  Absolute || !(isAbsolute(Link) ||
+                                is_contained(llvm::split(Link, '/'), ".."));
+              Links.push_back({P, Link, false});
+              if (Safe)
+                RC = std::max(RC, makeLink(Links.pop_back_val()));
             } else if (Type == '1') {
-              fs::create_hard_link(joinPath(Dir, Link), P);
+              Links.push_back({P, joinPath(Dir, Absolute ? Link : To), true});
+              bool Later = llvm::any_of(Links, [&](const PendingLink &L) {
+                return L.Path == Links.back().To;
+              });
+              if (!Later)
+                RC = std::max(RC, makeLink(Links.pop_back_val()));
             } else {
               std::string Err;
-              Out = openFile(P, OpenMode::Write, &Err);
+              Out = openFile(P, OpenMode::Write, &Err, S.Umask);
               if (!Out)
                 RC = S.fail("tar", Name + ": Cannot open: " + Err, 2);
             }
@@ -1740,11 +1782,13 @@ struct Tar {
       if (Out) {
         Out.reset();
         fs::setPermissions(
-            P, static_cast<fs::perms>(Oct(100, 8) & 0777 & ~currentUmask()));
+            P, static_cast<fs::perms>(Oct(100, 8) & 0777 & ~S.Umask));
         auto T = sys::toTimePoint(std::time_t(Oct(136, 12)));
         setTimes(P, T, T);
       }
     }
+    for (const PendingLink &L : Links)
+      RC = std::max(RC, makeLink(L));
     // Take the padding, so that the writer does not see a closed pipe.
     while (readFD(F->fd(), H, sizeof(H)) > 0)
       ;
@@ -1850,9 +1894,10 @@ static int doTar(ShellState &S, const Strings &Args) {
     if (Mode == 'c') {
       if (!T.F) {
         std::string Err;
-        T.F = Compressed    ? nullptr
-              : File == "-" ? S.FDs[1]
-                            : openFile(S.path(File), OpenMode::Write, &Err);
+        T.F = Compressed ? nullptr
+              : File == "-"
+                  ? S.FDs[1]
+                  : openFile(S.path(File), OpenMode::Write, &Err, S.Umask);
       }
       if (T.F)
         T.addFile(Dir, A.str());
@@ -1867,7 +1912,7 @@ static int doTar(ShellState &S, const Strings &Args) {
       return S.fail("tar", "compressed archives need tar on the PATH", 2);
     FileRef FDs[3] = {S.FDs[0], S.FDs[1], S.FDs[2]};
     std::string Err;
-    return runProcess(P, Args, S.envStrings(), S.Cwd, FDs, &Err);
+    return runProcess(P, Args, S.envStrings(), S.Cwd, FDs, &Err, S.Umask);
   }
   if (!Mode)
     return S.fail("tar", "You must specify one of the -c, -x or -t options", 2);
@@ -2223,7 +2268,7 @@ static int doGzip(ShellState &S, const Strings &Args) {
       RC = S.fail("gzip", F + ".gz already exists");
       continue;
     }
-    FileRef W = openFile(To, OpenMode::Write, &Err);
+    FileRef W = openFile(To, OpenMode::Write, &Err, S.Umask);
     if (!W || !writeFD(W->fd(), Out)) {
       RC = S.fail("gzip", F + ".gz: " + Err);
       continue;

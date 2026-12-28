@@ -59,7 +59,8 @@ File::~File() {
     ::_close(FD);
 }
 
-FileRef openFile(const std::string &Path, OpenMode M, std::string *Err) {
+FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
+                 unsigned Umask) {
   DWORD Access = GENERIC_READ, Create = OPEN_EXISTING;
   int Flags = _O_BINARY | _O_NOINHERIT;
   switch (M) {
@@ -185,7 +186,8 @@ File::~File() {
     ::close(FD);
 }
 
-FileRef openFile(const std::string &Path, OpenMode M, std::string *Err) {
+FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
+                 unsigned Umask) {
   int Flags = O_CLOEXEC;
   switch (M) {
   case OpenMode::Read:
@@ -201,7 +203,16 @@ FileRef openFile(const std::string &Path, OpenMode M, std::string *Err) {
     Flags |= O_RDWR | O_CREAT;
     break;
   }
-  int FD = ::open(Path.c_str(), Flags, 0666);
+  int FD = -1;
+  // The kernel applies the umask of the process.  Where that takes more than
+  // Umask does, the file gets the rest once it is known to be new.
+  if ((Flags & O_CREAT) && (currentUmask() & ~Umask)) {
+    FD = ::open(Path.c_str(), Flags | O_EXCL, 0666 & ~Umask);
+    if (FD >= 0)
+      ::fchmod(FD, 0666 & ~Umask);
+  }
+  if (FD < 0)
+    FD = ::open(Path.c_str(), Flags, 0666 & ~Umask);
   if (FD < 0) {
     if (Err)
       *Err = std::strerror(errno);
@@ -674,8 +685,33 @@ unsigned currentUmask() {
 #ifdef _WIN32
   return 022;
 #else
-  return sys::fs::getUmask();
+  // Asking sets it for a moment, so main() asks before there are threads.
+  static const unsigned Mask = sys::fs::getUmask();
+  return Mask;
 #endif
+}
+
+std::error_code makeDirectory(const std::string &Path, bool Parents,
+                              unsigned Umask) {
+  if (Parents) {
+    if (sys::fs::is_directory(Path))
+      return std::error_code();
+    std::string Up = sys::path::parent_path(Path).str();
+    // Those above must let the next one be made.
+    if (!Up.empty() && Up != Path)
+      if (std::error_code EC = makeDirectory(Up, true, Umask & ~0300))
+        return EC;
+  }
+  auto Mode = static_cast<sys::fs::perms>(0777 & ~Umask);
+  if (std::error_code EC = sys::fs::create_directory(Path, false, Mode)) {
+    // Another job may have made it meanwhile.
+    if (Parents && sys::fs::is_directory(Path))
+      return std::error_code();
+    return EC;
+  }
+  if (currentUmask() & ~Umask)
+    return sys::fs::setPermissions(Path, Mode);
+  return std::error_code();
 }
 
 //===----------------------------------------------------------------------===//
@@ -699,7 +735,7 @@ Strings environment() {
 
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
-               const FileRef (&FDs)[3], std::string *Err) {
+               const FileRef (&FDs)[3], std::string *Err, unsigned Umask) {
   // The program is found through its full path; the command line keeps
   // argv[0].  Batch files run in cmd.exe.
   std::string Native = Program;
@@ -890,7 +926,7 @@ SmallVector<StringRef, 0> splitPathList(StringRef V) {
 
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
-               const FileRef (&FDs)[3], std::string *Err) {
+               const FileRef (&FDs)[3], std::string *Err, unsigned Umask) {
   std::vector<char *> Argv, Envp;
   for (const std::string &A : Args)
     Argv.push_back(const_cast<char *>(A.c_str()));
@@ -912,6 +948,7 @@ int runProcess(const std::string &Program, const Strings &Args,
   if (PID == 0) {
     // Only async-signal-safe calls here: other threads were running.
     ::signal(SIGPIPE, SIG_DFL);
+    ::umask(Umask);
     int T[3];
     for (int I = 0; I < 3; ++I)
       T[I] = Src[I] < 0 ? -1 : ::fcntl(Src[I], F_DUPFD_CLOEXEC, 10);

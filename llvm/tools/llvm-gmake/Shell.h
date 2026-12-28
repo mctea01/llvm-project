@@ -24,6 +24,7 @@
 #include "llvm/Support/ErrorOr.h"
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -53,7 +54,15 @@ private:
 using FileRef = std::shared_ptr<File>;
 
 enum class OpenMode { Read, Write, Append, ReadWrite };
-FileRef openFile(const std::string &Path, OpenMode M, std::string *Err);
+/// umask of this process.
+unsigned currentUmask();
+/// A new file gets the permissions that Umask leaves, which may be the one of a
+/// shell and not that of the process.
+FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
+                 unsigned Umask = currentUmask());
+/// Makes a directory; with Parents also those above it, and it may exist.
+std::error_code makeDirectory(const std::string &Path, bool Parents,
+                              unsigned Umask);
 bool makePipe(FileRef &Read, FileRef &Write);
 /// Returns the bytes read, 0 at the end and -1 on an error.
 long readFD(int FD, char *Buf, size_t N);
@@ -65,7 +74,8 @@ FileRef stdFile(int N);
 /// when it cannot be started.
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
-               const FileRef (&FDs)[3], std::string *Err);
+               const FileRef (&FDs)[3], std::string *Err,
+               unsigned Umask = currentUmask());
 
 /// The character at I of a UTF-8 string; I moves behind it.  A byte that is
 /// no UTF-8 is a character of its own.
@@ -102,8 +112,6 @@ Strings environment();
 std::string envKey(StringRef Name);
 std::string selfPath();
 extern std::string SelfArgv0;
-/// umask of the shells; the process's own on POSIX systems.
-unsigned currentUmask();
 
 //===----------------------------------------------------------------------===//
 // ShellParser.cpp
@@ -207,6 +215,10 @@ public:
   Strings Positional;
   std::string Arg0 = "sh";
   int Status = 0;
+  /// Of this shell only: others run in the same process.
+  unsigned Umask = currentUmask();
+  /// What "local" replaced, for each function that is running.
+  std::vector<std::map<std::string, std::optional<ShellVar>>> Locals;
   bool ErrExit = false, NoUnset = false, XTrace = false, NoGlob = false,
        NoExec = false;
 
@@ -237,6 +249,9 @@ Applet findApplet(StringRef Name);
 Strings appletNames();
 void registerFileApplets(llvm::StringMap<Applet> &M);
 void registerTextApplets(llvm::StringMap<Applet> &M);
+/// Applies a mode as chmod takes it; Umask is for clauses that name nobody.
+bool parseMode(StringRef M, unsigned Old, bool Dir, unsigned &Mode,
+               unsigned Umask);
 int evalTest(ShellState &S, const Strings &Args, StringRef Name);
 /// Reads a whole file ("-": descriptor 0).
 bool slurp(ShellState &S, StringRef Name, std::string &Out, std::string *Err);

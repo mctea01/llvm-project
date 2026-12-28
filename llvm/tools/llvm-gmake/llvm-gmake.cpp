@@ -337,6 +337,7 @@ int main(int Argc, char **Argv) {
 #ifndef _WIN32
   // A closed pipe is an ordinary write error for the built-in utilities.
   std::signal(SIGPIPE, SIG_IGN);
+  currentUmask();
 #endif
   SelfArgv0 = Argv[0];
   Strings Args(Argv + 1, Argv + Argc);

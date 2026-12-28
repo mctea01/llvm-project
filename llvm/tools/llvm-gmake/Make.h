@@ -17,6 +17,7 @@
 #include <deque>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <thread>
 
 namespace gmake {
@@ -167,6 +168,7 @@ public:
   bool read();
   /// Brings included makefiles up to date.  True if one changed.
   bool remakeMakefiles();
+  std::string whyNoRule(Target &T, std::set<std::string> &Seen);
   int build();
 
 private:
@@ -210,7 +212,8 @@ private:
 
   //===--- Makefiles ---===//
   Strings MakefileList;
-  Strings Included; // to be remade
+  Strings Included;               // to be remade
+  std::set<std::string> Required; // those of Included not from "-include"
   std::vector<std::pair<std::string, Location>> MissingIncludes;
   struct ReadState;
   bool readFile(const std::string &Path, bool Optional);
@@ -276,7 +279,9 @@ private:
   unsigned Running = 0;
   unsigned Ended = 0; // recipes that have run
   bool AnyFailed = false, StopStarting = false, AnyCommands = false,
-       NeedsUpdate = false, WaitingForToken = false, RemakingMakefiles = false;
+       NeedsUpdate = false, WaitingForToken = false, RemakingMakefiles = false,
+       MakefileFailed = false;
+  std::map<std::string, std::string> NoRule; // of files makefiles need
   std::map<std::string, bool> GoalStarted;
   std::vector<std::unique_ptr<VarSet>> PublicSets;
   std::unique_ptr<JobServer> Server;

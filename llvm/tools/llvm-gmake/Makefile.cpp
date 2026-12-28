@@ -1240,6 +1240,8 @@ void Make::include(StringRef Names, bool Optional) {
 
 bool Make::readFile(const std::string &Path, bool Optional) {
   Included.push_back(Path);
+  if (!Optional)
+    Required.insert(Path);
 #ifdef _WIN32
   if (Path == "/dev/null")
     return true;

@@ -7,6 +7,10 @@
 # RUN: not llvm-gmake -k -f fail.mk 2>&1 | FileCheck --check-prefix=KEEP %s
 # RUN: llvm-gmake -f sub.mk A='x y' | FileCheck --check-prefix=SUB %s
 # RUN: llvm-gmake -f remake.mk | FileCheck --check-prefix=REMAKE --match-full-lines %s
+# RUN: not llvm-gmake -f stale.mk 2>&1 | FileCheck --check-prefix=STALE %s
+# RUN: not llvm-gmake -k -f stale.mk 2>&1 | FileCheck --check-prefix=STALE-K %s
+# RUN: not llvm-gmake -f stale.mk REASON=none 2>&1 | FileCheck --check-prefix=NORULE %s
+# RUN: llvm-gmake -f stale.mk OPT=1 2>&1 | FileCheck --check-prefix=OPT %s
 
 #--- vars.mk
 SRCS = main.m sub/util.m gen.c
@@ -119,3 +123,25 @@ made.inc: remake.mk
 	@echo making; echo MADE = yes > $@
 # REMAKE: making
 # REMAKE: yes
+
+# A makefile that exists but cannot be remade is not used, unless it is optional.
+#--- stale.mk
+ifdef OPT
+-include stale.inc
+else
+include stale.inc
+endif
+all: ; @echo using $(V)
+stale.inc: $(or $(REASON),force) ; @exit 1
+force:
+.PHONY: force
+#--- stale.inc
+V = stale
+# STALE:       *** [stale.mk:7: stale.inc] Error 1
+# STALE-NOT:   using
+# STALE-K:     *** [stale.mk:7: stale.inc] Error 1
+# STALE-K:     Failed to remake makefile 'stale.inc'.
+# STALE-K:     using stale
+# NORULE:      *** No rule to make target 'none', needed by 'stale.inc'.  Stop.
+# NORULE-NOT:  using
+# OPT:         using stale

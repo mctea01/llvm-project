@@ -230,7 +230,7 @@ FileRef ShellState::open(StringRef P, OpenMode M, std::string *Err) const {
               .Default(-1);
   StringRef D = P;
   if (N < 0 && (!D.consume_front("/dev/fd/") || D.getAsInteger(10, N)))
-    return openFile(path(P), M, Err);
+    return openFile(path(P), M, Err, Umask);
   auto It = FDs.find(N);
   if (It != FDs.end() && It->second)
     return It->second;
@@ -1428,9 +1428,17 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
       NodeRef Body = It->second;
       Strings Pos(Args.begin() + 1, Args.end());
       std::swap(Pos, S.Positional);
+      S.Locals.emplace_back();
       ++FunctionDepth;
       int RC = exec(Body);
       --FunctionDepth;
+      for (auto &L : S.Locals.back()) {
+        if (L.second)
+          S.Vars[L.first] = std::move(*L.second);
+        else
+          S.Vars.erase(L.first);
+      }
+      S.Locals.pop_back();
       std::swap(Pos, S.Positional);
       if (F == Return) {
         F = None;
@@ -1456,6 +1464,7 @@ int Interp::script(const std::string &Path, const Strings &Args) {
   Sub.FDs = S.FDs;
   Sub.Cwd = S.Cwd;
   Sub.importEnvironment(S.envStrings());
+  Sub.Umask = S.Umask;
   Sub.Arg0 = Args[0];
   Sub.Positional.assign(Args.begin() + 1, Args.end());
   return Sub.run(*Buf);
@@ -1541,7 +1550,7 @@ int Interp::external(const Strings &Args) {
       FDs[I] = It->second;
   }
   std::string Err;
-  int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err);
+  int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err, S.Umask);
   if (RC < 0)
     return S.fail(S.Arg0, Args[0] + ": " + Err, 126);
   return RC;
@@ -1749,9 +1758,19 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     return 0;
   }
   if (C == "local") {
+    if (S.Locals.empty())
+      return S.fail(S.Arg0, "local: not in a function", 2);
     for (size_t I = 1; I < N; ++I) {
       auto [Name, Value] = StringRef(Args[I]).split('=');
-      S.set(Name, Value);
+      if (!isName(Name))
+        return S.fail(S.Arg0, "local: " + Args[I] + ": bad variable name", 2);
+      auto It = S.Vars.find(Name.str());
+      S.Locals.back().try_emplace(
+          Name.str(), It == S.Vars.end() ? std::nullopt
+                                         : std::optional<ShellVar>(It->second));
+      // Without a value it keeps the one of the caller, as in dash.
+      if (StringRef(Args[I]).contains('='))
+        S.set(Name, Value);
     }
     return 0;
   }
@@ -1844,9 +1863,32 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     return 0;
   }
   if (C == "umask") {
-    if (N == 1)
-      S.out("00" + std::string(1, '0' + ((currentUmask() >> 3) & 7)) +
-            std::string(1, '0' + (currentUmask() & 7)) + "\n");
+    bool Symbolic = N > 1 && Args[1] == "-S";
+    if (N == size_t(1) + Symbolic) {
+      std::string T;
+      if (Symbolic) {
+        for (int Shift : {6, 3, 0}) {
+          unsigned Bits = (~S.Umask >> Shift) & 7;
+          T += Shift == 6 ? "u=" : Shift == 3 ? ",g=" : ",o=";
+          T += std::string(Bits & 4 ? "r" : "") + (Bits & 2 ? "w" : "") +
+               (Bits & 1 ? "x" : "");
+        }
+      } else {
+        for (int Shift : {9, 6, 3, 0})
+          T += char('0' + ((S.Umask >> Shift) & 7));
+      }
+      S.out(T + "\n");
+      return 0;
+    }
+    const std::string &V = Args[1 + Symbolic];
+    unsigned M;
+    if (!StringRef(V).getAsInteger(8, M)) {
+      S.Umask = M & 0777;
+      return 0;
+    }
+    if (!parseMode(V, 0777 & ~S.Umask, true, M, 0))
+      return S.fail(S.Arg0, "umask: Illegal mode: " + V, 2);
+    S.Umask = 0777 & ~M;
     return 0;
   }
   if (C == "times") {

@@ -1,0 +1,36 @@
+# Permissions and links, which Windows does not have.
+# UNSUPPORTED: system-windows
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+cd "$(mktemp -d ./run.XXXXXX)" || exit 1
+mode() { for f; do ls -ld "$f" | cut -c1-10; done; }
+mode . "$(mktemp ./f.XXXXXX)"
+#      CHECK: drwx------
+# CHECK-NEXT: -rw-------
+# The mask is that of one shell, for its utilities and its programs.
+umask 077; echo secret > private; mkdir dir; cp private copy
+(umask 022; echo a > open; umask 000; mkdir -p p/q)
+mode private dir copy open p/q; umask
+# CHECK-NEXT: -rw-------
+# CHECK-NEXT: drwx------
+# CHECK-NEXT: -rw-------
+# CHECK-NEXT: -rw-r--r--
+# CHECK-NEXT: drwxrwxrwx
+# CHECK-NEXT: 0077
+
+# No member of an archive is written through a link of that archive which
+# leads out of the directory.
+mkdir a b b/link out escape; ln -s ../escape a/link; echo bad > b/link/f
+(cd a && tar cf - link | head -c 512; cd ../b && tar cf - link/f) > evil.tar
+(cd out && tar xf ../evil.tar) || echo refused; ls escape; ls out
+# CHECK-NEXT: tar: link/f: Cannot open: Not a directory
+# CHECK-NEXT: refused
+# CHECK-NEXT: link
+# Other links work as before.
+mkdir -p c/lib64 c/sub d; echo x > c/lib64/x
+ln -s lib64 c/lib; ln -s ../lib64/x c/sub/up
+(cd c && tar cf - .) | (cd d && tar xf -) && cat d/lib/x d/sub/up
+# CHECK-NEXT: x
+# CHECK-NEXT: x
