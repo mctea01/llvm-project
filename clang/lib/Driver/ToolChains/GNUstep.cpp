@@ -153,10 +153,12 @@ void gnustep::addPreprocessorArgs(const ToolChain &TC, const ArgList &Args,
         "-D_NONFRAGILE_ABI=1", "-D_NATIVE_OBJC_EXCEPTIONS"})
     CC1Args.push_back(M);
   if (TC.getTriple().isOSWindows()) {
-    // dllimport for the DLLs, nothing for the static libraries (libdispatch
-    // has its own macro).
+    // dllimport for the DLLs, nothing for the static libraries.  libdispatch
+    // has its own macro, which a libdispatch from elsewhere must not get.
     CC1Args.push_back(S->Static ? "-DOBJC_STATIC" : "-DGNUSTEP_WITH_DLL");
-    if (S->Static)
+    SmallString<128> Dispatch(S->ArchInclude);
+    llvm::sys::path::append(Dispatch, "dispatch", "dispatch.h");
+    if (S->Static && TC.getVFS().exists(Dispatch))
       CC1Args.push_back("-Ddispatch_STATIC");
   }
 }
@@ -271,6 +273,9 @@ replaceStaticExtraLibs(const ToolChain &TC, const gnustep::Sysroot &S,
     if (!TC.getVFS().exists(P))
       continue;
     Found.push_back(Name);
+    // One archive is enough, and a -l that stays could find the shared one.
+    for (int J; (J = findLibArg(CmdArgs, I + 1, Name, Style)) >= 0;)
+      CmdArgs.erase(CmdArgs.begin() + J);
     // An MSVC target linked by ld.lld with GNU options (-fuse-ld=lld with
     // -Wl options) has the -l form, which stays a GNU option.
     if (MSVC && !StringRef(CmdArgs[I]).starts_with("-l")) {
@@ -281,9 +286,9 @@ replaceStaticExtraLibs(const ToolChain &TC, const gnustep::Sysroot &S,
     CmdArgs.insert(CmdArgs.begin() + I + 1,
                    {Args.MakeArgString(P), "--no-whole-archive"});
   }
-  int Dispatch = findLibArg(CmdArgs, Begin, "dispatch", Style);
-  if (Dispatch >= 0 && TC.getVFS().exists(Archive("dispatch")))
-    CmdArgs[Dispatch] = Args.MakeArgString(Archive("dispatch"));
+  if (TC.getVFS().exists(Archive("dispatch")))
+    for (int I; (I = findLibArg(CmdArgs, Begin, "dispatch", Style)) >= 0;)
+      CmdArgs[I] = Args.MakeArgString(Archive("dispatch"));
   if (End)
     *End += CmdArgs.size() - SizeBefore;
   return Found;
