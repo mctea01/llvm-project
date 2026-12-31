@@ -106,5 +106,39 @@ mkdir -p real/sub; ln -s real/sub up; (cd up/..; [ "$PWD" = "$OLDPWD" ] && echo 
 (cd -P up/..; basename "$PWD")
 # CHECK-NEXT:same
 # CHECK-NEXT:real
+# "-delete" looks at what is in a directory first: "-prune" would come too late.
+mkdir -p tree/keep; echo 1 > tree/keep/f; find tree -name keep -prune -o -type f -delete; echo $?; ls tree/keep
+# CHECK-NEXT:find: -delete turns -depth on, {{.*}}
+# CHECK-NEXT:1
+# CHECK-NEXT:f
+# A link does not replace what it leads to.
+echo data > orig; ln -s orig l1; ln -s l1 l2; mv l1 orig; mv l2 orig; cp -a l1 orig; cp -P l1 orig; cat orig
+# CHECK-NEXT:mv: 'l1' and 'orig' are the same file
+# CHECK-NEXT:mv: 'l2' and 'orig' are the same file
+# CHECK-NEXT:cp: 'l1' and 'orig' are the same file
+# CHECK-NEXT:cp: 'l1' and 'orig' are the same file
+# CHECK-NEXT:data
+mkdir sub; ln -s ../orig sub/orig; mv sub/orig .; cp -r sub/. .; cat orig
+# CHECK-NEXT:mv: 'sub/orig' and '{{.*}}orig' are the same file
+# CHECK-NEXT:cp: 'sub/./orig' and '{{.*}}orig' are the same file
+# CHECK-NEXT:data
+# Nor does a tree go into another directory through a link in the target.
+mkdir -p from/x into other; echo 1 > from/x/f; ln -s ../other into/x; cp -r from/. into; ls other
+# CHECK-NEXT:cp: cannot overwrite non-directory 'into/x' with directory 'from/./x'
+ln -s other way; cp -r from/. way; ls other
+# CHECK-NEXT:x
+# Under its own name, a utility tells of a full disk as well.
+mkdir bin; self=$(command -v llvm-gmake)
+for u in sed cat sort; do ln -s "$self" bin/$u; done
+if [ -c /dev/full ]; then
+  ./bin/sed p orig 2> /dev/null > /dev/full; echo $?
+  ./bin/cat orig 2> /dev/null > /dev/full || echo cat
+  ./bin/sort orig 2> /dev/null > /dev/full || echo sort
+else
+  echo 4; echo cat; echo sort
+fi
+# CHECK-NEXT:4
+# CHECK-NEXT:cat
+# CHECK-NEXT:sort
 echo end
 # CHECK-NEXT:end

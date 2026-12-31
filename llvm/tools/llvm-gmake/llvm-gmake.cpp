@@ -518,7 +518,7 @@ static int run(int Argc, char **Argv) {
 #ifdef _WIN32
   Name = StringRef(Name).lower();
 #endif
-  if (Applet A = findApplet(Name)) {
+  if (findApplet(Name)) {
     Args.insert(Args.begin(), Name);
     if (Name == "sh" || Name == "bash" || Name == "dash")
       return shellMain(Args);
@@ -527,7 +527,7 @@ static int run(int Argc, char **Argv) {
     sys::fs::current_path(P);
     S.Cwd = cleanPath(P);
     S.importEnvironment(environment());
-    return A(S, Args);
+    return S.runCommand(Args);
   }
 
   reserveProcessNumber();

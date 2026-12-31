@@ -53,6 +53,12 @@ make -f notouch.mk -t; echo $?; ls done
 # CHECK-NEXT:2
 # CHECK-NEXT:ls: cannot access 'done': {{.*}}
 
+# What is named only after "|" is no intermediate file.
+echo 1 > b.x; make -f only.mk; ls b.y
+# CHECK-NEXT:cp b.x b.y
+# CHECK-NEXT:cp b.y b.z
+# CHECK-NEXT:b.y
+
 # Errors: what runs comes to an end first.
 make -f error.mk -j2; echo $?
 # CHECK-NEXT:error.mk:3: *** enough.  Stop.
@@ -127,6 +133,12 @@ sub: $(wildcard newer) ; echo sub
 #--- notouch.mk
 done: missing/out ; echo no
 missing/out: ; echo no
+
+#--- only.mk
+all: b.z
+other: | b.y
+%.z: %.y ; cp $< $@
+%.y: %.x ; cp $< $@
 
 #--- error.mk
 all: slow bad

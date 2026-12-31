@@ -7,6 +7,8 @@
 # RUN: not --crash llvm-gmake -f int.mk -j2 parallel 2>&1 | FileCheck --check-prefix=PARALLEL %s
 # RUN: not --crash llvm-gmake -f int.mk term 2>&1 | FileCheck --check-prefix=TERM %s
 # RUN: not --crash llvm-gmake -f int.mk trap 2>&1 | FileCheck --check-prefix=TRAP %s
+# RUN: not --crash llvm-gmake -f int.mk twice 2>&1 | FileCheck --check-prefix=TWICE %s
+# RUN: not --crash llvm-gmake -i -f int.mk ignored 2>&1 | FileCheck --check-prefix=IGNORED %s
 # RUN: ls | FileCheck --check-prefix=LEFT --match-full-lines --implicit-check-not={{.}} %s
 
 #--- int.mk
@@ -37,6 +39,16 @@ trap: ; @trap 'echo tidy; exit 1' INT; echo half > $@; kill -INT $$PPID; sleep 6
 # TRAP: tidy
 # TRAP: *** Deleting file 'trap'
 # TRAP-NOT: no
+
+# Whoever presses Ctrl-C again gets rid of a program that takes its time, but
+# not of what it left.
+twice: ; @(sleep 0.5; kill -INT $$PPID; sleep 0.2; kill -INT $$PPID) & echo half > $@; /bin/sleep 60; echo no
+# TWICE: *** Deleting file 'twice'
+# TWICE-NOT: no
+
+ignored: ; @echo half > $@; kill -INT $$PPID; sleep 60; echo no
+# IGNORED: *** Deleting file 'ignored'
+# IGNORED-NOT: no
 
 # LEFT:      int.mk
 # LEFT-NEXT: keep

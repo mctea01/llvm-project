@@ -290,15 +290,40 @@ void dieOf(int Signal) {
 #else
 
 static int Pipe[2] = {-1, -1};
+static std::atomic<int> Harder{0};      // what the programs still have to get
+static std::atomic<int> Stage{0};       // of those who press Ctrl-C again
+static std::atomic<long long> Since{0}; // when that stage began
+
+/// Someone who presses Ctrl-C again does not want to wait for programs that
+/// take their time.  The targets are removed even so: this process ends at once
+/// only where that does not help either.  A key that is held down comes many
+/// times in a second.
+static void pressedAgain(int Signal) {
+  timespec T;
+  ::clock_gettime(CLOCK_MONOTONIC, &T);
+  long long Now = T.tv_sec * 1000LL + T.tv_nsec / 1000000;
+  if (Stage && Now - Since < 1000)
+    return;
+  Since = Now;
+  switch (++Stage) {
+  case 1:
+    Harder = SIGTERM; // other makes among them can still put things in order
+    break;
+  case 2:
+    Harder = SIGKILL;
+    break;
+  default:
+    ::signal(Signal, SIG_DFL);
+    ::raise(Signal);
+  }
+}
 
 static void onSignal(int Signal) {
   int Saved = errno;
   int None = 0;
-  if (!Came.compare_exchange_strong(None, Signal) && Signal == SIGINT) {
-    // Someone who presses it twice does not want to wait.
-    ::signal(Signal, SIG_DFL);
-    ::raise(Signal);
-  }
+  if (!Came.compare_exchange_strong(None, Signal) && Signal == SIGINT &&
+      !OnlyShell)
+    pressedAgain(Signal);
   char C = 0;
   ssize_t Ignored = ::write(Pipe[1], &C, 1);
   (void)Ignored;
@@ -317,9 +342,11 @@ void watchInterruptions(std::function<void()> Wake) {
     char C;
     while (true) {
       ssize_t N = ::read(Pipe[0], &C, 1);
-      if (N == 1)
+      if (N == 1) {
+        if (int Signal = Harder.exchange(0))
+          signalChildren(Signal);
         woken();
-      else if (N == 0 || errno != EINTR)
+      } else if (N == 0 || errno != EINTR)
         return;
     }
   }).detach();

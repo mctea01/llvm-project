@@ -69,7 +69,8 @@ private:
   Writer W;
   size_t Start = 0, I = 0;
   bool Parsing = true; // the first time: look for errors, do nothing
-  bool Bad = false, HasAction = false, DepthFirst = false, SameDevice = false;
+  bool Bad = false, HasAction = false, DepthFirst = false, SameDevice = false,
+       DepthGiven = false, Prunes = false, Deletes = false;
   enum { Never, Operands, Always } Follow = Never;
   int MaxDepth = 1 << 30, MinDepth = 0;
   int RC = 0;
@@ -250,7 +251,7 @@ bool Find::primary(bool On) {
     return true;
   }
   if (P == "-depth" || P == "-d")
-    return DepthFirst = true;
+    return DepthFirst = DepthGiven = true;
   if (P == "-xdev" || P == "-mount")
     return SameDevice = true;
   if (P == "-follow") {
@@ -277,6 +278,7 @@ bool Find::primary(bool On) {
     return true;
   }
   if (P == "-prune") {
+    Prunes = true;
     Prune |= On;
     return true;
   }
@@ -286,7 +288,7 @@ bool Find::primary(bool On) {
     return true;
   }
   if (P == "-delete") {
-    HasAction = DepthFirst = true;
+    HasAction = DepthFirst = Deletes = true;
     if (!On || Path == ".")
       return true;
     std::error_code EC = removeEntry(S.path(Path));
@@ -500,6 +502,10 @@ int Find::run() {
   eval();
   if (Bad)
     return 1;
+  // -delete implies -depth, with which -prune would protect nothing.
+  if (Prunes && Deletes && !DepthGiven)
+    return S.fail("find", "-delete turns -depth on, so -prune would have no "
+                          "effect; give -depth to use both");
   Parsing = false;
   for (const std::string &R : Roots) {
     std::vector<fs::UniqueID> Above;

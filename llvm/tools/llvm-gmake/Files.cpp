@@ -604,7 +604,9 @@ bool Copier::copyDirectory(const std::string &From, const std::string &To,
     return fail("cannot copy a directory, " + quote(From) + ", into itself, " +
                 quote(To));
   bool Exists = fileExists(B, true);
-  if (Exists && !fs::is_directory(B))
+  // A link there is no directory, unless a "/" says that its target is meant.
+  if (Exists &&
+      ((isLink(B) && !StringRef(To).ends_with("/")) || !fs::is_directory(B)))
     return fail("cannot overwrite non-directory " + quote(To) +
                 " with directory " + quote(From));
   if (!Exists) {
@@ -654,6 +656,11 @@ bool Copier::copy(const std::string &From, const std::string &To,
     bool Known = !fs::status(B, Old, !(Link && OldLink));
     if (Known && Old.getUniqueID() == St.getUniqueID() &&
         !(Replace && !Link && OldLink))
+      return fail(quote(From) + " and " + quote(To) + " are the same file");
+    // A link must not replace the file it leads to.
+    fs::file_status Behind;
+    if (Link && !OldLink && Known && !fs::status(A, Behind) &&
+        Behind.getUniqueID() == Old.getUniqueID())
       return fail(quote(From) + " and " + quote(To) + " are the same file");
     if (NoClobber)
       return true;
@@ -887,7 +894,11 @@ int doCp(ShellState &S, const Strings &Args) {
       }
     } else if (Into) {
       std::string B = baseName(A);
-      T = B == "." || B == ".." || B.empty() ? To : joinPath(To, B);
+      // "dir/." is what dir holds.
+      if (B != "." && B != ".." && !B.empty())
+        T = joinPath(To, B);
+      else if (!StringRef(To).ends_with("/"))
+        T += '/';
       // Two sources of the same name: the second would hide the first.
       if (!fs::is_directory(S.path(A)) && !Made.insert(T).second) {
         Ok = C.fail("will not overwrite just-created " + quote(T) + " with " +
@@ -960,6 +971,10 @@ int doMv(ShellState &S, const Strings &Args) {
         continue;
       }
 #endif
+      // A link must not replace the file it leads to.
+      fs::file_status Behind;
+      Same = Same || (isLink(PA) && !fs::status(PA, Behind) &&
+                      Behind.getUniqueID() == Old.getUniqueID());
       if (Same) {
         Fail(quote(A) + " and " + quote(T) + " are the same file");
         continue;

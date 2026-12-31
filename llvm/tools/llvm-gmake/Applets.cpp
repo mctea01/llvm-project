@@ -20,6 +20,7 @@
 #include "llvm/Support/Windows/WindowsSupport.h"
 #else
 #include <grp.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #endif
 
@@ -502,16 +503,14 @@ static int doUname(ShellState &S, const Strings &Args) {
   if (!O.parse(S, Args, "asnrvmpio",
                {{"all", 'a'}, {"machine", 'm'}, {"operating-system", 'o'}}))
     return 1;
-#if defined(__aarch64__) || defined(_M_ARM64)
+#ifdef _WIN32
+#if defined(_M_ARM64) || defined(__aarch64__)
   const std::string M = "aarch64";
-#elif defined(__x86_64__) || defined(_M_X64)
+#elif defined(_M_X64) || defined(__x86_64__)
   const std::string M = "x86_64";
-#elif defined(__i386__) || defined(_M_IX86)
-  const std::string M = "i686";
 #else
-  const std::string M = "unknown";
+  const std::string M = "i686";
 #endif
-#if defined(_WIN32)
   // What MSYS2 says; config.guess and many makefiles look for it.
   VersionTuple Ver = GetWindowsOSVersion();
   const std::string Sys = "MINGW" +
@@ -519,33 +518,45 @@ static int doUname(ShellState &S, const Strings &Args) {
                           "_NT-" + std::to_string(Ver.getMajor()) + "." +
                           std::to_string(Ver.getMinor().value_or(0)) + "-" +
                           std::to_string(Ver.getBuild().value_or(0)),
-                    OS = "Msys";
-#elif defined(__APPLE__)
-  const std::string Sys = "Darwin", OS = "Darwin";
-#elif defined(__linux__)
-  const std::string Sys = "Linux", OS = "GNU/Linux";
+                    OS = "Msys", Release = "0", Version = "llvm-gmake", &P = M;
+  const std::string *H = S.get("COMPUTERNAME");
+  if (!H)
+    H = S.get("HOSTNAME");
+  const std::string Node = H ? *H : "localhost";
 #else
-  const std::string Sys = "Unix", OS = "Unix";
+  // The names are those of the system: ARM64 is "arm64" on macOS and
+  // "aarch64" on Linux.
+  utsname U;
+  if (::uname(&U) < 0)
+    return S.fail("uname", "cannot get system name");
+  const std::string Sys = U.sysname, Node = U.nodename, Release = U.release,
+                    Version = U.version, M = U.machine;
+#ifdef __linux__
+  const std::string OS = "GNU/" + Sys;
+#else
+  const std::string OS = Sys;
+#endif
+#ifdef __APPLE__
+  const std::string P = StringRef(M).starts_with("arm") ? "arm" : "i386";
+#else
+  const std::string &P = M;
+#endif
 #endif
   Strings Out;
   bool All = O.has('a');
   if (All || O.has('s') || O.Found.empty())
     Out.push_back(Sys);
-  if (All || O.has('n')) {
-    const std::string *H = S.get("COMPUTERNAME");
-    if (!H)
-      H = S.get("HOSTNAME");
-    Out.push_back(H ? *H : "localhost");
-  }
+  if (All || O.has('n'))
+    Out.push_back(Node);
   if (All || O.has('r'))
-    Out.push_back("0");
+    Out.push_back(Release);
   if (All || O.has('v'))
-    Out.push_back("llvm-gmake");
+    Out.push_back(Version);
   if (All || O.has('m'))
     Out.push_back(M);
   if (O.has('p') || O.has('i'))
-    Out.push_back(M);
-  if (O.has('o'))
+    Out.push_back(P);
+  if (O.has('o') || (All && StringRef(OS).starts_with("GNU/")))
     Out.push_back(OS);
   S.out(llvm::join(Out, " ") + "\n");
   return 0;

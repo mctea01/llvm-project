@@ -2070,9 +2070,10 @@ void Make::addRule(const Strings &Names, bool Double, bool Grouped,
       if (!Stem.empty())
         Old.Stem = Stem.str();
     }
-    for (const std::string &D : Deps)
-      if (D != ".WAIT")
-        target(D).Mentioned = true;
+    for (const Strings *L : {&Deps, &OrderOnly})
+      for (const std::string &D : *L)
+        if (D != ".WAIT")
+          target(D).Mentioned = true;
   }
 }
 

@@ -573,9 +573,9 @@ void Tar::header(StringRef Name, char Type, unsigned Perm, uint64_t Size,
   H[156] = Type;
   llvm::copy(Link.take_front(100), H + 157);
   memcpy(H + 257, "ustar\00000", 8);
-  memcpy(H + 265, UN.data(), std::min<size_t>(UN.size(), 31));
-  memcpy(H + 297, GN.data(), std::min<size_t>(GN.size(), 31));
-  memcpy(H + 345, Prefix.data(), Prefix.size());
+  llvm::copy(StringRef(UN).take_front(31), H + 265);
+  llvm::copy(StringRef(GN).take_front(31), H + 297);
+  llvm::copy(Prefix, H + 345);
   number(H + 148, 7, checksum(H));
   H[155] = ' ';
   put(StringRef(H, 512));
@@ -1045,7 +1045,9 @@ int Tar::extract() {
   for (const PendingLink &L : Links)
     makeLink(L);
   for (const auto &D : llvm::reverse(Dirs))
-    finish(D.first, D.second, false);
+    // A later member may have put a link in its place.
+    if (isRealDirectory(D.first))
+      finish(D.first, D.second, false);
   for (size_t I = 0; I < Names.size(); ++I)
     if (!Seen[I])
       fail(Names[I] + ": Not found in archive");

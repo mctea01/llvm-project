@@ -823,6 +823,27 @@ Strings environment() {
   return Out;
 }
 
+/// Adds text to what cmd.exe runs that is to stay as it is.  Between quotes it
+/// still looks for variables; "%cd:~,%" is always empty and keeps the "%" in
+/// front of it from starting a name.
+static void addForBatch(std::string &Line, StringRef A, bool Quote) {
+  if (Quote)
+    Line += '"';
+  size_t Slashes = 0;
+  for (char C : A) {
+    if (C == '"')
+      // One more quote, for cmd.exe as for the programs that get it from there;
+      // these count the backslashes in front of it.
+      Line.append(Slashes, '\\') += '"';
+    else if (C == '%')
+      Line += "%%cd:~,";
+    Slashes = C == '\\' ? Slashes + 1 : 0;
+    Line += C;
+  }
+  if (Quote)
+    Line.append(Slashes, '\\') += '"';
+}
+
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
                const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
@@ -906,15 +927,22 @@ int runProcess(const std::string &Program, const Strings &Args,
     wchar_t Comspec[MAX_PATH];
     if (!::GetEnvironmentVariableW(L"ComSpec", Comspec, MAX_PATH))
       wcscpy(Comspec, L"C:\\Windows\\System32\\cmd.exe");
-    std::wstring Rest;
-    size_t First = Refs.size() > 1 ? 1 : 0;
-    if (First) {
-      ErrorOr<std::wstring> R =
-          sys::flattenWindowsCommandLine(ArrayRef(Refs).drop_front());
-      if (R)
-        Rest = L" " + *R;
+    // Its rules are not those of other programs: quotes are doubled.  No line
+    // break can get there.
+    std::string Text = "\"";
+    addForBatch(Text, Native, false);
+    Text += '"';
+    for (StringRef A : ArrayRef(Refs).drop_front(Refs.empty() ? 0 : 1)) {
+      if (A.find_first_of("\r\n") != StringRef::npos) {
+        *Err = "an argument of a batch file cannot have a line break";
+        return -1;
+      }
+      Text += ' ';
+      addForBatch(Text, A,
+                  A.empty() || A.find_first_of("\t \"&'()*<>\\`^|%!") !=
+                                   StringRef::npos);
     }
-    Line = L"cmd.exe /d /s /c \"\"" + App + L"\"" + Rest + L"\"";
+    Line = L"cmd.exe /d /e:on /v:off /s /c \"" + wide(Text) + L"\"";
     App = Comspec;
   } else if (Full.size() == 3 && StringRef(Full[1]).equals_insensitive("/c") &&
              sys::path::stem(Native).equals_insensitive("cmd")) {

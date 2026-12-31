@@ -1586,19 +1586,21 @@ void Make::runJob(Job &J) {
       J.Question = true;
       return;
     }
+    // An interruption is no error of the command, which -i would let pass.
+    const bool Ignore = C.Ignore && !interruption();
     std::string Why = "Error " + std::to_string(RC);
     if (Signaled && RC > 128) {
       Why = signalText(RC - 128);
-      J.Signaled |= !C.Ignore;
+      J.Signaled |= !Ignore;
     }
-    std::string M =
-        Program + ": " + (C.Ignore ? "" : "*** ") + "[" + J.Loc.File +
-        (C.Line ? ":" + std::to_string(C.Line) : "") + ": " + J.T->Name + "] " +
-        Why + (C.Ignore ? " (ignored)" : "") +
-        (Opts.Shuffle.empty() ? "" : " shuffle=" + Opts.Shuffle) + "\n";
+    std::string M = Program + ": " + (Ignore ? "" : "*** ") + "[" + J.Loc.File +
+                    (C.Line ? ":" + std::to_string(C.Line) : "") + ": " +
+                    J.T->Name + "] " + Why + (Ignore ? " (ignored)" : "") +
+                    (Opts.Shuffle.empty() ? "" : " shuffle=" + Opts.Shuffle) +
+                    "\n";
     if (!Quiet)
       writeFD(FDs[2]->fd(), M);
-    if (!C.Ignore) {
+    if (!Ignore) {
       J.Status = RC;
       return;
     }

@@ -1,6 +1,8 @@
 # Permissions and links, which Windows does not have.
 # UNSUPPORTED: system-windows
 # RUN: split-file %s %t && cd %t
+# RUN: uname -snrm > uname.txt
+# RUN: llvm-gmake --applet uname -snrm | diff uname.txt -
 # RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
 
 #--- run.sh
@@ -23,7 +25,7 @@ mode private dir copy open p/q; umask
 # No member of an archive is written through a link of that archive which
 # leads out of the directory.
 mkdir a b b/link out escape; ln -s ../escape a/link; echo bad > b/link/f
-(cd a && tar cf - link | head -c 512; cd ../b && tar cf - link/f) > evil.tar
+(cd a && tar cf - link 2> /dev/null | head -c 512; cd ../b && tar cf - link/f) > evil.tar
 (cd out && tar xf ../evil.tar) || echo refused; ls escape; ls out
 # CHECK-NEXT: tar: link/f: Cannot open: Not a directory
 # CHECK-NEXT: refused
@@ -34,3 +36,8 @@ ln -s lib64 c/lib; ln -s ../lib64/x c/sub/up
 (cd c && tar cf - .) | (cd d && tar xf -) && cat d/lib/x d/sub/up
 # CHECK-NEXT: x
 # CHECK-NEXT: x
+# A directory whose place a link takes: what it leads to keeps its mode.
+mkdir f1 f2 f1/d to in; chmod 777 f1/d; chmod 700 to; ln -s "$PWD/to" f2/d
+(cd f1 && tar cf - d 2> /dev/null | head -c 512) > swap.tar; (cd f2 && tar cf - d) >> swap.tar
+(cd in && tar xf ../swap.tar); mode to
+# CHECK-NEXT: drwx------
