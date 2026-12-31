@@ -1303,6 +1303,7 @@ Make::Step Make::startJob(Target &T, RuleInst &R) {
   };
   // Another interpreter gets the lines after the first as they are.
   bool Raw1 = false;
+  bool Recursive = false; // one of the lines calls $(MAKE)
   if (OneShell) {
     std::string Sh = StringRef(lookup("SHELL")).rtrim().str();
     StringRef B = StringRef(Sh).substr(StringRef(Sh).find_last_of("/\\") + 1);
@@ -1318,6 +1319,7 @@ Make::Step Make::startJob(Target &T, RuleInst &R) {
     Base.Ignore = Ignore;
     Base.Always = StringRef(Raw).contains("$(MAKE)") ||
                   StringRef(Raw).contains("${MAKE}");
+    Recursive |= Base.Always;
     StringRef S = Raw;
     if (Raw1 && I) {
       CommandLine C = Base;
@@ -1357,6 +1359,7 @@ Make::Step Make::startJob(Target &T, RuleInst &R) {
     CommandLine C = J->Lines[0];
     for (size_t I = 1; I < J->Lines.size(); ++I)
       C.Text += "\n" + J->Lines[I].Text;
+    C.Always |= Recursive;
     J->Lines = {C};
   }
   Output = nullptr;

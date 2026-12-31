@@ -12,7 +12,18 @@
 # RUN: not llvm-gmake -k -f stale.mk 2>&1 | FileCheck --check-prefix=STALE-K %s
 # RUN: not llvm-gmake -f stale.mk REASON=none 2>&1 | FileCheck --check-prefix=NORULE %s
 # RUN: llvm-gmake -f stale.mk OPT=1 2>&1 | FileCheck --check-prefix=OPT %s
+# RUN: llvm-gmake --no-print-directory -n -f oneshell.mk | FileCheck --check-prefix=ONE --match-full-lines %s
 
+# With -n, a recipe that is one script calls make again as well.
+#--- oneshell.mk
+.ONESHELL:
+all:
+	echo entered
+	$(MAKE) -f oneshell.mk child
+child: ; echo child
+#      ONE: echo entered
+#      ONE: entered
+# ONE-NEXT: echo child
 #--- vars.mk
 SRCS = main.m sub/util.m gen.c
 OBJS := $(SRCS:%.m=obj/%.o)

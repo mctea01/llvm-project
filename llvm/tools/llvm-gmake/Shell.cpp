@@ -407,6 +407,14 @@ public:
   /// True once after an assignment to a variable that is read only.
   bool refused() { return std::exchange(S.Refused, false); }
 
+  /// After an expansion that failed, which ends the shell.
+  bool expandFailed() {
+    if (!std::exchange(ExpandError, false))
+      return false;
+    doExit(2);
+    return true;
+  }
+
   /// Waits for what writes here-documents.
   void endHelpers() {
     for (llvm::thread &T : Helpers)
@@ -616,11 +624,18 @@ void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
     ExpandError = true;
   };
   std::string V;
+  auto Unset = [&](StringRef Name) {
+    if (!S.NoUnset || Name == "@" || Name == "*")
+      return;
+    S.err((S.Arg0 + ": " + Name + ": parameter not set\n").str());
+    ExpandError = true;
+  };
   if (B.size() > 1 && B[0] == '#' && B != "#-" && B != "#?") {
     StringRef N = B.drop_front();
     if (N == "@" || N == "*")
       return Emit(std::to_string(S.Positional.size()));
-    parameter(N, V);
+    if (!parameter(N, V))
+      Unset(N);
     unsigned Len = 0;
     for (size_t I = 0; I < V.size(); ++Len)
       nextChar(V, I);
@@ -642,10 +657,8 @@ void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
   if (Op.empty()) {
     if (Name == "@" || Name == "*")
       return addPositional(O, Name[0], Quoted, Split);
-    if (!IsSet && S.NoUnset) {
-      S.err((S.Arg0 + ": " + Name + ": parameter not set\n").str());
-      ExpandError = true;
-    }
+    if (!IsSet)
+      Unset(Name);
     return Emit(V);
   }
   bool Colon = Op.consume_front(":");
@@ -687,6 +700,8 @@ void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
     return Emit(V);
   }
   if ((C == '%' || C == '#') && !Colon) {
+    if (!IsSet)
+      Unset(Name);
     bool Longest = W.consume_front(StringRef(&C, 1));
     std::string P = expandPattern(W);
     StringRef VR = V;
@@ -713,6 +728,8 @@ void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
 }
 
 void Interp::expandDollar(Out &O, StringRef R, bool Quoted, bool Split) {
+  if (ExpandError) // nothing after an error is run
+    return;
   auto Emit = [&](StringRef V) {
     if (!Quoted && Split)
       addSplit(O, V);
@@ -1291,6 +1308,8 @@ bool Interp::redirect(const std::vector<Redirect> &Rs,
     }
     if (R.K == Redirect::HereDoc) {
       std::string Body = R.Expand ? expandHereDoc(R.Body) : R.Body;
+      if (ExpandError)
+        return false;
       FileRef Rd, Wr;
       if (!makePipe(Rd, Wr))
         return false;
@@ -1662,7 +1681,8 @@ int Interp::exec(const NodeRef &N) {
   std::map<int, FileRef> Saved;
   if (!N->Redirs.empty() && !redirect(N->Redirs, &Saved)) {
     restoreFDs(S, Saved);
-    ExpandError = false;
+    if (expandFailed())
+      return S.Status;
     return S.Status = checkErrExit(1);
   }
   int RC = 0;
@@ -1738,9 +1758,8 @@ int Interp::exec(const NodeRef &N) {
   }
   case Node::For: {
     Strings Items = N->HasIn ? expandWords(N->Words) : S.Positional;
-    if (ExpandError) {
-      ExpandError = false;
-      RC = 1;
+    if (expandFailed()) {
+      RC = 2;
       break;
     }
     ++Loops;
@@ -1759,14 +1778,18 @@ int Interp::exec(const NodeRef &N) {
   }
   case Node::Case: {
     std::string V = expandOne(N->Words[0].Raw);
+    if (expandFailed()) {
+      RC = 2;
+      break;
+    }
     bool Matched = false;
     for (const CaseItem &C : N->Items) {
-      if (!Matched)
-        for (const Word &P : C.Patterns)
-          if (globMatch(expandPattern(P.Raw), V)) {
-            Matched = true;
-            break;
-          }
+      for (size_t I = 0; I < C.Patterns.size() && !Matched && !ExpandError; ++I)
+        Matched = globMatch(expandPattern(C.Patterns[I].Raw), V);
+      if (expandFailed()) {
+        RC = 2;
+        break;
+      }
       if (!Matched)
         continue;
       RC = exec(C.Body);
@@ -1789,11 +1812,8 @@ int Interp::simple(const Node &N) {
   unsigned Ran = Substitutions;
   int Before = S.Status;
   Strings Args = expandWords(N.Words, /*Command=*/true);
-  if (ExpandError) {
-    ExpandError = false;
-    doExit(2);
+  if (expandFailed())
     return 2;
-  }
   bool Special = !Args.empty() &&
                  StringSwitch<bool>(Args[0])
                      .Cases({":", ".", "break", "continue", "eval", "exec",
@@ -1806,7 +1826,8 @@ int Interp::simple(const Node &N) {
   std::map<int, FileRef> Saved;
   if (!redirect(N.Redirs, Permanent ? nullptr : &Saved)) {
     restoreFDs(S, Saved);
-    ExpandError = false;
+    if (expandFailed())
+      return 2;
     if (Special)
       doExit(1);
     return 1;
@@ -1823,10 +1844,7 @@ int Interp::simple(const Node &N) {
         S.err("+ " + A.first + "=" + V + "\n");
     }
     restoreFDs(S, Saved);
-    if (ExpandError) {
-      ExpandError = false;
-      doExit(2);
-    }
+    expandFailed();
     // The status of the last command substitution, if there was one.
     if (F != Exit)
       S.Status = Ran == Substitutions ? 0 : SubstStatus;
@@ -1846,8 +1864,8 @@ int Interp::simple(const Node &N) {
       S.set(A.first, V, Args[0] == "exec" ? 1 : -1);
     }
   }
-  bool Run = !refused();
-  if (S.XTrace)
+  bool Run = !refused() && !expandFailed();
+  if (S.XTrace && Run)
     S.err("+ " + llvm::join(Args, " ") + "\n");
   int RC = 2;
   if (Run)
