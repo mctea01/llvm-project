@@ -160,5 +160,24 @@ ln -s loop loop; realpath loop; readlink -f loop/x; echo $?
 # The options in the first line of a script.
 printf '#!/bin/sh -e\nfalse\necho no\n' > opt; chmod +x opt; ./opt; echo $?
 # CHECK-NEXT:1
+# A link never takes the place of what it leads to, wherever its source counts
+# from; another name of the same file is something else.
+mkdir k; echo data > k/x; ln k/x k/y; ln -s k kl
+ln -sf k/x k; echo $? $(cat k/x); ln -sf kl/x k; echo $?; (cd k && ln -sf ../k/x .); echo $?
+# CHECK-NEXT:ln: 'k/x' and 'k/x' are the same file
+# CHECK-NEXT:1 data
+# CHECK-NEXT:ln: 'kl/x' and 'k/x' are the same file
+# CHECK-NEXT:1
+# CHECK-NEXT:ln: '../k/x' and './x' are the same file
+# CHECK-NEXT:1
+ln -sf x k/y; readlink k/y; ln -f nofile k/x; echo $? $(ls k)
+# CHECK-NEXT:x
+# CHECK-NEXT:ln: failed to create hard link 'k/x': No such file or directory
+# CHECK-NEXT:1 x y
+# "link/" is the directory.
+cp -r kl/ kc; cat kc/x; ls -d kc/kl 2> /dev/null; cp -s k/x kc; echo $?
+# CHECK-NEXT:data
+# CHECK-NEXT:cp: cannot create link 'kc/x': a relative source needs a target in this directory
+# CHECK-NEXT:1
 echo end
 # CHECK-NEXT:end

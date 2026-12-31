@@ -32,20 +32,28 @@ Make::~Make() = default;
 // Files
 //===----------------------------------------------------------------------===//
 
-std::string Make::vpath(StringRef Name) {
+std::string Make::vpath(StringRef Name, size_t *Rank) {
+  size_t Dummy;
+  size_t &N = Rank ? *Rank : Dummy;
+  N = 0;
   if (isAbsolute(Name))
     return "";
-  for (const auto &V : VPaths)
-    if (patternMatch(V.first, Name, nullptr))
-      for (const std::string &D : V.second)
-        if (fs::exists(joinPath(Cwd, joinPath(D, Name))))
-          return joinPath(D, Name);
+  for (const auto &V : VPaths) {
+    bool Match = patternMatch(V.first, Name, nullptr);
+    for (const std::string &D : V.second) {
+      ++N;
+      if (Match && fs::exists(joinPath(Cwd, joinPath(D, Name))))
+        return joinPath(D, Name);
+    }
+  }
   if (Globals.count("VPATH")) {
     std::string P = lookup("VPATH");
     for (const std::string &W : splitWords(P)) {
-      for (StringRef D : splitPathList(W))
+      for (StringRef D : splitPathList(W)) {
+        ++N;
         if (!D.empty() && fs::exists(joinPath(Cwd, joinPath(D, Name))))
           return joinPath(D, Name);
+      }
     }
   }
   return "";
@@ -60,36 +68,51 @@ static bool listed(const StringSet<> &Names, const Strings &Patterns,
 }
 
 bool Make::precious(StringRef Name) {
-  return listed(PreciousSet, PreciousPatterns, Name);
+  if (PreciousSet.count(Name))
+    return true;
+  Target *T = findTarget(Name);
+  return T && T->Precious;
 }
 
 bool Make::secondary(StringRef Name) {
   return AllSecondary || listed(SecondarySet, SecondaryPatterns, Name);
 }
 
-/// A prerequisite -lNAME is a library, by the patterns in .LIBPATTERNS.
+/// A prerequisite -lNAME is a library, by the patterns in .LIBPATTERNS: in this
+/// directory, else where the vpath search finds one of them first.
 void Make::findLibrary(Target &T) {
-  Strings Dirs = {""};
-#ifndef _WIN32
-  Dirs.push_back("/lib");
-  Dirs.push_back("/usr/lib");
-#endif
-  for (const std::string &P : splitWords(lookup(".LIBPATTERNS"))) {
-    std::string N = replacePercent(P, StringRef(T.Name).drop_front(2));
-    std::string V = vpath(N);
-    for (const std::string &D : Dirs) {
-      std::string F = D.empty() ? N : D + "/" + N;
-      fs::file_status St;
-      if (D.empty() && !V.empty() && !fs::exists(joinPath(Cwd, N)))
-        F = V;
-      if (fs::status(joinPath(Cwd, F), St))
-        continue;
-      T.Path = F;
-      T.Exists = true;
-      T.Time = St.getLastModificationTime();
-      return;
+  Strings Names;
+  for (const std::string &P : splitWords(lookup(".LIBPATTERNS")))
+    Names.push_back(replacePercent(P, StringRef(T.Name).drop_front(2)));
+  auto Take = [&](const std::string &F) {
+    fs::file_status St;
+    if (F.empty() || fs::status(joinPath(Cwd, F), St))
+      return false;
+    T.Path = F;
+    T.Exists = true;
+    T.Time = St.getLastModificationTime();
+    return true;
+  };
+  if (llvm::any_of(Names, Take))
+    return;
+  std::string Best;
+  size_t BestRank = 0;
+  for (const std::string &N : Names) {
+    size_t Rank;
+    std::string F = vpath(N, &Rank);
+    if (!F.empty() && (Best.empty() || Rank < BestRank)) {
+      Best = F;
+      BestRank = Rank;
     }
   }
+  if (Take(Best))
+    return;
+#ifndef _WIN32
+  for (const char *D : {"/lib/", "/usr/lib/"})
+    for (const std::string &N : Names)
+      if (Take(D + N))
+        return;
+#endif
 }
 
 static StringRef plainName(StringRef S) {
@@ -386,6 +409,9 @@ bool Make::patternRule(Target &T, unsigned Depth, StringRef Name) {
       R.Deps = std::move(NewDeps);
       R.Commands = X.P->Commands;
       R.Stem = FullStem;
+      T.Precious |= any_of(X.P->Targets, [&](const std::string &P) {
+        return PreciousSet.count(P) && DepsOf(X, {P})[0] == T.Name;
+      });
       T.IsTarget = true;
       // The other targets of the rule are made with this one.
       if (X.P->Targets.size() > 1)
@@ -395,6 +421,7 @@ bool Make::patternRule(Target &T, unsigned Depth, StringRef Name) {
             continue;
           T.Also.push_back(N);
           Target &A = target(N);
+          A.Precious |= PreciousSet.count(Tg) != 0;
           A.Intermediate &= T.Intermediate;
           // What they need themselves comes first as well.
           for (const RuleInst &AR : A.Rules)
@@ -1508,7 +1535,8 @@ int runRecipeLine(StringRef Text, const std::string &Shell,
                                   nullptr, nullptr, &Signaled);
   if (RC < 0) {
     if (FDs[2])
-      writeFD(FDs[2]->fd(), Shell + ": " + Err + "\n");
+      if (FDs[2])
+        writeFD(FDs[2]->fd(), Shell + ": " + Err + "\n");
     return 127;
   }
   return RC;
@@ -1619,7 +1647,7 @@ void Make::runJob(Job &J) {
                     J.T->Name + "] " + Why + (Ignore ? " (ignored)" : "") +
                     (Opts.Shuffle.empty() ? "" : " shuffle=" + Opts.Shuffle) +
                     "\n";
-    if (!Quiet)
+    if (!Quiet && FDs[2])
       writeFD(FDs[2]->fd(), M);
     if (!Ignore) {
       J.Status = RC;
@@ -1674,7 +1702,7 @@ void Make::reap(bool Wait) {
     if (Opts.Touch && !J->Status &&
         !llvm::all_of(J->Lines, [](auto &C) { return C.Always; }))
       touch(T);
-    if (Opts.DryRun) {
+    if (Opts.DryRun && (!T.DoubleColon || T.RuleIndex + 1 >= T.Rules.size())) {
       // Taken as made just now.
       T.TimeKnown = true;
       T.Exists = !T.Phony;
@@ -1701,7 +1729,8 @@ void Make::reap(bool Wait) {
     if (T.Failed || T.RuleIndex >= T.Rules.size()) {
       bool Dry = Opts.DryRun;
       finishTarget(T, !T.Failed, !Dry);
-      if (T.Intermediate && !T.Failed && !Dry)
+      // What was there before stays.
+      if (T.Intermediate && !T.Failed && !Dry && !J->Before.count(T.Name))
         Intermediates.push_back(T.Name);
     } else {
       Ready.insert({T.Order, &T});

@@ -10,6 +10,7 @@
 #include "Files.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include <map>
 #include <optional>
@@ -39,14 +40,22 @@ struct SedCmd {
   std::string Text;              // a i c, labels, file names
   std::shared_ptr<PosixRegex> P; // s; null: the last one used
   std::vector<Piece> To;
+  unsigned MaxGroup = 0;            // the highest group in To
   std::map<unsigned, unsigned> Map; // y
   bool Global = false, Print = false, Same = false;
   size_t Nth = 1;
   size_t Jump = 0; // b, t, T, and the end of a block
   int Exit = 0;
-  // The state of a range; one that starts at a line number does so once.
-  bool Active = false, Used = false;
-  size_t End = 0;
+  std::optional<size_t> Width; // l
+  // The state of a range.  One that starts at a line number starts only once.
+  enum { Waiting, Open, Over } Range = Waiting;
+  size_t End = 0; // the last line, for ADDR,+N and ADDR,~N
+
+  bool isRange() const { return A2.K != SedAddr::None; }
+  /// "0,/RE/" looks for its end from the first line on.
+  bool isOpenAtStart() const {
+    return isRange() && A1.K == SedAddr::Line && A1.N == 0;
+  }
 };
 
 /// Text that ends without a newline gets one only if more comes.
@@ -81,10 +90,13 @@ public:
   bool parse(StringRef T);
   int run(const Strings &Files);
 
-  unsigned Flags = PosixRegex::Escapes;
+  unsigned Flags = PosixRegex::Escapes | PosixRegex::Strict;
   bool Quiet = false, InPlace = false, Separate = false, Unbuffered = false;
+  bool Sandbox = false, FollowLinks = false;
   char Delim = '\n';
+  size_t Width = 70; // where l folds lines, or 0
   std::string Suffix;
+  int BadScript = 1; // the exit status when parsing fails
 
 private:
   ShellState &S;
@@ -92,69 +104,84 @@ private:
   std::map<std::string, size_t> Labels;
   std::vector<size_t> Blocks;
   std::map<std::string, std::unique_ptr<SedOutput>> WFiles;
-  std::map<std::string, std::unique_ptr<LineReader>> RFiles;
+  std::map<std::string, std::shared_ptr<LineReader>> RFiles;
   std::shared_ptr<PosixRegex> LastRE;
-
   // The input.
   Strings Files;
   size_t NextFile = 0;
-  std::unique_ptr<LineReader> In;
+  std::shared_ptr<LineReader> In, StdIn;
   std::string FileName;
   int RC = 0;
+  int Fatal = 0; // not 0: the exit status of an error that ends all
   size_t LineNo = 0;
+  // The two spaces, and whether what is in them ends with a newline.
   std::string PS, Hold;
-  bool Ended = true;  // the line had a newline
-  bool Subst = false; // an s succeeded since the last line was read, or t
-  bool Fatal = false; // the rest of the script does not run
+  bool Ended = true, HoldEnded = true;
+  bool Subst = false; // for t: s changed something since the last line was read
   SedOutput *Out = nullptr;
   std::unique_ptr<SedOutput> StdOut;
-  std::vector<std::pair<char, std::string>> Append;
+  std::vector<std::pair<char, std::string>> Append; // a or r
 
   bool error(const Twine &M) {
     S.fail("sed", ("-e expression #1: " + M).str());
     return false;
   }
   bool delimited(StringRef T, char D, size_t &I, std::string &R);
+  enum class Escape { None, Done, Bad };
+  static Escape escape(StringRef T, size_t &I, std::string &R);
+  static bool characters(StringRef T, char D, size_t &I, std::string &R);
   bool regex(StringRef T, unsigned More, std::shared_ptr<PosixRegex> &P);
   bool address(StringRef T, size_t &I, SedAddr &A);
   bool replacement(StringRef T, SedCmd &C);
   bool openW(const std::string &N);
+  bool sandboxed() {
+    return Sandbox && !error("commands that use other files are not allowed");
+  }
   bool finish();
-  bool matches(const std::shared_ptr<PosixRegex> &P) {
-    if (P)
-      LastRE = P;
-    if (LastRE)
-      return LastRE->match(PS);
-    die("no previous regular expression", 1);
+
+  // A character is a byte with LC_ALL=C.
+  unsigned nextChar(StringRef T, size_t &I) const {
+    return Flags & PosixRegex::Bytes ? static_cast<unsigned char>(T[I++])
+                                     : decodeChar(T, I);
+  }
+  void addChar(unsigned C, std::string &To) const {
+    if (Flags & PosixRegex::Bytes)
+      To += static_cast<char>(C);
+    else
+      encodeChar(C, To);
+  }
+  bool fatal(const Twine &M, int Status) {
+    Fatal = S.fail("sed", M.str(), Status);
     return false;
   }
+  /// The expression to use for P; null after an error.
+  PosixRegex *lastUsed(const std::shared_ptr<PosixRegex> &P) {
+    if (P)
+      LastRE = P;
+    if (!LastRE)
+      fatal("no previous regular expression", 1);
+    return LastRE.get();
+  }
 
+  std::shared_ptr<LineReader> standardInput();
+  bool followLinks();
   bool open();
+  bool readFailed(const LineReader &R, StringRef Name);
   bool isLast();
   bool readLine(bool Join);
   void print() { Out->line(PS, Delim, Ended); }
+  void printFirst(SedOutput &To);
+  void insert(StringRef Text);
   void flushAppend();
-  void writeTo(const std::string &N, StringRef T);
-  bool hit(SedAddr &A);
+  SedOutput &file(const std::string &N) { return *WFiles.find(N)->second; }
+  bool written(const std::string &N);
+  bool hit(const SedAddr &A);
+  bool startsRange(SedCmd &C);
+  bool endsRange(const SedCmd &C);
   bool selected(SedCmd &C);
-  /// "0,/RE/" is a range before the first line; no other one is.
-  void startRanges() {
-    for (SedCmd &C : Cmds)
-      C.Active = C.Used = C.A1.K == SedAddr::Line && C.A1.N == 0;
-  }
-  /// Reports what makes sed end at once, with status Status.
-  void die(const Twine &Msg, int Status) {
-    RC = S.fail("sed", Msg.str(), Status);
-    Fatal = true;
-  }
-  /// True if reading from Name went wrong.
-  bool readFailed(StringRef Name) {
-    std::error_code EC = takeReadError();
-    if (EC)
-      die("read error on " + Name + ": " + EC.message(), 4);
-    return bool(EC);
-  }
   bool substitute(SedCmd &C);
+  /// Forgets what must not go from one file to the next with -s and -i.
+  void startInput();
   /// Runs the script for the lines of the open input; an exit status, or -1.
   int lines();
 };
@@ -168,6 +195,8 @@ private:
 /// delimiter itself.
 bool Sed::delimited(StringRef T, char D, size_t &I, std::string &R) {
   while (I < T.size() && T[I] != D) {
+    if (T[I] == '\n')
+      return false;
     if (T[I] == '\\' && I + 1 < T.size()) {
       if (T[I + 1] == D) {
         // It is then an ordinary character, even one like '.' or '|'.
@@ -208,6 +237,60 @@ bool Sed::delimited(StringRef T, char D, size_t &I, std::string &R) {
   return true;
 }
 
+/// Adds the character that \a, \f, \r, \t, \v, \cX, \dNNN, \oNNN or \xHH stands
+/// for.  I is at the letter, and behind the escape afterwards.
+Sed::Escape Sed::escape(StringRef T, size_t &I, std::string &R) {
+  char D = T[I];
+  size_t K = StringRef("afrtv").find(D);
+  if (K != StringRef::npos) {
+    R += "\a\f\r\t\v"[K];
+    ++I;
+    return Escape::Done;
+  }
+  if (D == 'c') {
+    // A backslash is written as two here, too.
+    if (++I == T.size() || (T[I] == '\\' && !T.substr(I).starts_with("\\\\")))
+      return Escape::Bad;
+    R += static_cast<char>(toUpper(T[I]) ^ 0x40);
+    I += T[I] == '\\' ? 2 : 1;
+    return Escape::Done;
+  }
+  unsigned Radix = D == 'x' ? 16 : D == 'd' ? 10 : D == 'o' ? 8 : 0, V;
+  size_t E = I + 1, Max = D == 'x' ? 2 : 3;
+  while (E < T.size() && E - I - 1 < Max && hexDigitValue(T[E]) < Radix)
+    ++E;
+  if (!Radix || T.slice(I + 1, E).getAsInteger(Radix, V))
+    return Escape::None;
+  R += static_cast<char>(V);
+  I = E;
+  return Escape::Done;
+}
+
+/// Reads one of the strings of y up to the delimiter.
+bool Sed::characters(StringRef T, char D, size_t &I, std::string &R) {
+  while (I < T.size() && T[I] != D && T[I] != '\n') {
+    if (T[I] != '\\' || I + 1 == T.size()) {
+      R += T[I++];
+      continue;
+    }
+    ++I;
+    if (T[I] != D) {
+      if (T[I] == 'n') {
+        R += '\n';
+        ++I;
+        continue;
+      }
+      Escape E = escape(T, I, R);
+      if (E == Escape::Bad)
+        return false;
+      if (E == Escape::Done)
+        continue;
+    }
+    R += T[I++];
+  }
+  return I < T.size() && T[I++] == D;
+}
+
 bool Sed::regex(StringRef T, unsigned More, std::shared_ptr<PosixRegex> &P) {
   if (T.empty()) {
     if (More)
@@ -215,8 +298,24 @@ bool Sed::regex(StringRef T, unsigned More, std::shared_ptr<PosixRegex> &P) {
     P = nullptr;
     return true;
   }
-  std::string Err;
-  P = PosixRegex::compile(T, Flags | More, &Err);
+  // The characters that escapes stand for are part of the expression as if they
+  // were written there: "\x5e" is an anchor, and "\^" is not.
+  std::string R, Err;
+  for (size_t I = 0; I < T.size();) {
+    if (T[I] != '\\' || I + 1 == T.size()) {
+      R += T[I++];
+      continue;
+    }
+    ++I;
+    Escape E = escape(T, I, R);
+    if (E == Escape::Bad)
+      return error("invalid use of \\c");
+    if (E == Escape::None) {
+      R += '\\';
+      R += T[I++];
+    }
+  }
+  P = PosixRegex::compile(R, Flags | More, &Err);
   return P || error(Err);
 }
 
@@ -233,7 +332,6 @@ bool Sed::address(StringRef T, size_t &I, SedAddr &A) {
     while (I < T.size() && (T[I] == ' ' || T[I] == '\t'))
       ++I;
   };
-  bool Digit = I + 1 < T.size() && isDigit(T[I + 1]);
   if (isDigit(T[I])) {
     A.K = SedAddr::Line;
     A.N = Num();
@@ -241,14 +339,17 @@ bool Sed::address(StringRef T, size_t &I, SedAddr &A) {
     if (I < T.size() && T[I] == '~') {
       ++I;
       Space();
-      A.K = SedAddr::Step;
       A.M = Num();
+      // "N~0" is line N.
+      if (A.M)
+        A.K = SedAddr::Step;
     }
   } else if (T[I] == '$') {
     A.K = SedAddr::Last;
     ++I;
-  } else if ((T[I] == '+' || T[I] == '~') && Digit) {
+  } else if (T[I] == '+' || T[I] == '~') {
     A.K = T[I++] == '+' ? SedAddr::Plus : SedAddr::Multiple;
+    Space();
     A.N = Num();
   } else if (T[I] == '/' || T[I] == '\\') {
     char D = '/';
@@ -256,11 +357,11 @@ bool Sed::address(StringRef T, size_t &I, SedAddr &A) {
       return error("unexpected end of the script");
     D = T[I++];
     std::string R;
-    if (!delimited(T, D, I, R))
+    if (D == '\n' || !delimited(T, D, I, R))
       return error("unterminated address regex");
     unsigned More = 0;
-    for (; I < T.size() && (T[I] == 'I' || T[I] == 'M'); ++I)
-      More |= T[I] == 'I' ? PosixRegex::IgnoreCase : PosixRegex::Multiline;
+    for (Space(); I < T.size() && (T[I] == 'I' || T[I] == 'M'); Space())
+      More |= T[I++] == 'I' ? PosixRegex::IgnoreCase : PosixRegex::Multiline;
     A.K = SedAddr::RE;
     return regex(R, More, A.P);
   }
@@ -294,6 +395,7 @@ bool Sed::replacement(StringRef T, SedCmd &C) {
         return error("invalid reference \\" + Twine(D) +
                      " on `s' command's RHS");
       Add(Piece::Group, D - '0');
+      C.MaxGroup = std::max<unsigned>(C.MaxGroup, D - '0');
       continue;
     }
     switch (D) {
@@ -315,39 +417,25 @@ bool Sed::replacement(StringRef T, SedCmd &C) {
     case 'n':
       Text("\n");
       break;
-    case 't':
-      Text("\t");
-      break;
     case 'a':
-      Text("\a");
-      break;
     case 'f':
-      Text("\f");
-      break;
     case 'r':
-      Text("\r");
-      break;
+    case 't':
     case 'v':
-      Text("\v");
-      break;
     case 'c':
-      if (I + 1 >= T.size())
-        return error("stray \\c");
-      Text(std::string(1, toUpper(T[++I]) ^ 0x40));
-      break;
-    case 'x':
     case 'd':
-    case 'o': {
-      unsigned Radix = D == 'x' ? 16 : D == 'd' ? 10 : 8, V;
-      size_t E = I + 1, Max = D == 'x' ? 2 : 3;
-      while (E < T.size() && E - I - 1 < Max && hexDigitValue(T[E]) < Radix)
-        ++E;
-      if (T.slice(I + 1, E).getAsInteger(Radix, V)) {
+    case 'o':
+    case 'x': {
+      std::string R;
+      Escape E = escape(T, I, R);
+      if (E == Escape::Bad)
+        return error("invalid use of \\c");
+      if (E == Escape::Done) {
+        Text(R);
+        --I;
+      } else {
         Text(T.substr(I, 1));
-        break;
       }
-      Text(std::string(1, static_cast<char>(V)));
-      I = E - 1;
       break;
     }
     default:
@@ -361,13 +449,19 @@ bool Sed::openW(const std::string &N) {
   if (N.empty())
     return error("missing filename in r/R/w/W commands");
   auto &W = WFiles[N];
-  if (W || N == "/dev/stdout")
+  if (W)
     return true;
+  if (N == "/dev/stdout") {
+    W = std::make_unique<SedOutput>(S);
+    return true;
+  }
   std::string Err;
   FileRef F =
       N == "/dev/stderr" ? fdOf(S, 2) : S.open(N, OpenMode::Write, &Err);
-  if (!F)
-    return S.fail("sed", "couldn't open file " + N + ": " + Err, 4) == 0;
+  if (!F) {
+    BadScript = S.fail("sed", "couldn't open file " + N + ": " + Err, 4);
+    return false;
+  }
   W = std::make_unique<SedOutput>(F);
   return true;
 }
@@ -384,7 +478,7 @@ bool Sed::parse(StringRef T) {
     if (I >= T.size())
       break;
     if (T[I] == '#') {
-      if (I == 0 && (T == "#n" || T.starts_with("#n\n")))
+      if (I == 0 && T.starts_with("#n"))
         Quiet = true;
       I = std::min(T.find('\n', I), T.size());
       continue;
@@ -407,6 +501,8 @@ bool Sed::parse(StringRef T) {
     if (C.A1.K == SedAddr::Line && C.A1.N == 0 && C.A2.K != SedAddr::RE)
       return error("invalid usage of line address 0");
     while (I < T.size() && T[I] == '!') {
+      if (C.Negate)
+        return error("multiple `!'s");
       C.Negate = true;
       ++I;
       Space();
@@ -414,6 +510,14 @@ bool Sed::parse(StringRef T) {
     if (I >= T.size())
       return error("missing command");
     C.C = T[I++];
+    // A label ends at a space, too.
+    auto Label = [&](StringRef Ends) {
+      Space();
+      size_t E = std::min(T.find_first_of(Ends, I), T.size());
+      std::string L = T.slice(I, E).str();
+      I = E;
+      return L;
+    };
     switch (C.C) {
     case '{':
       Blocks.push_back(Cmds.size());
@@ -429,24 +533,21 @@ bool Sed::parse(StringRef T) {
     case ':': {
       if (C.A1.K != SedAddr::None)
         return error(": doesn't want any addresses");
-      Space();
-      size_t E = std::min(T.find_first_of("\n;", I), T.size());
-      std::string L = T.slice(I, E).trim().str();
+      std::string L = Label(" \t\r\n;}");
       if (L.empty())
         return error("\":\" lacks a label");
       Labels[L] = Cmds.size();
-      I = E;
       continue;
     }
     case 'b':
     case 't':
-    case 'T': {
+    case 'T':
       Space();
-      size_t E = std::min(T.find_first_of("\n;}", I), T.size());
-      C.Text = T.slice(I, E).trim().str();
-      I = E;
-      break;
-    }
+      if (I < T.size() && T[I] == '#')
+        break;
+      C.Text = Label(" \t\r\n;}");
+      Cmds.push_back(std::move(C));
+      continue;
     case 'a':
     case 'i':
     case 'c': {
@@ -454,23 +555,27 @@ bool Sed::parse(StringRef T) {
       if (I >= T.size())
         return error("expected \\ after `a', `c' or `i'");
       if (T[I] == '\\') {
-        ++I;
-        size_t Save = I;
-        Space();
-        if (I < T.size() && T[I] == '\n') {
-          ++I;
-        } else {
-          I = Save; // "a\  text" keeps its spaces
-          if (I >= T.size())
-            break; // no text at all
-        }
+        // Without a line for the text, there is none, not even an empty one.
+        if (++I >= T.size())
+          break;
+        if (T[I] == '\n')
+          ++I; // and "a\  text" keeps its spaces
       }
       while (I < T.size() && T[I] != '\n') {
-        if (T[I] == '\\' && I + 1 < T.size()) {
-          size_t K = StringRef("afnrtv").find(T[++I]);
-          if (K != StringRef::npos) {
-            C.Text += "\a\f\n\r\t\v"[K];
+        if (T[I] == '\\') {
+          // The script ends where a line should follow.
+          if (I + 1 == T.size()) {
             ++I;
+            break;
+          }
+          if (T[++I] == 'n') {
+            C.Text += '\n';
+            ++I;
+            continue;
+          }
+          size_t Next = I;
+          if (escape(T, Next, C.Text) == Escape::Done) {
+            I = Next;
             continue;
           }
         }
@@ -489,6 +594,8 @@ bool Sed::parse(StringRef T) {
       I = E;
       if (C.Text.empty())
         return error("missing filename in r/R/w/W commands");
+      if (sandboxed())
+        return false;
       if (toLower(C.C) == 'w' && !openW(C.Text))
         return false;
       break;
@@ -497,8 +604,22 @@ bool Sed::parse(StringRef T) {
     case 'y': {
       char D = I < T.size() ? T[I++] : '\n';
       std::string RE, To;
+      if (C.C == 'y') {
+        std::string From;
+        if (D == '\n' || D == '\\' || !characters(T, D, I, From) ||
+            !characters(T, D, I, To))
+          return error("unterminated `y' command");
+        size_t A = 0, B = 0;
+        while (A < From.size() && B < To.size()) {
+          unsigned Ch = nextChar(From, A);
+          C.Map.try_emplace(Ch, nextChar(To, B));
+        }
+        if (A < From.size() || B < To.size())
+          return error("strings for `y' command are different lengths");
+        break;
+      }
       if (D == '\n' || D == '\\' || !delimited(T, D, I, RE))
-        return error("unterminated `" + Twine(C.C) + "' command");
+        return error("unterminated `s' command");
       // The text keeps its escapes, but "\D" is D.
       bool Closed = false;
       while (I < T.size() && !Closed) {
@@ -506,59 +627,32 @@ bool Sed::parse(StringRef T) {
           Closed = true;
           ++I;
         } else if (T[I] == '\\' && I + 1 < T.size()) {
-          if (T[I + 1] == D && D != '&' && !isDigit(D))
+          if (T[I + 1] == D && D != '&')
             To += D;
           else
             To += T.substr(I, 2);
           I += 2;
+        } else if (T[I] == '\n') {
+          break;
         } else {
           To += T[I++];
         }
       }
       if (!Closed)
-        return error("unterminated `" + Twine(C.C) + "' command");
-      if (C.C == 'y') {
-        auto Chars = [&](StringRef X) {
-          std::vector<unsigned> L;
-          for (size_t K = 0; K < X.size();) {
-            if (X[K] == '\\' && K + 1 < X.size() &&
-                (X[K + 1] == 'n' || X[K + 1] == 't' || X[K + 1] == '\\' ||
-                 X[K + 1] == 'r')) {
-              char E = X[K + 1];
-              L.push_back(E == 'n'   ? '\n'
-                          : E == 't' ? '\t'
-                          : E == 'r' ? '\r'
-                                     : E);
-              K += 2;
-            } else {
-              L.push_back(decodeChar(X, K));
-            }
-          }
-          return L;
-        };
-        // The delimiter was quoted for a regular expression.
-        std::string From;
-        for (size_t K = 0; K < RE.size(); ++K) {
-          if (RE[K] == '\\' && K + 1 < RE.size() && RE[K + 1] == D)
-            ++K;
-          From += RE[K];
-        }
-        std::vector<unsigned> A = Chars(From), B = Chars(To);
-        if (A.size() != B.size())
-          return error("strings for `y' command are different lengths");
-        for (size_t K = 0; K < A.size(); ++K)
-          C.Map.try_emplace(A[K], B[K]);
-        break;
-      }
+        return error("unterminated `s' command");
       unsigned More = 0;
+      bool HasNth = false;
       for (bool Go = true; Go && I < T.size();) {
         switch (T[I]) {
         case 'g':
-          C.Global = true;
+        case 'p': {
+          bool &Flag = T[I] == 'g' ? C.Global : C.Print;
+          if (Flag)
+            return error("multiple `" + Twine(T[I]) +
+                         "' options to `s' command");
+          Flag = true;
           break;
-        case 'p':
-          C.Print = true;
-          break;
+        }
         case 'i':
         case 'I':
           More |= PosixRegex::IgnoreCase;
@@ -573,13 +667,14 @@ bool Sed::parse(StringRef T) {
           size_t E = std::min(T.find('\n', I), T.size());
           C.Text = T.slice(I, E).str();
           I = E;
-          if (!openW(C.Text))
+          if (sandboxed() || !openW(C.Text))
             return false;
           Go = false;
           continue;
         }
         case ' ':
         case '\t':
+          break;
         case '\r':
         case '\n':
         case ';':
@@ -590,6 +685,9 @@ bool Sed::parse(StringRef T) {
         default:
           if (!isDigit(T[I]))
             return error("unknown option to `s'");
+          if (HasNth)
+            return error("multiple number options to `s' command");
+          HasNth = true;
           C.Nth = 0;
           while (I < T.size() && isDigit(T[I]))
             C.Nth = C.Nth * 10 + (T[I++] - '0');
@@ -616,6 +714,35 @@ bool Sed::parse(StringRef T) {
       I = E;
       break;
     }
+    case 'l': {
+      Space();
+      size_t E = I, N;
+      while (E < T.size() && isDigit(T[E]))
+        ++E;
+      if (E > I)
+        C.Width = T.slice(I, E).getAsInteger(10, N) ? 0 : N;
+      I = E;
+      break;
+    }
+    case 'v': {
+      // What version of GNU sed the script needs.
+      std::string Needed = Label(" \t\r\n;}");
+      StringRef V = Needed;
+      constexpr unsigned Known[] = {4, 9, 0};
+      int Newer = 0;
+      for (unsigned K : Known) {
+        auto [First, Rest] = V.split('.');
+        unsigned N = 0;
+        if (!First.empty() && First.getAsInteger(10, N))
+          Newer = 1;
+        if (!Newer)
+          Newer = N > K ? 1 : N < K ? -1 : 0;
+        V = Rest;
+      }
+      if (Newer > 0)
+        return error("the script needs a newer version of sed");
+      continue;
+    }
     case '=':
     case 'd':
     case 'D':
@@ -624,7 +751,6 @@ bool Sed::parse(StringRef T) {
     case 'G':
     case 'h':
     case 'H':
-    case 'l':
     case 'n':
     case 'N':
     case 'p':
@@ -633,9 +759,9 @@ bool Sed::parse(StringRef T) {
     case 'z':
       break;
     default:
-      return error((C.C == 'e' || C.C == 'v' ? "unsupported command: `"
-                                             : "unknown command: `") +
-                   Twine(C.C) + "'");
+      return error(
+          (C.C == 'e' ? "unsupported command: `" : "unknown command: `") +
+          Twine(C.C) + "'");
     }
     char Which = C.C;
     if (Which != '}')
@@ -660,8 +786,10 @@ bool Sed::finish() {
         continue;
       }
       auto It = Labels.find(C.Text);
-      if (It == Labels.end())
+      if (It == Labels.end()) {
+        BadScript = 4;
         return error("can't find label for jump to `" + C.Text + "'");
+      }
       C.Jump = It->second;
     }
   return true;
@@ -671,26 +799,79 @@ bool Sed::finish() {
 // Input
 //===----------------------------------------------------------------------===//
 
+std::shared_ptr<LineReader> Sed::standardInput() {
+  // Both "-" and "R /dev/stdin" take lines from it.
+  if (!StdIn)
+    StdIn = std::make_shared<LineReader>(openInput(S, "-", nullptr), &StdOut->W,
+                                         Delim);
+  return StdIn;
+}
+
+/// Replaces FileName by what it leads to.
+bool Sed::followLinks() {
+  std::string First = FileName;
+  for (int Links = 0; isLink(S.path(FileName)); ++Links) {
+    SmallString<128> To;
+    std::error_code EC =
+        Links == 40
+            ? std::make_error_code(std::errc::too_many_symbolic_link_levels)
+            : sys::fs::readlink(S.path(FileName), To);
+    if (!EC && !sys::path::is_absolute(To)) {
+      size_t Dir = FileName.size() - sys::path::filename(FileName).size();
+      To.insert(To.begin(), FileName.begin(), FileName.begin() + Dir);
+    }
+    if (!EC && !fileExists(S.path(std::string(To))))
+      EC = std::make_error_code(std::errc::no_such_file_or_directory);
+    if (EC)
+      return fatal("couldn't follow the link " + First + ": " + EC.message(),
+                   4);
+    FileName = std::string(To);
+  }
+  return true;
+}
+
 /// Opens the next file that can be read.
 bool Sed::open() {
   In.reset();
   while (NextFile < Files.size()) {
     FileName = Files[NextFile++];
-    std::string Err;
-    FileRef F = openInput(S, FileName, &Err);
-    if (!F && FileName != "-") {
+    if (FileName == "-" && !InPlace) {
+      In = standardInput();
+      return true;
+    }
+    if (FollowLinks && !followLinks())
+      return false;
+    std::string P = S.path(FileName), Err;
+    if (InPlace && fileExists(P, /*Follow=*/true) &&
+        !sys::fs::is_regular_file(P))
+      return fatal("couldn't edit " + FileName + ": not a regular file", 4);
+    if (sys::fs::is_directory(P))
+      return fatal("error reading " + FileName + ": Is a directory", 4);
+    FileRef F = S.open(FileName, OpenMode::Read, &Err);
+    if (!F) {
       RC = S.fail("sed", "can't read " + FileName + ": " + Err, 2);
       continue;
     }
-    In = std::make_unique<LineReader>(F, &StdOut->W, Delim);
+    In = std::make_shared<LineReader>(F, &StdOut->W, Delim);
     return true;
   }
   return false;
 }
 
+/// Part of a file must not pass for all of it.
+bool Sed::readFailed(const LineReader &R, StringRef Name) {
+  if (!R.Error)
+    return false;
+  fatal("error reading " + (Name == "-" ? "stdin" : Name) + ": " +
+            R.Error.message(),
+        4);
+  return true;
+}
+
+/// Also true after an error, which sets Fatal.
 bool Sed::isLast() {
   while (!In || !In->more())
-    if (readFailed(FileName) || Separate || !open())
+    if ((In && readFailed(*In, FileName)) || Separate || !open())
       return true;
   return false;
 }
@@ -700,11 +881,11 @@ bool Sed::readLine(bool Join) {
     return false;
   StringRef L;
   In->next(L);
-  if (readFailed(FileName))
+  if (readFailed(*In, FileName))
     return false;
   Ended = !In->Unended;
-  ++LineNo;
   Subst = false;
+  ++LineNo;
   if (Join)
     PS += Delim;
   else
@@ -713,107 +894,117 @@ bool Sed::readLine(bool Join) {
   return true;
 }
 
+/// Prints the pattern space up to the first newline.
+void Sed::printFirst(SedOutput &To) {
+  StringRef L = StringRef(PS).split(Delim).first;
+  To.line(L, Delim, Ended || L.size() < PS.size());
+}
+
+/// Prints the text of i or c.
+void Sed::insert(StringRef Text) {
+  if (Text.consume_back("\n"))
+    Out->line(Text, Delim);
+}
+
 void Sed::flushAppend() {
   for (auto &A : Append) {
-    if (A.first == 'a') {
-      Out->text(A.second);
-      continue;
-    }
-    if (A.first == 'R') {
-      Out->line(A.second, Delim);
-      continue;
-    }
-    std::string E;
-    char Buf[32768];
-    if (FileRef F = openInput(S, A.second == "/dev/stdin" ? "-" : A.second, &E))
-      for (long N; (N = readFD(F->fd(), Buf, sizeof(Buf))) > 0;)
-        Out->text(StringRef(Buf, N));
-    if (readFailed(A.second))
-      break;
+    std::string T, E;
+    if (A.first == 'r')
+      slurp(S,
+            A.second == "/dev/stdin" ? "-"
+            : A.second == "-"        ? "./-"
+                                     : A.second,
+            T, &E);
+    else
+      T = A.second;
+    Out->text(T);
   }
   Append.clear();
   if (Unbuffered)
     Out->W.flush();
 }
 
-void Sed::writeTo(const std::string &N, StringRef T) {
-  auto It = WFiles.find(N);
-  SedOutput *W =
-      It != WFiles.end() && It->second ? It->second.get() : StdOut.get();
-  W->line(T, Delim);
+/// Checks what was written to a file of w.
+bool Sed::written(const std::string &N) {
   // Another command may read it, or may have it open.
-  bool Failed = bool(W->W.Error);
-  W->W.flush();
-  if (!Failed && W->W.Error && W != StdOut.get())
-    die("couldn't write " + N + ": " + W->W.Error.message(), 4);
+  Writer &W = file(N).W;
+  W.flush();
+  return !W.Error ||
+         fatal("couldn't write to " + N + ": " + W.Error.message(), 4);
 }
 
 //===----------------------------------------------------------------------===//
 // Running
 //===----------------------------------------------------------------------===//
 
-bool Sed::hit(SedAddr &A) {
+bool Sed::hit(const SedAddr &A) {
   switch (A.K) {
   case SedAddr::Line:
     return LineNo == A.N;
   case SedAddr::Last:
     return isLast();
   case SedAddr::Step:
-    return A.M ? LineNo >= A.N && (LineNo - A.N) % A.M == 0 : LineNo == A.N;
-  case SedAddr::RE:
-    return matches(A.P);
+    return LineNo >= A.N && (LineNo - A.N) % A.M == 0;
+  case SedAddr::RE: {
+    PosixRegex *RE = lastUsed(A.P);
+    return RE && RE->match(PS);
+  }
   default:
     return true;
   }
 }
 
-bool Sed::selected(SedCmd &C) {
-  if (C.A1.K == SedAddr::None)
-    return true;
-  if (C.A2.K == SedAddr::None)
-    return hit(C.A1);
-  bool Search = C.A2.K == SedAddr::RE || C.A2.K == SedAddr::Last ||
-                C.A2.K == SedAddr::Step;
-  // N and n can go past a line number.
-  if (C.Active) {
-    C.Active = Search ? !hit(C.A2) : LineNo < C.End;
-    return C.A2.K != SedAddr::Line || LineNo <= C.End;
-  }
+/// Whether a range that is not open starts here.
+bool Sed::startsRange(SedCmd &C) {
   if (C.A1.K == SedAddr::Line) {
-    if (C.Used || LineNo < C.A1.N)
-      return false;
-    C.Used = true;
-    if (LineNo > C.A1.N && C.A2.K == SedAddr::Line && LineNo > C.A2.N)
+    // n and N may have taken the line that the range should start with; what is
+    // left of the range still counts.
+    if (C.Range == SedCmd::Over || LineNo < C.A1.N ||
+        (LineNo > C.A1.N && C.A2.K == SedAddr::Line && LineNo > C.A2.N))
       return false;
   } else if (!hit(C.A1)) {
     return false;
   }
-  switch (C.A2.K) {
-  case SedAddr::RE:
-  case SedAddr::Step:
-    C.Active = true;
-    break;
-  case SedAddr::Last:
-    C.Active = !isLast();
-    break;
-  default:
-    C.End = C.A2.K == SedAddr::Plus ? LineNo + C.A2.N
-            : C.A2.K == SedAddr::Multiple
-                ? (C.A2.N ? (LineNo + C.A2.N - 1) / C.A2.N * C.A2.N : LineNo)
-                : C.A2.N;
-    C.Active = LineNo < C.End;
-  }
+  if (C.A2.K == SedAddr::Plus)
+    C.End = LineNo + std::min(C.A2.N, SIZE_MAX - LineNo);
+  else if (C.A2.K == SedAddr::Multiple) // always one after this line
+    C.End = C.A2.N ? (LineNo / C.A2.N + 1) * C.A2.N : LineNo;
   return true;
 }
 
-bool Sed::substitute(SedCmd &C) {
-  if (C.P)
-    LastRE = C.P;
-  if (!LastRE) {
-    die("no previous regular expression", 1);
-    return false;
+/// Whether this line is the last one of an open range.
+bool Sed::endsRange(const SedCmd &C) {
+  switch (C.A2.K) {
+  case SedAddr::Line:
+    return LineNo >= C.A2.N;
+  case SedAddr::Plus:
+  case SedAddr::Multiple:
+    return LineNo >= C.End;
+  default:
+    return hit(C.A2);
   }
-  std::shared_ptr<PosixRegex> P = LastRE;
+}
+
+bool Sed::selected(SedCmd &C) {
+  if (!C.isRange())
+    return hit(C.A1);
+  bool Starts = C.Range != SedCmd::Open;
+  if (Starts && !startsRange(C))
+    return false;
+  // An expression is not tried on the line that starts the range.
+  bool Ends = !(Starts && C.A2.K == SedAddr::RE) && endsRange(C);
+  if (!Ends)
+    C.Range = SedCmd::Open;
+  else
+    C.Range = C.A1.K == SedAddr::Line ? SedCmd::Over : SedCmd::Waiting;
+  // Once n or N went past the line that a number names, the range is over.
+  return Starts || C.A2.K != SedAddr::Line || LineNo <= C.A2.N;
+}
+
+bool Sed::substitute(SedCmd &C) {
+  PosixRegex *P = lastUsed(C.P);
+  if (!P)
+    return false;
   StringRef In = PS;
   std::string New;
   size_t Pos = 0, Copied = 0, Count = 0;
@@ -824,6 +1015,10 @@ bool Sed::substitute(SedCmd &C) {
     size_t B = M[0].data() - In.data(), E = B + M[0].size();
     // No empty match right behind the one before.
     if (!(B == E && B == LastEnd) && ++Count >= C.Nth) {
+      if (C.MaxGroup > P->groups())
+        return fatal("invalid reference \\" + Twine(C.MaxGroup) +
+                         " on `s' command's RHS",
+                     1);
       Any = true;
       New += In.slice(Copied, B);
       Copied = E;
@@ -846,14 +1041,15 @@ bool Sed::substitute(SedCmd &C) {
           continue;
         }
         for (size_t K = 0; K < T.size();) {
-          unsigned Ch = decodeChar(T, K);
+          unsigned Ch = nextChar(T, K);
           int How = One != Piece::Stop ? One : Case;
           One = Piece::Stop;
-          if (How == Piece::Upper || How == Piece::UpperOne)
+          bool Letter = Ch < 0x80 || !(Flags & PosixRegex::Bytes);
+          if (Letter && (How == Piece::Upper || How == Piece::UpperOne))
             Ch = upperChar(Ch);
-          else if (How == Piece::Lower || How == Piece::LowerOne)
+          else if (Letter && (How == Piece::Lower || How == Piece::LowerOne))
             Ch = lowerChar(Ch);
-          encodeChar(Ch, New);
+          addChar(Ch, New);
         }
       }
       if (!C.Global)
@@ -864,7 +1060,7 @@ bool Sed::substitute(SedCmd &C) {
     if (B == E) {
       if (Pos >= In.size())
         break;
-      decodeChar(In, Pos);
+      nextChar(In, Pos);
     }
   }
   if (!Any)
@@ -875,11 +1071,11 @@ bool Sed::substitute(SedCmd &C) {
 }
 
 /// The unambiguous form that l prints.
-static std::string visible(StringRef T, size_t Width) {
+static std::string visible(StringRef T, size_t Width, char Delim) {
   std::string Out, Line;
   auto Put = [&](StringRef X) {
-    if (Width > 1 && Line.size() + X.size() > Width - 1) {
-      Out += Line + "\\\n";
+    if (Width && Line.size() + X.size() > Width - 1) {
+      Out += Line + "\\" + Delim;
       Line.clear();
     }
     Line += X;
@@ -899,27 +1095,39 @@ static std::string visible(StringRef T, size_t Width) {
   return Out + Line + "$";
 }
 
+void Sed::startInput() {
+  LineNo = 0;
+  Hold.clear();
+  for (SedCmd &C : Cmds)
+    C.Range = C.isOpenAtStart() ? SedCmd::Open : SedCmd::Waiting;
+  // R starts again with the first line of a file.
+  for (auto &[Name, R] : RFiles)
+    if (Name != "/dev/stdin" && sys::fs::is_regular_file(S.path(Name)))
+      R->restart();
+}
+
 int Sed::lines() {
+  startInput();
   bool Restart = false;
   while (Out->W.ok() && (Restart || readLine(false))) {
     Restart = false;
     bool Delete = false;
     for (size_t PC = 0; PC < Cmds.size() && !Delete;) {
       SedCmd &C = Cmds[PC];
-      bool Hit = selected(C) != C.Negate;
+      bool Selected = selected(C);
       if (Fatal)
-        return RC;
-      if (!Hit) {
+        return Fatal;
+      if (Selected == C.Negate) {
         PC = C.C == '{' ? C.Jump : PC + 1;
         continue;
       }
       ++PC;
       switch (C.C) {
       case '=':
-        Out->text(std::to_string(LineNo) + "\n");
+        Out->line(std::to_string(LineNo), Delim);
         break;
       case 'F':
-        Out->text(FileName + "\n");
+        Out->line(FileName, Delim);
         break;
       case 'a':
       case 'r':
@@ -927,22 +1135,31 @@ int Sed::lines() {
         break;
       case 'R': {
         auto &R = RFiles[C.Text];
-        std::string Err;
-        if (!R)
-          R = std::make_unique<LineReader>(
-              openInput(S, C.Text == "/dev/stdin" ? "-" : C.Text, &Err),
-              nullptr, Delim);
-        if (StringRef L; R->next(L))
-          Append.push_back({'R', L.str()});
-        readFailed(C.Text);
+        if (!R && C.Text == "/dev/stdin")
+          R = standardInput();
+        if (!R) {
+          std::string Err;
+          if (sys::fs::is_directory(S.path(C.Text)))
+            return fatal("error reading " + C.Text + ": Is a directory", 4),
+                   Fatal;
+          R = std::make_shared<LineReader>(S.open(C.Text, OpenMode::Read, &Err),
+                                           nullptr, Delim);
+        }
+        StringRef L;
+        bool Have = R->next(L);
+        if (readFailed(*R, C.Text))
+          return Fatal;
+        if (Have)
+          Append.push_back(
+              {C.C, L.str() + (R->Unended ? "" : std::string(1, Delim))});
         break;
       }
       case 'i':
-        Out->text(C.Text);
+        insert(C.Text);
         break;
       case 'c':
-        if (C.A2.K == SedAddr::None || !C.Active || C.Negate)
-          Out->text(C.Text);
+        if (C.Range != SedCmd::Open || C.Negate)
+          insert(C.Text);
         Delete = true;
         break;
       case 'b':
@@ -968,31 +1185,38 @@ int Sed::lines() {
       }
       case 'g':
         PS = Hold;
+        Ended = HoldEnded;
         break;
       case 'G':
         PS += Delim + Hold;
+        Ended = HoldEnded;
         break;
       case 'h':
         Hold = PS;
+        HoldEnded = Ended;
         break;
       case 'H':
         Hold += Delim + PS;
+        HoldEnded = Ended;
         break;
       case 'x':
         std::swap(PS, Hold);
+        std::swap(Ended, HoldEnded);
         break;
       case 'z':
         PS.clear();
         break;
       case 'l':
-        Out->text(visible(PS, 70) + "\n");
+        Out->line(visible(PS, C.Width.value_or(Width), Delim), Delim);
         break;
       case 'n':
       case 'N':
         // Without another line, both end the script (and the file, if each is
         // edited on its own).
         if (isLast()) {
-          if (!Quiet && !Fatal)
+          if (Fatal)
+            return Fatal;
+          if (!Quiet)
             print();
           Delete = true;
           break;
@@ -1000,90 +1224,91 @@ int Sed::lines() {
         if (C.C == 'n' && !Quiet)
           print();
         flushAppend();
-        readLine(C.C == 'N');
+        if (!readLine(C.C == 'N'))
+          return Fatal;
         break;
       case 'p':
         print();
         break;
       case 'P':
-        Out->line(StringRef(PS).split(Delim).first, Delim);
+        printFirst(*Out);
         break;
       case 'q':
       case 'Q':
         if (C.C == 'q') {
           if (!Quiet)
             print();
+          Out->text(""); // the last line gets its newline
           flushAppend();
         }
         return C.Exit;
       case 'w':
-        writeTo(C.Text, PS);
-        break;
       case 'W':
-        writeTo(C.Text, StringRef(PS).split(Delim).first);
+        // It may be the standard output.
+        StdOut->W.flush();
+        if (C.C == 'w')
+          file(C.Text).line(PS, Delim, Ended);
+        else
+          printFirst(file(C.Text));
+        if (!written(C.Text))
+          return Fatal;
         break;
       case 'y': {
         std::string New;
         for (size_t K = 0; K < PS.size();) {
-          unsigned Ch = decodeChar(PS, K);
+          unsigned Ch = nextChar(PS, K);
           auto It = C.Map.find(Ch);
-          encodeChar(It == C.Map.end() ? Ch : It->second, New);
+          addChar(It == C.Map.end() ? Ch : It->second, New);
         }
         PS = std::move(New);
         break;
       }
       case 's':
-        if (!substitute(C))
+        if (!substitute(C)) {
+          if (Fatal)
+            return Fatal;
           break;
+        }
         Subst = true;
         if (C.Print)
           print();
-        if (!C.Text.empty())
-          writeTo(C.Text, PS);
+        if (!C.Text.empty()) {
+          StdOut->W.flush();
+          file(C.Text).line(PS, Delim, Ended);
+          if (!written(C.Text))
+            return Fatal;
+        }
         break;
       }
-      if (Fatal)
-        return RC;
     }
     if (!Quiet && !Delete)
       print();
-    flushAppend();
+    // Without a new line to read, D goes on before the text of a and r.
+    if (!Restart)
+      flushAppend();
   }
-  return Fatal ? RC : -1;
+  return Fatal ? Fatal : -1;
 }
 
 int Sed::run(const Strings &L) {
   if (!finish())
-    return 1;
+    return BadScript;
   Files = L;
+  if (Files.empty() && InPlace)
+    return S.fail("sed", "no input files", 4);
   if (Files.empty())
     Files.push_back("-");
   StdOut = std::make_unique<SedOutput>(S);
   Out = StdOut.get();
   int Exit = -1;
-  if (!Separate) {
-    startRanges();
+  if (!Separate)
     Exit = lines();
-    return Exit > 0 ? Exit : RC;
-  }
-  while (Exit < 0 && open()) {
-    // Each file is one on its own.  What R has taken from a pipe is gone.
-    LineNo = 0;
-    Hold.clear();
-    startRanges();
-    std::unique_ptr<LineReader> Std = std::move(RFiles["/dev/stdin"]);
-    RFiles.clear();
-    RFiles["/dev/stdin"] = std::move(Std);
+  while (Separate && Exit < 0 && open()) {
     if (!InPlace) {
       Exit = lines();
       continue;
     }
     std::string P = S.path(FileName);
-    if (FileName == "-" || !sys::fs::is_regular_file(P)) {
-      RC = S.fail("sed", "couldn't edit " + FileName + ": not a regular file",
-                  4);
-      continue;
-    }
     // The file itself changes only once the new one is complete.
     std::string Err, Tmp;
     FileRef F = openTemporary(P, Tmp, &Err, S.Umask);
@@ -1098,9 +1323,9 @@ int Sed::run(const Strings &L) {
     std::error_code EC = New.W.Error;
     F.reset();
     In.reset();
-    if (Fatal) { // the file stays as it was
+    if (Fatal) {
       sys::fs::remove(Tmp);
-      return RC;
+      return Fatal;
     }
     if (!EC)
       if (auto Perm = sys::fs::getPermissions(P))
@@ -1127,12 +1352,14 @@ int Sed::run(const Strings &L) {
                     4);
     }
   }
-  return Exit > 0 ? Exit : RC;
+  // A file that could not be read matters more than the status of q.
+  return Fatal ? Fatal : RC || Exit < 0 ? RC : Exit;
 }
 
 int doSed(ShellState &S, const Strings &Args) {
   Options O;
-  if (!O.parse(S, Args, "nErse:f:uzi::",
+  // The long options without a short one have a letter that is not in the list.
+  if (!O.parse(S, Args, "nErse:f:uzi::bl:",
                {{"quiet", 'n'},
                 {"silent", 'n'},
                 {"expression", 'e'},
@@ -1141,7 +1368,12 @@ int doSed(ShellState &S, const Strings &Args) {
                 {"separate", 's'},
                 {"unbuffered", 'u'},
                 {"null-data", 'z'},
-                {"in-place", 'i'}}))
+                {"zero-terminated", 'z'},
+                {"in-place", 'i'},
+                {"line-length", 'l'},
+                {"binary", 'b'}, // as it always is
+                {"follow-symlinks", 'F'},
+                {"sandbox", 'S'}}))
     return 1;
   std::string Script;
   bool Have = false;
@@ -1152,12 +1384,16 @@ int doSed(ShellState &S, const Strings &Args) {
     } else if (F.first == 'f') {
       std::string Err;
       if (!slurp(S, F.second, Script, &Err))
-        return S.fail("sed", "couldn't open file " + F.second + ": " + Err);
+        return S.fail("sed", "couldn't open file " + F.second + ": " + Err, 4);
       Script += "\n";
       Have = true;
     }
   }
-  if (!Have) {
+  // The newlines only separate the parts; one more at the end would be an empty
+  // line of text for a command like "a\".
+  if (Have) {
+    Script.pop_back();
+  } else {
     if (O.Rest.empty())
       return S.fail("sed", "no script specified");
     Script = O.Rest[0];
@@ -1173,10 +1409,19 @@ int doSed(ShellState &S, const Strings &Args) {
   X.Suffix = O.value('i').str();
   X.Separate = O.has('s') || O.has('i');
   X.Unbuffered = O.has('u');
-  if (O.has('z'))
+  X.Sandbox = O.has('S');
+  X.FollowLinks = O.has('F');
+  if (O.has('l')) {
+    StringRef V = O.value('l');
+    if (V.consumeInteger(10, X.Width))
+      X.Width = 0;
+  }
+  if (O.has('z')) {
     X.Delim = '\0';
+    X.Flags |= PosixRegex::NulLines;
+  }
   if (!X.parse(Script))
-    return 1;
+    return X.BadScript;
   return X.run(O.Rest);
 }
 

@@ -18,8 +18,10 @@
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Unicode.h"
+#include "llvm/Support/xxhash.h"
 #include <bitset>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -32,6 +34,7 @@ namespace gmake {
 //===----------------------------------------------------------------------===//
 
 static constexpr unsigned BadByte = 0x110000;
+static constexpr char BadRepeat[] = "nothing that could be repeated";
 
 unsigned decodeChar(StringRef S, size_t &I) {
   unsigned char B = S[I];
@@ -77,7 +80,7 @@ struct CaseTable {
     for (unsigned C = 0x80; C < 0x1E944; ++C) {
       int F = sys::unicode::foldCharSimple(C);
       // Some signs fold to a letter that is not their counterpart.
-      if (F == static_cast<int>(C) || F < 0x80)
+      if (F == static_cast<int>(C) || F < 0x80 || C == 0xB5 || C == 0x345)
         continue;
       Lower.try_emplace(C, F);
       Upper.try_emplace(F, C);
@@ -88,6 +91,8 @@ struct CaseTable {
       It = Upper.count(It->first) || Upper[It->second] != It->first
                ? Lower.erase(It)
                : std::next(It);
+    Upper[0x3C2] = 0x3A3; // the final sigma
+    Upper.erase(0xDF);    // the sharp s has a capital letter only on demand
   }
 };
 } // namespace
@@ -186,7 +191,8 @@ bool inClass(StringRef Name, unsigned C, bool *Known) {
   case Upper:
     return C < 0x80 ? isUpper(static_cast<char>(C)) : lowerChar(C) != C;
   case Lower:
-    return C < 0x80 ? isLower(static_cast<char>(C)) : upperChar(C) != C;
+    return C < 0x80 ? isLower(static_cast<char>(C))
+                    : C == 0xDF || upperChar(C) != C;
   case Space:
     return isSpaceChar(C);
   case Blank:
@@ -308,6 +314,7 @@ struct PosixRegex::Impl {
   unsigned NumSaved = 0;     // positions that are kept
   SmallVector<bool, 8> Done; // whether a group can be referred to
   bool HasBack = false;
+  std::vector<bool> Referred; // the groups that a back reference is for
   bool OnlyAtStart = false;
   std::string Prefix; // every match starts with it
   bool AllPrefix = false;
@@ -336,6 +343,9 @@ struct PosixRegex::Impl {
     return leaf(Inst::Set, Sets.size() - 1);
   }
   bool ext() const { return Flags & Extended; }
+  bool strict() const { return Flags & Strict; }
+  /// What ends a line for Multiline.
+  unsigned newline() const { return Flags & NulLines ? '\0' : '\n'; }
   /// True if an operator (as in extended expressions) comes next.
   bool isOp(char C, size_t I) const {
     return ext() ? P.substr(I).starts_with(StringRef(&C, 1))
@@ -381,7 +391,7 @@ struct PosixRegex::Impl {
     return C < 128 || !Bytes ? isWordChar(C) : false;
   }
   int kind(unsigned C) const {
-    return C == '\n' ? AfterNewline : isWord(C) ? AfterWord : AfterOther;
+    return C == newline() ? AfterNewline : isWord(C) ? AfterWord : AfterOther;
   }
   int kindBefore(StringRef T, size_t I) const;
   bool holds(int Assert, int Before, unsigned Next) const;
@@ -390,7 +400,7 @@ struct PosixRegex::Impl {
     case Inst::Char:
       return unsigned(C.X) == Ch || (ICase && lowerChar(Ch) == lowerChar(C.X));
     case Inst::Any:
-      return Ch != '\n' || !(Flags & Multiline);
+      return (Ch != '\n' && Ch != newline()) || !(Flags & Multiline);
     case Inst::Set:
       return Sets[C.X].match(Ch, ICase, Bytes);
     default:
@@ -400,9 +410,12 @@ struct PosixRegex::Impl {
   State *state(std::vector<int> PCs, int Before, bool Search);
   Step &step(State &S, unsigned Ch);
   bool exists(StringRef T, size_t From);
-  size_t longest(StringRef T, size_t From);
+  size_t longest(StringRef T, size_t From, size_t *Read = nullptr,
+                 size_t Limit = StringRef::npos);
+  size_t leftmost(StringRef T, size_t From);
   void capture(StringRef T, size_t B, size_t E, SmallVectorImpl<size_t> &Caps);
-  size_t backtrack(StringRef T, size_t From, SmallVectorImpl<size_t> &Caps);
+  size_t backtrack(StringRef T, size_t From, SmallVectorImpl<size_t> &Caps,
+                   size_t Limit = StringRef::npos);
 };
 
 PosixRegex::PosixRegex() : I(std::make_unique<Impl>()) {}
@@ -446,10 +459,14 @@ NodeP PosixRegex::Impl::parseSeq() {
     if (!X)
       return nullptr;
     bool Anchor = X->K == Node::Leaf && X->Code.K == Inst::Assert;
-    Start = false;
+    Start = false; // Only a leading '^' is an anchor in a basic expression.
     // Repetitions; "a**" is the same as "a*".
-    while (At < P.size() && !(Anchor && !ext())) {
+    bool Repeated = false;
+    while (At < P.size() &&
+           !(Anchor && !ext() && !(strict() && isOp('{', At)))) {
       int Min = 0, Max = -1;
+      // In a basic expression, "a*\+" is known, but not "a**" or "a*\{2\}".
+      bool Mark = isOp('+', At) || isOp('?', At);
       if (P[At] == '*')
         ++At;
       else if (op('+'))
@@ -466,6 +483,11 @@ NodeP PosixRegex::Impl::parseSeq() {
         }
       } else
         break;
+      if (strict() && (Anchor || (Repeated && !ext() && !Mark))) {
+        Error = BadRepeat;
+        return nullptr;
+      }
+      Repeated = true;
       auto R = std::make_unique<Node>();
       R->K = Node::Repeat;
       R->Min = Min;
@@ -498,7 +520,7 @@ bool PosixRegex::Impl::parseBounds(int &Min, int &Max) {
   }
   // In an extended expression a brace that starts no bounds is a character.
   if (!Has || !op('}')) {
-    if (!ext())
+    if (!ext() || strict())
       Error = "invalid content of \\{\\}";
     return false;
   }
@@ -522,6 +544,8 @@ NodeP PosixRegex::Impl::parseEscape() {
     if (Word)
       S.add('_', '_');
     S.Negated = Not;
+    if (Not && (Flags & Multiline) && (Flags & NulLines))
+      S.add(newline(), newline());
     return set(std::move(S));
   };
   auto Number = [&](unsigned Radix, size_t Max) -> NodeP {
@@ -603,6 +627,8 @@ NodeP PosixRegex::Impl::parseEscape() {
       return nullptr;
     }
     HasBack = true;
+    Referred.resize(10);
+    Referred[D - '0'] = true;
     At += 2;
     return leaf(Inst::Back, D - '0');
   }
@@ -632,15 +658,24 @@ NodeP PosixRegex::Impl::parseAtom(bool Start) {
     N->Kids.push_back(std::move(X));
     return N;
   }
-  if (isOp(')', At) && !ext()) {
+  if (isOp(')', At) && (!ext() || strict())) {
     Error = "unmatched ) or \\)";
     return nullptr;
   }
   char C = P[At];
+  if (strict() && (isOp('{', At) || (ext() && StringRef("*+?").contains(C)))) {
+    Error = BadRepeat;
+    return nullptr;
+  }
   if (C == '[') {
     CharSet S;
     if (!parseBracket(S))
       return nullptr;
+    // REG_NEWLINE: a nonmatching list doesn't match a newline.
+    if (S.Negated && (Flags & Multiline)) {
+      S.add('\n', '\n');
+      S.add(newline(), newline());
+    }
     return set(std::move(S));
   }
   if (C == '\\')
@@ -663,10 +698,17 @@ NodeP PosixRegex::Impl::parseAtom(bool Start) {
 
 bool PosixRegex::Impl::parseBracket(CharSet &S) {
   size_t I = At + 1;
+  if (strict()) {
+    // This is a mistake for [[:alpha:]], and never meant as it stands.
+    StringRef T = P.substr(P.substr(I).starts_with("^") ? I + 1 : I);
+    T = T.take_until([](char C) { return C == ']'; });
+    if (T.size() > 2 && T.front() == ':' && T.back() == ':') {
+      Error = ("a character class is [[" + T + "]], not [" + T + "]").str();
+      return false;
+    }
+  }
   if (I < P.size() && P[I] == '^') {
     S.Negated = true;
-    if (Flags & Multiline)
-      S.add('\n', '\n');
     ++I;
   }
   bool First = true;
@@ -729,17 +771,23 @@ bool PosixRegex::Impl::parseBracket(CharSet &S) {
     if (P[I] == ']' && !First)
       break;
     First = false;
+    size_t Was = I;
     int A, B;
     if (!Item(A))
       return false;
+    // Neither a class nor the end of a range can start one.
+    bool Range = I + 1 < P.size() && P[I] == '-' && P[I + 1] != ']';
+    if (Range && strict() && (A < 0 || P.slice(Was, Was + 2) == "[="))
+      return Fail("invalid range end");
     if (A < 0)
       continue;
     B = A;
-    if (I + 1 < P.size() && P[I] == '-' && P[I + 1] != ']') {
+    if (Range) {
       ++I;
       if (!Item(B))
         return false;
-      if (B < A)
+      if (B < A ||
+          (strict() && I + 1 < P.size() && P[I] == '-' && P[I + 1] != ']'))
         return Fail("invalid range end");
     }
     S.add(A, B);
@@ -939,7 +987,7 @@ bool PosixRegex::Impl::holds(int A, int Before, unsigned Next) const {
   case LineStart:
     return Before == AtStart || (Multi && Before == AfterNewline);
   case LineEnd:
-    return Next == End || (Multi && Next == '\n');
+    return Next == End || (Multi && Next == newline());
   case TextStart:
     return Before == AtStart;
   case TextEnd:
@@ -1026,20 +1074,91 @@ bool PosixRegex::Impl::exists(StringRef T, size_t From) {
   return step(*S, End).Accepts;
 }
 
-/// The end of the longest match that starts at From, or npos.
-size_t PosixRegex::Impl::longest(StringRef T, size_t From) {
+/// The end of the longest match that starts at From and ends at Limit or before
+/// it, or npos.  Read grows by what had to be looked at.
+size_t PosixRegex::Impl::longest(StringRef T, size_t From, size_t *Read,
+                                 size_t Limit) {
   size_t Best = StringRef::npos;
   State *S = state({0}, kindBefore(T, From), false);
   for (size_t I = From; I < T.size();) {
     size_t Here = I;
+    if (Here > Limit)
+      return Best;
     Step &R = step(*S, next(T, I));
     if (R.Accepts)
       Best = Here;
     S = R.Next;
-    if (S->PCs.empty())
+    if (S->PCs.empty()) {
+      if (Read)
+        *Read += I - From;
       return Best;
+    }
   }
-  return step(*S, End).Accepts ? T.size() : Best;
+  if (Read)
+    *Read += T.size() - From;
+  return Limit >= T.size() && step(*S, End).Accepts ? T.size() : Best;
+}
+
+/// Where the first match at From or later starts, or npos.  All places are
+/// tried at once: slower for each character, but no character is read twice.
+size_t PosixRegex::Impl::leftmost(StringRef T, size_t From) {
+  size_t Best = StringRef::npos;
+  // Where the program is, and where that began: the earliest comes first.
+  std::vector<std::pair<int, size_t>> Threads, Then;
+  std::vector<int> Work;
+  int Before = kindBefore(T, From);
+  for (size_t I = From;;) {
+    size_t Here = I;
+    unsigned Ch = I < T.size() ? next(T, I) : End;
+    if (Best == StringRef::npos)
+      Threads.push_back({0, Here});
+    if (Threads.empty())
+      return Best;
+    ++Generation;
+    Then.clear();
+    for (auto [PC0, Start] : Threads) {
+      if (Start >= Best)
+        break;
+      Work.push_back(PC0);
+      while (!Work.empty()) {
+        int PC = Work.back();
+        Work.pop_back();
+        if (Mark[PC] == Generation)
+          continue;
+        Mark[PC] = Generation;
+        const Inst &C = Code[PC];
+        switch (C.K) {
+        case Inst::Match:
+          Best = std::min(Best, Start);
+          break;
+        case Inst::Split:
+          Work.push_back(C.Y);
+          Work.push_back(C.X);
+          break;
+        case Inst::Jump:
+          Work.push_back(C.X);
+          break;
+        case Inst::Save:
+        case Inst::Check:
+          Work.push_back(PC + 1);
+          break;
+        case Inst::Assert:
+          if (holds(C.X, Before, Ch))
+            Work.push_back(PC + 1);
+          break;
+        default:
+          if (Ch != End && takes(C, Ch))
+            Then.push_back({PC + 1, Start});
+        }
+      }
+    }
+    if (Ch == End)
+      return Best;
+    std::swap(Threads, Then);
+    while (!Threads.empty() && Threads.back().second >= Best)
+      Threads.pop_back();
+    Before = kind(Ch);
+  }
 }
 
 /// Finds the groups of the match from B to E: of all ways, the one that takes
@@ -1116,7 +1235,8 @@ void PosixRegex::Impl::capture(StringRef T, size_t B, size_t E,
 
 /// The same with back references: tries one way after the other.
 size_t PosixRegex::Impl::backtrack(StringRef T, size_t From,
-                                   SmallVectorImpl<size_t> &Best) {
+                                   SmallVectorImpl<size_t> &Best,
+                                   size_t Limit) {
   struct Entry {
     int PC; // or -1 - the number of a value to restore
     size_t Pos;
@@ -1125,6 +1245,21 @@ size_t PosixRegex::Impl::backtrack(StringRef T, size_t From,
   std::vector<size_t> Caps(NumSaved, StringRef::npos);
   std::vector<size_t> Loop(Code.size(), StringRef::npos);
   size_t BestEnd = StringRef::npos;
+  // After a while it notes where it has been: from the same place, with the
+  // same text in the groups that count, nothing better can come.
+  std::set<std::pair<uint64_t, uint64_t>> Seen;
+  std::vector<size_t> Key;
+  auto New = [&](int PC, size_t Pos) {
+    Key.assign({size_t(PC), Pos});
+    for (size_t G = 1; G < Referred.size(); ++G)
+      if (Referred[G])
+        Key.insert(Key.end(), {Caps[2 * G], Caps[2 * G + 1]});
+    Key.insert(Key.end(), Caps.begin() + 2 * (NumGroups + 1), Caps.end());
+    XXH128_hash_t H =
+        xxh3_128bits(ArrayRef(reinterpret_cast<const uint8_t *>(Key.data()),
+                              Key.size() * sizeof(size_t)));
+    return Seen.insert({H.low64, H.high64}).second;
+  };
   Stack.push_back({0, From});
   for (uint64_t Steps = 0; !Stack.empty() && Steps < 50000000; ++Steps) {
     auto [PC, Pos] = Stack.back();
@@ -1143,17 +1278,21 @@ size_t PosixRegex::Impl::backtrack(StringRef T, size_t From,
       unsigned Ch = Pos < T.size() ? next(T, After) : End;
       switch (C.K) {
       case Inst::Match:
-        if (BestEnd == StringRef::npos || Pos > BestEnd) {
+        if (Pos <= Limit && (BestEnd == StringRef::npos || Pos > BestEnd)) {
           BestEnd = Pos;
           Best.assign(Caps.begin(), Caps.end());
         }
-        if (Pos == T.size())
+        if (BestEnd == std::min(T.size(), Limit))
           return BestEnd;
         Go = false;
         break;
       case Inst::Split:
         if (Loop[PC] == Pos) { // an empty round
           PC = C.Y;
+          break;
+        }
+        if (Steps > 10000 && Seen.size() < 5000000 && !New(PC, Pos)) {
+          Go = false;
           break;
         }
         Stack.push_back({-1 - int(Caps.size() + PC), Loop[PC]});
@@ -1225,13 +1364,15 @@ bool PosixRegex::match(StringRef T, size_t From,
     return true;
   };
   bool Word = M.Flags & Words;
+  size_t Read = 0;
   auto Try = [&](size_t B, bool *Hit) {
     SmallVector<size_t, 20> Caps;
-    size_t E = M.HasBack ? M.backtrack(T, B, Caps) : M.longest(T, B);
+    size_t E = M.HasBack ? M.backtrack(T, B, Caps) : M.longest(T, B, &Read);
     if (E == StringRef::npos)
       return false;
     if (Word) {
-      // Shorter matches at the same place may still be words.
+      // Shorter matches at the same place may still be words, but not an empty
+      // one.
       auto IsWord = [&](size_t End) {
         size_t K = End;
         return M.kindBefore(T, B) != Impl::AfterWord &&
@@ -1243,8 +1384,9 @@ bool PosixRegex::match(StringRef T, size_t From,
         size_t Less = E - 1;
         while (Less > B && !M.Bytes && (T[Less] & 0xC0) == 0x80)
           --Less;
-        E = M.HasBack ? StringRef::npos : M.longest(T.take_front(Less), B);
-        if (E == StringRef::npos)
+        E = M.HasBack ? M.backtrack(T, B, Caps, Less)
+                      : M.longest(T, B, nullptr, Less);
+        if (E == StringRef::npos || E == B)
           return false;
       }
     }
@@ -1278,6 +1420,13 @@ bool PosixRegex::match(StringRef T, size_t From,
     if (B >= T.size())
       return false;
     M.next(T, B);
+    // Long runs that lead to nothing, as with " *$".
+    if (Read > 2 * T.size() + 1000) {
+      Read = 0;
+      B = M.leftmost(T, B);
+      if (B == StringRef::npos)
+        return false;
+    }
   }
 }
 

@@ -12,6 +12,7 @@
 #include "llvm/Support/Path.h"
 #include <deque>
 #include <functional>
+#include <utility>
 
 using namespace llvm;
 
@@ -49,8 +50,8 @@ private:
   bool matches(StringRef L) {
     return any_of(Ps, [&](auto &P) { return P->match(L); });
   }
-  void prefix(StringRef F, size_t N, char Sep);
-  void parts(StringRef F, StringRef L, size_t N);
+  void prefix(StringRef F, size_t N, uint64_t At, char Sep);
+  void parts(StringRef F, StringRef L, size_t N, uint64_t At);
   /// False once nothing more is wanted.
   bool file(const std::string &F, FileRef In);
 };
@@ -152,17 +153,19 @@ void Grep::collect(const std::string &F, bool Top) {
   Files.push_back(F);
 }
 
-void Grep::prefix(StringRef F, size_t N, char Sep) {
+void Grep::prefix(StringRef F, size_t N, uint64_t At, char Sep) {
   if (Names) {
     W.put(F);
     W.put(O.has('Z') ? '\0' : Sep);
   }
   if (O.has('n'))
     W.put(std::to_string(N) + Sep);
+  if (O.has('b'))
+    W.put(std::to_string(At) + Sep);
 }
 
 /// -o: what matched, one part to a line.
-void Grep::parts(StringRef F, StringRef L, size_t N) {
+void Grep::parts(StringRef F, StringRef L, size_t N, uint64_t At) {
   size_t Pos = 0;
   while (Pos <= L.size()) {
     StringRef Best;
@@ -186,7 +189,7 @@ void Grep::parts(StringRef F, StringRef L, size_t N) {
     }
     if (Best.empty())
       return;
-    prefix(F, N, ':');
+    prefix(F, N, At + (Best.data() - L.data()), ':');
     W.put(Best);
     W.put('\n');
     Pos = Best.end() - L.begin();
@@ -198,15 +201,21 @@ bool Grep::file(const std::string &F, FileRef In) {
   std::string Name = F == "-" ? "(standard input)" : F;
   LineReader R(std::move(In), &W, Delim);
   bool Lines = !O.has('q') && !O.has('l') && !O.has('L') && !O.has('c');
-  std::deque<std::pair<size_t, std::string>> Past;
+  struct Line {
+    size_t N;
+    uint64_t At;
+    std::string Text;
+  };
+  std::deque<Line> Past;
   size_t N = 0, Count = 0, Rest = 0, Last = 0;
+  uint64_t At = 0, Next = 0; // where the line starts, and the one after it
   bool Binary = false;
   StringRef L;
-  auto Show = [&](size_t Num, StringRef T, char Sep) {
+  auto Show = [&](size_t Num, uint64_t At, StringRef T, char Sep) {
     if ((Before || After || O.has('A') || O.has('B') || O.has('C')) &&
-        Printed && Num != Last + 1)
+        Printed && (!Last || Num != Last + 1))
       W.put("--\n");
-    prefix(Name, Num, Sep);
+    prefix(Name, Num, At, Sep);
     W.put(T);
     W.put(Delim);
     Printed = true;
@@ -216,6 +225,7 @@ bool Grep::file(const std::string &F, FileRef In) {
     return true;
   while (W.ok() && R.next(L)) {
     ++N;
+    At = std::exchange(Next, Next + L.size() + 1);
     if (Delim == '\n' && !O.has('a') && L.contains('\0')) {
       if (O.has('I')) {
         Count = 0;
@@ -229,9 +239,9 @@ bool Grep::file(const std::string &F, FileRef In) {
         break;
       if (Lines && Rest) {
         --Rest;
-        Show(N, L, '-');
+        Show(N, At, L, '-');
       } else if (Lines && Before) {
-        Past.push_back({N, L.str()});
+        Past.push_back({N, At, L.str()});
         if (Past.size() > Before)
           Past.pop_front();
       }
@@ -255,12 +265,12 @@ bool Grep::file(const std::string &F, FileRef In) {
     }
     if (O.has('o')) {
       if (!O.has('v'))
-        parts(Name, L, N);
+        parts(Name, L, N, At);
     } else {
       for (auto &P : Past)
-        Show(P.first, P.second, '-');
+        Show(P.N, P.At, P.Text, '-');
       Past.clear();
-      Show(N, L, ':');
+      Show(N, At, L, ':');
       Rest = After;
     }
     if (Count >= Max && !Rest)
@@ -341,7 +351,7 @@ int Grep::run() {
   for (const std::string &F : Files) {
     std::string Err;
     FileRef In = openInput(S, F, &Err);
-    if (!In && F != "-") {
+    if (!In) {
       if (!O.has('s'))
         S.fail("grep", F + ": " + Err);
       RC = 2;
@@ -373,13 +383,14 @@ int doGrep(ShellState &S, const Strings &Args) {
     if (X == "--color" || X == "--colour")
       X = "--color=auto";
   Options O;
-  if (!O.parse(S, A, "EFGivnclLqshHwxoarRe:f:m:A:B:C:zZIyU\1:\2:\3:\4:\5",
+  if (!O.parse(S, A, "EFGivnbclLqshHwxoarRe:f:m:A:B:C:zZIyU\1:\2:\3:\4:\5",
                {{"extended-regexp", 'E'},
                 {"fixed-strings", 'F'},
                 {"basic-regexp", 'G'},
                 {"ignore-case", 'i'},
                 {"invert-match", 'v'},
                 {"line-number", 'n'},
+                {"byte-offset", 'b'},
                 {"count", 'c'},
                 {"files-with-matches", 'l'},
                 {"files-without-match", 'L'},

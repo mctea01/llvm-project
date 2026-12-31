@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <map>
+#include <queue>
 #include <set>
 
 using namespace llvm;
@@ -175,7 +176,7 @@ static int doPrintf(ShellState &S, const Strings &Args) {
       }
       std::string Flags;
       ++I;
-      while (I < F.size() && StringRef("-+ #0").contains(F[I]))
+      while (I < F.size() && StringRef("-+ #0'").contains(F[I]))
         Flags += F[I++];
       auto Number = [&]() -> int {
         if (I < F.size() && F[I] == '*') {
@@ -577,16 +578,44 @@ static int doSort(ShellState &S, const Strings &Args) {
   });
   if (RC)
     return RC;
+  std::vector<size_t> Starts;
   for (const std::string &T : Texts) {
     StringRef R = T;
+    Starts.push_back(Lines.size());
     while (!R.empty()) {
       auto [L, Tail] = R.split(Delim);
       Lines.push_back(L);
       R = Tail;
     }
   }
-  std::stable_sort(Lines.begin(), Lines.end(),
-                   [&](StringRef A, StringRef B) { return Compare(A, B) < 0; });
+  if (O.has('m')) {
+    // Each file is taken to be in order, and its lines stay in theirs.
+    Starts.push_back(Lines.size());
+    std::vector<StringRef> All = std::move(Lines);
+    using Head = std::pair<size_t, size_t>; // a file and a line
+    auto After = [&](Head A, Head B) {
+      int C = Compare(All[A.second], All[B.second]);
+      return C ? C > 0 : A.first > B.first;
+    };
+    std::priority_queue<Head, std::vector<Head>, decltype(After)> Next(After);
+    auto Add = [&](size_t File, size_t L) {
+      if (L < Starts[File + 1])
+        Next.push({File, L});
+    };
+    for (size_t I = 0; I + 1 < Starts.size(); ++I)
+      Add(I, Starts[I]);
+    Lines.clear();
+    while (!Next.empty()) {
+      auto [File, L] = Next.top();
+      Next.pop();
+      Lines.push_back(All[L]);
+      Add(File, L + 1);
+    }
+  } else {
+    std::stable_sort(Lines.begin(), Lines.end(), [&](StringRef A, StringRef B) {
+      return Compare(A, B) < 0;
+    });
+  }
   if (Unique)
     Lines.erase(
         std::unique(Lines.begin(), Lines.end(),
@@ -704,11 +733,13 @@ namespace {
 /// A set of tr, in order.
 struct TrSet {
   std::vector<unsigned> L;
-  size_t Fill = StringRef::npos; // where "[c*]" grows
+  size_t Fill = StringRef::npos;                   // where "[c*]" grows
+  std::vector<std::pair<size_t, StringRef>> Cases; // where [:upper:] stands
   unsigned FillChar = 0;
   bool Raw = false; // bytes that are no UTF-8
 
-  bool parse(ShellState &S, StringRef T, bool Bytes, bool Second);
+  /// Second: the last set; Mapped: characters become those in it.
+  bool parse(ShellState &S, StringRef T, bool Bytes, bool Second, bool Mapped);
   void grow(size_t N) {
     if (Fill != StringRef::npos && L.size() < N)
       L.insert(L.begin() + Fill, N - L.size(), FillChar);
@@ -716,7 +747,8 @@ struct TrSet {
 };
 } // namespace
 
-bool TrSet::parse(ShellState &S, StringRef T, bool Bytes, bool Second) {
+bool TrSet::parse(ShellState &S, StringRef T, bool Bytes, bool Second,
+                  bool Mapped) {
   // The characters, and whether a backslash quotes them.
   std::vector<std::pair<unsigned, bool>> C;
   for (size_t I = 0; I < T.size();) {
@@ -770,6 +802,16 @@ bool TrSet::parse(ShellState &S, StringRef T, bool Bytes, bool Second) {
           L.push_back(C[I + 2].first);
         } else {
           bool Known = true;
+          StringRef Case = Name == "upper"   ? "upper"
+                           : Name == "lower" ? "lower"
+                                             : "";
+          if (!Case.empty())
+            Cases.push_back({L.size(), Case});
+          else if (Second && Mapped) {
+            S.fail("tr", "only [:upper:] and [:lower:] can stand in the set "
+                         "that characters become");
+            return false;
+          }
           for (unsigned X = 0; X < 128; ++X)
             if (inClass(Name, X, &Known))
               L.push_back(X);
@@ -782,7 +824,7 @@ bool TrSet::parse(ShellState &S, StringRef T, bool Bytes, bool Second) {
         continue;
       }
     }
-    if (Second && Is(I, '[') && Is(I + 2, '*')) {
+    if (Is(I, '[') && Is(I + 2, '*')) {
       size_t J = I + 3;
       std::string N;
       while (J < C.size() && C[J].first < 128 && isDigit(char(C[J].first)))
@@ -791,6 +833,11 @@ bool TrSet::parse(ShellState &S, StringRef T, bool Bytes, bool Second) {
         unsigned long Count = 0;
         StringRef(N).getAsInteger(StringRef(N).starts_with("0") ? 8 : 10,
                                   Count);
+        if (!Count && (!Second || Fill != StringRef::npos)) {
+          S.fail("tr", Second ? "only one [c*] can stand in a set"
+                              : "[c*] can't stand in the first set");
+          return false;
+        }
         if (Count) {
           L.insert(L.end(), std::min(Count, 0x10FFFFul), C[I + 1].first);
         } else {
@@ -839,8 +886,8 @@ static int doTr(ShellState &S, const Strings &Args) {
   bool Bytes = byteLocale(S);
   for (int Try = 0; Try < 2; ++Try) {
     A = B = TrSet();
-    if (!A.parse(S, O.Rest[0], Bytes, false) ||
-        (N == 2 && !B.parse(S, O.Rest[1], Bytes, true)))
+    if (!A.parse(S, O.Rest[0], Bytes, false, false) ||
+        (N == 2 && !B.parse(S, O.Rest[1], Bytes, true, !Del)))
       return 1;
     if (Bytes || !(A.Raw || B.Raw))
       break;
@@ -852,6 +899,10 @@ static int doTr(ShellState &S, const Strings &Args) {
   std::vector<unsigned> Sorted(InA.begin(), InA.end());
   if (Map) {
     B.grow(Not ? (Bytes ? 256 - Sorted.size() : 1) : A.L.size());
+    if (!Not)
+      for (const auto &C : B.Cases)
+        if (none_of(A.Cases, [&](auto &X) { return X.first == C.first; }))
+          return S.fail("tr", "misaligned [:upper:] or [:lower:]");
     if (B.L.empty())
       return S.fail("tr", "when not truncating set1, string2 must be "
                           "non-empty");
@@ -869,12 +920,15 @@ static int doTr(ShellState &S, const Strings &Args) {
   bool SqueezeNot = N == 1 && Not;
   auto First = [&](unsigned C) { return (InA.count(C) != 0) != Not; };
 
-  FileRef In = fdOf(S, 0);
+  std::string Err;
+  FileRef In = openInput(S, "-", &Err);
+  if (!In)
+    return S.fail("tr", "-: " + Err);
   Writer W(S);
   std::string T;
   char Buf[32768];
   unsigned Last = ~0u;
-  for (long Got = 1; Got > 0 && W.ok() && In;) {
+  for (long Got = 1; Got > 0 && W.ok();) {
     Got = readFD(In->fd(), Buf, sizeof(Buf));
     T.append(Buf, std::max(Got, 0L));
     std::string Out;
@@ -989,6 +1043,8 @@ static int doHeadTail(ShellState &S, const Strings &Args) {
   if (Bad || !Unit)
     return S.fail(Args[0], "invalid number: '" + Given.str() + "'");
   N *= Unit;
+  if (Tail && !Plus && !N)
+    return 0;
   bool Names = (O.Rest.size() > 1 || O.has('v')) && !O.has('q'), First = true;
   return eachInput(S, Args[0], O.Rest, 1, [&](StringRef F, FileRef In) {
     if (Names)
@@ -1292,6 +1348,7 @@ static int doSeq(ShellState &S, const Strings &Args) {
                            : "missing operand");
   long double X[3] = {1, 1, 1};
   int Digits = 0;
+  size_t Whole = 0; // the longest part before a point, as it was given
   for (size_t K = 0; K < N; ++K) {
     const std::string &A = Args[I + K];
     char *End;
@@ -1302,6 +1359,10 @@ static int doSeq(ShellState &S, const Strings &Args) {
     size_t Dot = A.find('.');
     if (Dot != std::string::npos && To != 2)
       Digits = std::max(Digits, static_cast<int>(A.size() - Dot - 1));
+    StringRef Front =
+        StringRef(A).ltrim('+').take_until([](char C) { return C == '.'; });
+    if (To != 1 && Front.find_first_of("eExXpP") == StringRef::npos)
+      Whole = std::max(Whole, Front.size());
   }
   if (X[1] == 0)
     return S.fail("seq", "invalid zero increment");
@@ -1337,7 +1398,8 @@ static int doSeq(ShellState &S, const Strings &Args) {
     return std::string(Buf);
   };
   if (Equal && Format.empty())
-    Width = static_cast<int>(std::max(Text(X[0]).size(), Text(X[2]).size()));
+    Width = static_cast<int>(std::max({Text(X[0]).size(), Text(X[2]).size(),
+                                       Whole + (Digits ? Digits + 1 : 0)}));
   Writer W(S);
   bool Any = false;
   // Half a step of tolerance in the last digit, as 0.1 is not exact.

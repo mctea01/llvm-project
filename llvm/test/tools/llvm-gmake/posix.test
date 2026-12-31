@@ -45,3 +45,34 @@ mkdir f1 f2 f1/d to in; chmod 777 f1/d; chmod 700 to; ln -s "$PWD/to" f2/d
 (trap '' TERM; /bin/sh -c 'kill -TERM $$; echo survived'); /bin/sh -c 'kill -TERM $$; echo no'; echo $?
 # CHECK-NEXT: survived
 # CHECK-NEXT: 143
+# What install puts somewhere can be reached whatever the mask is.
+umask 077; install -d i1/i2 i1/i2/i3 -m 700; echo x > ix; install -D -m 644 ix i4/ix; mode i1 i1/i2 i4 i4/ix
+# CHECK-NEXT: drwxr-xr-x
+# CHECK-NEXT: drwx------
+# CHECK-NEXT: drwxr-xr-x
+# CHECK-NEXT: -rw-r--r--
+# Other names of a file: cp -a leaves them alone, and gzip the file.
+umask 022; echo a > n1; echo b > n2; ln n2 n3; cp -a n1 n2; cat n2 n3; ln n3 n4; gzip n3 2> /dev/null || ls n3
+# CHECK-NEXT: a
+# CHECK-NEXT: b
+# CHECK-NEXT: n3
+mkdir -p way/there; ln -s way link; mv link/ x 2> /dev/null || echo stays; ln -s nofile broken; ls -L broken 2> /dev/null || echo broken
+# CHECK-NEXT: stays
+# CHECK-NEXT: broken
+touch bits; chmod 4755 bits; test -u bits && ! test -g bits && test -O bits && echo bits
+# CHECK-NEXT: bits
+# CDPATH is for names; limits are those of one shell and its programs.
+(CDPATH=way; cd there > /dev/null && basename "$PWD"; cd ../..; cd ./there 2> /dev/null || echo no)
+(ulimit -n 50; ulimit -n; /bin/sh -c 'ulimit -n'); test "$(ulimit -n)" != 50 && echo more
+# CHECK-NEXT: there
+# CHECK-NEXT: no
+# CHECK-NEXT: 50
+# CHECK-NEXT: 50
+# CHECK-NEXT: more
+# Descriptors that the program came with, and those it came without.
+self=$(command -v llvm-gmake)
+/bin/sh -c '"$0" --applet cat /dev/fd/5; "$0" --applet sh -c "echo 6 >&6; exec 6>&-; /bin/sh -c \"echo no >&6\" 2> /dev/null"' "$self" 5< bits 6>&1; echo $?
+printf 'all: ; @cat; echo done\n' > in.mk; /bin/sh -c '"$0" -f in.mk <&- 2>&-' "$self"
+# CHECK-NEXT: 6
+# CHECK-NEXT: {{[1-9].*}}
+# CHECK-NEXT: done

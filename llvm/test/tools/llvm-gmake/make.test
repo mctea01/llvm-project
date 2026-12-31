@@ -28,6 +28,43 @@ part: ; echo part > part
 half: whole ; echo half > half; false
 whole: ; echo whole > whole
 
+# An intermediate file that was there stays, and so does one that a rule makes
+# whose pattern is precious; another pattern that matches the name is no reason.
+# RUN: touch old.b new.a more.a
+# RUN: llvm-gmake -f inter.mk 2>&1 | FileCheck --check-prefix=INTER --match-full-lines %s
+#--- inter.mk
+.PRECIOUS: %.b %
+.INTERMEDIATE: old.b
+all: old.c new.c more.d
+old.c: old.b ; cp old.b old.c
+%.c: %.b ; cp $< $@
+%.b: %.a ; cp $< $@
+%.d: %.x ; cp $< $@
+%.x: %.a ; cp $< $@
+#      INTER: cp old.b old.c
+# INTER-NEXT: cp new.a new.b
+# INTER-NEXT: cp new.b new.c
+# INTER-NEXT: cp more.a more.x
+# INTER-NEXT: cp more.x more.d
+# INTER-NEXT: rm more.x
+
+# All rules of a double-colon target show up in a dry run.  A library is the one
+# that the vpath search comes to first.
+# RUN: mkdir la lb && touch la/libx.a lb/libx.so
+# RUN: llvm-gmake -n -f dry.mk | FileCheck --check-prefix=DRY --match-full-lines %s
+#--- dry.mk
+.LIBPATTERNS = lib%.so lib%.a
+VPATH = la lb
+both:: new.a ; echo one
+both:: more.a ; echo two
+both:: -lx ; echo $<
+#      DRY: echo one
+# DRY-NEXT: echo two
+# DRY-NEXT: echo la/libx.a
+
+# RUN: not llvm-gmake --applet nosuch 2>&1 | FileCheck --check-prefix=NOAPPLET %s
+# NOAPPLET: there is no applet 'nosuch'
+
 # With -n, a recipe that is one script calls make again as well.
 #--- oneshell.mk
 .ONESHELL:

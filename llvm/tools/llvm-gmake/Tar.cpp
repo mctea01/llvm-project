@@ -322,15 +322,27 @@ int doGzip(ShellState &S, const Strings &Args) {
   int RC = 0;
   for (std::string F : Files) {
     std::string In, Err, Out;
+    bool Stdout = F == "-" || O.has('c') || Zcat || O.has('t');
     if (Expand && F != "-" && !StringRef(F).ends_with(".gz") &&
         !fileExists(S.path(F), true))
       F += ".gz";
+    // The other names of the file would not be compressed.
+    if (fs::file_status St;
+        !Stdout && !O.has('f') && !fs::status(S.path(F), St, false)) {
+      if (isLink(S.path(F))) {
+        RC = S.fail(O.Name, F + ": is a link; ignored");
+        continue;
+      }
+      if (St.type() == fs::file_type::regular_file && St.getLinkCount() > 1) {
+        RC = S.fail(O.Name, F + ": has other links; ignored", 2);
+        continue;
+      }
+    }
     if (!slurp(S, F, In, &Err)) {
       RC = S.fail(O.Name, F + ": " + Err);
       continue;
     }
     std::string To;
-    bool Stdout = F == "-" || O.has('c') || Zcat || O.has('t');
     if (Expand) {
       if (!Stdout) {
         StringRef T = F;
@@ -408,8 +420,8 @@ private:
   Strings Exclude, Names;
   std::vector<std::pair<std::string, std::string>> Work; // directory, name
   bool Follow = false, Verbose = false, Absolute = false, ToStdout = false,
-       Touch = false, KeepOld = false, NoRecursion = false, Wildcards = false,
-       Ustar = false, NumericOwner = false;
+       Touch = false, KeepOld = false, SkipOld = false, NoRecursion = false,
+       Wildcards = false, Ustar = false, NumericOwner = false;
   int SameMode = -1, SameOwner = -1;
   unsigned Strip = 0;
   enum { Plain, Gzip, Other } Compression = Plain;
@@ -418,7 +430,25 @@ private:
   std::string OwnerName, GroupName;
   std::optional<sys::TimePoint<>> Time;
   std::map<fs::UniqueID, std::string> Linked;
+  std::optional<fs::UniqueID> Archive; // which file F is
 
+  void noteArchive() {
+    fs::file_status St;
+    if (!fs::status(F->fd(), St) && St.type() == fs::file_type::regular_file)
+      Archive = St.getUniqueID();
+  }
+  bool isArchive(const fs::file_status &St) const {
+    return Archive && *Archive == St.getUniqueID();
+  }
+  /// -C: what follows is there.
+  bool enter(StringRef D) {
+    Dir = joinPath(Dir, D);
+    if (fs::is_directory(Dir))
+      return true;
+    fail(D + (fileExists(Dir) ? ": Not a directory"
+                              : ": No such file or directory"));
+    return false;
+  }
   int fail(const Twine &M) { return RC = S.fail("tar", M.str(), 2); }
   bool parse(const Strings &Args);
   bool letters(StringRef Flags, bool Old, const Strings &Args, size_t &I);
@@ -635,6 +665,11 @@ void Tar::add(const std::string &Base, const std::string &Name) {
     fail(Name + ": unsupported kind of file; not dumped");
     return;
   }
+  // Half of it would be in there, and extracting that would destroy it.
+  if (isArchive(St)) {
+    S.err("tar: " + Name + ": this is the archive itself; left out\n");
+    return;
+  }
   if (St.getLinkCount() > 1) {
     std::string &First = Linked[St.getUniqueID()];
     if (!First.empty()) {
@@ -676,6 +711,7 @@ int Tar::create() {
                   : openFile(S.path(File), OpenMode::Write, &Err, S.Umask);
   if (!F)
     return fail(File + ": Cannot open: " + Err);
+  noteArchive();
   InMemory = Compression == Gzip;
   for (const auto &W : Work)
     add(W.first, W.second);
@@ -789,6 +825,7 @@ int Tar::extract() {
   F = File == "-" ? fdOf(S, 0) : openFile(S.path(File), OpenMode::Read, &Err);
   if (!F)
     return fail(File + ": Cannot open: " + Err);
+  noteArchive();
   // What compression there is shows in the first bytes.
   char H[512];
   size_t Got = 0;
@@ -1002,8 +1039,12 @@ int Tar::extract() {
         } else if (M.Type == '1' && fileExists(P) &&
                    joinPath(Dir, Absolute ? Link : To) == P) {
           // The member is there already: a file named twice links to itself.
+        } else if (fs::file_status Old;
+                   !isLink(P) && !fs::status(P, Old) && isArchive(Old)) {
+          fail(M.Name + ": Cannot open: this is the archive being read");
         } else if (KeepOld && fileExists(P)) {
-          fail(M.Name + ": Cannot open: File exists");
+          if (!SkipOld)
+            fail(M.Name + ": Cannot open: File exists");
         } else {
           makeDirectory(sys::path::parent_path(P).str(), true, S.Umask);
           std::error_code EC;
@@ -1188,7 +1229,8 @@ bool Tar::letters(StringRef Flags, bool Old, const Strings &Args, size_t &I) {
       break;
     }
     case 'C':
-      Dir = joinPath(Dir, Value());
+      if (!enter(Value()))
+        return false;
       break;
     case 'z':
       Compression = Gzip;
@@ -1242,6 +1284,8 @@ bool Tar::longOption(StringRef A, const Strings &Args, size_t &I) {
     Compression = Other;
     return true;
   }
+  if (Name == "skip-old-files")
+    return KeepOld = SkipOld = true;
   if (Name == "no-recursion")
     return NoRecursion = true;
   if (Name == "numeric-owner")
@@ -1283,7 +1327,7 @@ bool Tar::longOption(StringRef A, const Strings &Args, size_t &I) {
   if (Name == "file")
     File = Value;
   else if (Name == "directory")
-    Dir = joinPath(Dir, Value);
+    return enter(Value);
   else if (Name == "exclude")
     Exclude.push_back(Value);
   else if (Name == "exclude-from")

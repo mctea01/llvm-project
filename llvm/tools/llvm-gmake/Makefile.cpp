@@ -1954,18 +1954,15 @@ void Make::specialTarget(StringRef N, const Strings &Deps) {
     NotIntermediate.insert(NotIntermediate.end(), Deps.begin(), Deps.end());
   } else if (N == ".PRECIOUS" || N == ".SECONDARY") {
     const bool Secondary = N == ".SECONDARY";
-    Strings &Patterns = Secondary ? SecondaryPatterns : PreciousPatterns;
     if (Secondary) {
       AllSecondary |= Deps.empty();
       for (const std::string &D : Deps)
         target(D).Intermediate = true;
-    } else if (Deps.empty()) {
-      Patterns.push_back("%");
     }
     Into(Secondary ? SecondarySet : PreciousSet);
     for (const std::string &D : Deps)
-      if (D.find('%') != std::string::npos)
-        Patterns.push_back(D);
+      if (Secondary && D.find('%') != std::string::npos)
+        SecondaryPatterns.push_back(D);
   }
 }
 

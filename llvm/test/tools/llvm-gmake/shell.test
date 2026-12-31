@@ -53,6 +53,11 @@ umask 027; umask; (umask u=rwx,go=; umask); umask -S
 # CHECK-NEXT:0027
 # CHECK-NEXT:0077
 # CHECK-NEXT:u=rwx,g=rx,o=
+# A redirection that fails ends the shell for a command that is a part of it.
+(exec < nofile; echo no) 2> /dev/null; echo $?
+(trap 'echo "bye${N}"' 0; readonly X=1; X=2 Y=${N:?} true) 2> /dev/null
+# CHECK-NEXT:2
+# CHECK-NEXT:bye
 trap 'echo bye $?; exit' 0
 exit 5
 # CHECK-NEXT:bye 5

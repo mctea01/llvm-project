@@ -1,0 +1,339 @@
+# What sed does where files, ranges and errors meet.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+show() { echo "$(tr '\n' '|')."; }
+seq 1 4 > a; seq 11 14 > b; seq 21 24 > c; seq 101 109 > r
+
+# With -s and -i, no range goes on in the next file.
+sed -n '3,/12/p' a b | show; sed -s -n '3,/12/p' a b | show; sed -s -n '/3/,+3p' a b c | show
+#      CHECK:3|4|11|12|.
+# CHECK-NEXT:3|4|13|14|.
+# CHECK-NEXT:3|4|13|14|23|24|.
+sed -s -n '0,/1/p' a b c | show; cp a a1; cp b b1; sed -i '3,/12/d' a1 b1; cat a1 b1 | show
+# CHECK-NEXT:1|11|21|.
+# CHECK-NEXT:1|2|11|12|.
+
+# n and N take lines that a range should start or end with.
+t() { seq 10 | sed "$@" | show; }
+t -n '2{N;N};3,5p'; t -n '$!N;5,4p'; t -n '1,5d;3,5p'; t -n '1,5d;3,6p'; t -n '1,5d;0,/7/p'
+# CHECK-NEXT:2|3|4|5|.
+# CHECK-NEXT:.
+# CHECK-NEXT:.
+# CHECK-NEXT:6|.
+# CHECK-NEXT:6|7|.
+t -n '3{n;n;n};2,5p'; t -n '3{n;n;n};/[26]/,4p'; t -n '3{n;n;n};2,+2p'; t '$!N;3,4c X'; t '$!N;3,5d'
+# CHECK-NEXT:2|.
+# CHECK-NEXT:2|.
+# CHECK-NEXT:2|6|.
+# CHECK-NEXT:1|2|X|5|6|7|8|9|10|.
+# CHECK-NEXT:1|2|5|6|7|8|9|10|.
+# A line number starts a range once, also if D runs the script again.
+seq 5 | sed -n '1{N;N;N};=;4,4p;D' | show; t -n '5!{2,7p}'; t -n '2,1p'
+# CHECK-NEXT:4|1|2|3|4|4|4|4|5|.
+# CHECK-NEXT:2|3|4|6|7|.
+# CHECK-NEXT:2|.
+# Steps and multiples as the end.
+t -n '2,1~4p'; t -n '5,5~3p'; t -n '3{N;N;N};2,0~4p'; t -n '2,4~0p'; t -n '4~0,6p'; t -n '0~0,/5/p'
+# CHECK-NEXT:2|3|4|5|.
+# CHECK-NEXT:5|.
+# CHECK-NEXT:2|3|4|5|6|7|8|.
+# CHECK-NEXT:2|3|4|.
+# CHECK-NEXT:4|5|6|.
+# CHECK-NEXT:1|2|3|4|5|.
+t -n '6,~4p'; t -n '4,~4p'; t -n '3,~0p'; t -n '0~0p'
+# CHECK-NEXT:6|7|8|.
+# CHECK-NEXT:4|5|6|7|8|.
+# CHECK-NEXT:3|.
+# CHECK-NEXT:sed: {{.*}}: invalid usage of line address 0
+# CHECK-NEXT:.
+
+# The hold space and R start again with each file; the last expression stays.
+sed x a b | show; sed -s x a b | show; sed -s 'R r' a b | show; sed 'R r' a b | show
+# CHECK-NEXT:|1|2|3|4|11|12|13|.
+# CHECK-NEXT:|1|2|3||11|12|13|.
+# CHECK-NEXT:1|101|2|102|3|103|4|104|11|101|12|102|13|103|14|104|.
+# CHECK-NEXT:1|101|2|102|3|103|4|104|11|105|12|106|13|107|14|108|.
+cp a a1; cp b b1; sed -i 'R r
+G;h' a1 b1; cat b1 | head -n 4 | show; sed -s -n '/4/p;1s//X/p' a b | show
+# CHECK-NEXT:11||101|12|.
+# CHECK-NEXT:4|14|.
+sed -s 'R /dev/stdin' a b < r | show
+# CHECK-NEXT:1|101|2|102|3|103|4|104|11|105|12|106|13|107|14|108|.
+
+# An empty expression needs one before it; -i then leaves the file alone.
+cp a a1; cp b b1; sed -i.bak '3s//X/' a1 b1; echo $?; cat a1 b1 | show; ls a1.bak
+# CHECK-NEXT:sed: no previous regular expression
+# CHECK-NEXT:1
+# CHECK-NEXT:1|2|3|4|11|12|13|14|.
+# CHECK-NEXT:ls: cannot access 'a1.bak': {{N|n}}o such file or directory
+sed '3s//X/;s/1/Y/' a; echo $?; sed '3{//p}' a; echo $?; sed '3s//X/;/2/p' a | show
+# CHECK-NEXT:Y
+# CHECK-NEXT:2
+# CHECK-NEXT:3
+# CHECK-NEXT:4
+# CHECK-NEXT:0
+# CHECK-NEXT:sed: no previous regular expression
+# CHECK-NEXT:1
+# CHECK-NEXT:2
+# CHECK-NEXT:1
+# CHECK-NEXT:1|2|2|3|4|.
+
+# A new line resets what t looks at, but D without one does not.
+sed 's/1/A/;n;t;s/^/z/' a | show; sed 's/1/A/;N;t;s/^/z/' a | show; sed '1{N;N;s/1/A/;D};t;s/$/z/' a | show
+# CHECK-NEXT:A|z2|3|z4|.
+# CHECK-NEXT:zA|2|z3|4|.
+# CHECK-NEXT:2|3|4z|.
+
+# Text that is an empty line, and no text.
+for c in a i c; do
+  echo q | sed "$c\\
+" | show; echo q | sed "$c\\
+
+p" | show; echo q | sed "$c\\
+\\
+z" | show; echo q | sed "$c\\" | show; echo q | sed -e "$c\\" -e '' | show; echo q | sed "$c z\\" | show
+done
+# CHECK-NEXT:q||.
+# CHECK-NEXT:q|q||.
+# CHECK-NEXT:q||z|.
+# CHECK-NEXT:q|.
+# CHECK-NEXT:q||.
+# CHECK-NEXT:q|z|.
+# CHECK-NEXT:|q|.
+# CHECK-NEXT:|q|q|.
+# CHECK-NEXT:|z|q|.
+# CHECK-NEXT:q|.
+# CHECK-NEXT:|q|.
+# CHECK-NEXT:z|q|.
+# CHECK-NEXT:|.
+# CHECK-NEXT:|.
+# CHECK-NEXT:|z|.
+# CHECK-NEXT:.
+# CHECK-NEXT:|.
+# CHECK-NEXT:z|.
+echo q | sed -e a; echo $?; echo 'a\' > s; echo q | sed -f s | show
+# CHECK-NEXT:sed: {{.*}}: expected \ after `a', `c' or `i'
+# CHECK-NEXT:1
+# CHECK-NEXT:q||.
+
+# '^' matches once, or once in each line with M.
+printf 'aab\naa\n\na\n' > m
+for f in g 2 M2 Mg M2g; do sed "N;N;N;s/^a*/[&]/$f" m | show; done; sed 'N;N;N;s/^a\|b/X/Mg' m | show
+# CHECK-NEXT:[aa]b|aa||a|.
+# CHECK-NEXT:aab|aa||a|.
+# CHECK-NEXT:aab|[aa]||a|.
+# CHECK-NEXT:[aa]b|[aa]|[]|[a]|.
+# CHECK-NEXT:aab|[aa]|[]|[a]|.
+# CHECK-NEXT:XaX|Xa||X|.
+echo end
+# CHECK-NEXT:end
+
+# The last line, -z, escapes, invalid scripts and options.
+# RUN: llvm-gmake --applet sh more.sh 2>&1 | FileCheck --match-full-lines %s --check-prefix=MORE
+
+#--- more.sh
+show() { echo "$(tr '\n\0' '|@')."; }
+f() { "$@" 2>/dev/null; echo "rc $?"; }
+printf '1\n2' > u; printf 'x\0y\0' > z; seq 1 3 > a
+
+# A last line without its newline keeps that wherever it is written.
+sed p u | show; sed 'x;G' u | show; sed -n '1h;$!d;g;p' u | show; sed -n '$!{h;d};H;x;P;p' u | show; sed '$!N;P;D' u | show
+sed 'a t' u | show; sed 'r u' u | show; sed 'R u' u | show; sed '$q' u a | show; sed 2i\\t u | show; sed '$=' u | show
+sed -n 'w o' u; show < o; sed -n '$!N;W o' u; show < o; sed '' u a | show; sed -s '' u a | show; cp u u1; sed -i p u1 a; show < u1; seq 1 3 > a
+#      MORE:1|1|2|2.
+# MORE-NEXT:|1|1|2.
+# MORE-NEXT:1|.
+# MORE-NEXT:1|1|2.
+# MORE-NEXT:1|2.
+# MORE-NEXT:1|t|2|t|.
+# MORE-NEXT:1|1|22|1|2.
+# MORE-NEXT:1|1|2|2.
+# MORE-NEXT:1|2|1|2|3|.
+# MORE-NEXT:1|t|2.
+# MORE-NEXT:1|2|2.
+# MORE-NEXT:1|2.
+# MORE-NEXT:1|.
+# MORE-NEXT:1|2|1|2|3|.
+# MORE-NEXT:1|2|1|2|3|.
+# MORE-NEXT:1|1|2|2.
+
+# With -z, records end in NUL; text and what r copies stay as they are.
+sed -z '1=;l;a t' z | show; sed -nz 'F;1i\
+t
+2c z' z | show; sed -z 'N;s/\n/-/;s/^y/Y/;P;D' z | show; printf 'a\nb\0' | sed -z 's/^./X/g;s/$/E/Mg' | show
+printf 'ab\0' | sed -nz 'l 2' | show
+# MORE-NEXT:1@x$@x@t|y$@y@t|.
+# MORE-NEXT:z@t@z@z@.
+# MORE-NEXT:x@y@.
+# MORE-NEXT:X|bE@.
+# MORE-NEXT:a\@b$@.
+
+# Ends at multiples of N, #n and escapes.
+seq 12 | sed -n '4,~4p;9,~4p' | show; seq 12 | sed -n '2,~0p;3 , + 1 p' | show
+sed '#n
+p' a | show; sed '#nx
+p' a | show; sed '#no' a | show; sed -e '#n' -e p a | show; sed ' #n
+p' a | show
+echo 'a	b1,' | sed 'y/\t\x31\o54/T2\n/' | show; echo 'a\b/' | sed 'y/\\\//|x/' | show; echo ab | sed 'y,a\,b,x\,y,' | show
+f sed 'y/a/\q/' a; f sed 'y/ab/c/' a; f sed 'y/a/b/g' a
+echo a.b^c | sed 's/\x2e/D/;s/\d098/\cAE/;s/c/\x26\o101/' | sed 'l;d' | show
+echo q | sed 'a\  x\ty\x41\\z' | show; echo q | sed 'a x\' | show; echo q | sed '$!{a x
+};1{i\
+y}
+}' | show
+echo 'straße ΣΑΣ ς' | sed 'p;s/.*/\U&/p;s/.*/\L&/;s/.*/\u&/' | show
+# MORE-NEXT:4|5|6|7|8|9|10|11|12|.
+# MORE-NEXT:2|3|4|.
+# MORE-NEXT:1|2|3|.
+# MORE-NEXT:1|2|3|.
+# MORE-NEXT:.
+# MORE-NEXT:1|2|3|.
+# MORE-NEXT:1|1|2|2|3|3|.
+# MORE-NEXT:aTb2||.
+# MORE-NEXT:a|bx|.
+# MORE-NEXT:xy|.
+# MORE-NEXT:1
+# MORE-NEXT:2
+# MORE-NEXT:3
+# MORE-NEXT:rc 0
+# MORE-NEXT:rc 1
+# MORE-NEXT:rc 1
+# MORE-NEXT:D.\001E^&A$|.
+# MORE-NEXT:q|  x	yA\z|.
+# MORE-NEXT:q|x|.
+# MORE-NEXT:y}|q|.
+# MORE-NEXT:straße ΣΑΣ ς|STRAßE ΣΑΣ Σ|Straße σασ σ|.
+
+# D runs the script again before the text of a and r goes out; w and -f.
+seq 3 | sed 'a t
+$!N;P;D' | show; seq 3 | sed '1{N;r u
+D};s/$/./' | show
+f sed 'w nodir/o' a; f sed 's/x/y/w nodir/o' a; f sed -f nofile a; f sed p nofile a; f sed -n '$q3' a nofile; f sed -n 'q3' a
+# MORE-NEXT:t|1|t|2|3|t|.
+# MORE-NEXT:2.|1|23.|.
+# MORE-NEXT:rc 4
+# MORE-NEXT:rc 4
+# MORE-NEXT:rc 4
+# MORE-NEXT:1
+# MORE-NEXT:1
+# MORE-NEXT:2
+# MORE-NEXT:2
+# MORE-NEXT:3
+# MORE-NEXT:3
+# MORE-NEXT:rc 2
+# MORE-NEXT:rc 2
+# MORE-NEXT:rc 3
+
+# Scripts that are no scripts.
+for s in '1!!p' '1! !p' 's/1/2/gg' 's/1/2/pp' 's/1/2/2 3' 's/1/2/0' 's/1/2/k' 's/1/2' 's/1' 'y/1/2' '/1' 'p p' '}' '{p' 'k' '3' ': ' 'bx' \
+  '1,p' 'd1' '1}' '1:a' 's/1/\1/' 's/\(1/x/' 's/1\)/x/' 's/[1/x/' 's/1\{2/x/' 's/1\{3,2\}/x/' 's/[[:x:]]/x/' 's/[3-1]/x/' '1~x' 'r' 'w'; do
+  sed "$s" a > /dev/null 2>&1; echo $?
+done | show
+for s in 's/(1/x/' 's/1)/x/' 's/*1/x/' 's/1{2/x/' 's/1{1}{2/x/' 's/1{x}/x/' 's/1|/x/' 's/+/x/' 's/(*1)/x/' 's/1{,2}/x/' 's/()/x/'; do
+  sed -E "$s" a > /dev/null 2>&1; echo $?
+done | show
+sed '1!  s/2/X/ g p;{;p;};;{p}' a | show; sed 'bend;p;:end;1{b};s/^/-/' a | show; f sed '/\(1\)/!s//<\1>/' a; f sed '1s/1/x/;s//<\1>/' a
+# MORE-NEXT:1|1|1|1|1|1|1|1|1|1|1|1|1|1|1|1|1|4|1|1|1|1|1|1|1|1|1|1|1|1|0|1|1|.
+# MORE-NEXT:1|1|1|1|1|1|0|1|1|0|0|.
+# MORE-NEXT:1|1|1|X|X|X|X|3|3|3|.
+# MORE-NEXT:1|-2|-3|.
+# MORE-NEXT:1
+# MORE-NEXT:2
+# MORE-NEXT:3
+# MORE-NEXT:rc 0
+# MORE-NEXT:x
+# MORE-NEXT:2
+# MORE-NEXT:3
+# MORE-NEXT:rc 0
+
+# Options and the arguments of l and v.
+echo abcdefgh | sed -n 'l;l 4;l 1;l 0' | show; echo abcdefgh | sed -n -l 5 'l;l 7' | show; echo abcdefgh | sed -n --line-length=3 l | show
+sed 'v;v 4.2;1d' a | show; f sed 'v 99.0' a; sed -b 1d a | show; sed --binary --quiet 1p a | show
+sed --zero-terminated 's/$/E/' z | show; sed --null-data -n '$p' z | show; sed --sandbox 2d a | show
+f sed --sandbox 'w o' a; f sed --sandbox 'r a' a; f sed --sandbox 's/1/2/w o' a
+cp a t; sed -i --follow-symlinks 1d t; show < t; f sed --posix2 p a; f sed -i p; f sed p .
+# MORE-NEXT:abcdefgh$|abc\|def\|gh$|\|a\|b\|c\|d\|e\|f\|g\|h$|abcdefgh$|.
+# MORE-NEXT:abcd\|efgh$|abcdef\|gh$|.
+# MORE-NEXT:ab\|cd\|ef\|gh$|.
+# MORE-NEXT:2|3|.
+# MORE-NEXT:rc 1
+# MORE-NEXT:2|3|.
+# MORE-NEXT:1|.
+# MORE-NEXT:xE@yE@.
+# MORE-NEXT:y@.
+# MORE-NEXT:1|3|.
+# MORE-NEXT:rc 1
+# MORE-NEXT:rc 1
+# MORE-NEXT:rc 1
+# MORE-NEXT:2|3|.
+# MORE-NEXT:rc 1
+# MORE-NEXT:rc 4
+# MORE-NEXT:rc 4
+echo end
+# MORE-NEXT:end
+
+# Files that fail when they are read or written.
+# RUN: %if system-linux %{ llvm-gmake --applet sh fail.sh 2>&1 \
+# RUN:   | FileCheck --match-full-lines %s --check-prefix=FAIL %}
+
+#--- fail.sh
+mkdir f; cd f
+seq 1 4 > a; seq 11 14 > b
+for c in 'w /dev/full' 'W /dev/full' 's/3/X/w /dev/full'; do
+  cp a a1; cp b b1
+  sed -i.bak "$c
+2q5" a1 b1 > /dev/null; echo $?; cat a1 b1 | tr '\n' ' '; echo; ls | tr '\n' ' '; echo
+  rm -f a1.bak b1.bak
+done
+sed -n 's/3/X/w /dev/full' a; echo $?; sed -n 's/9/X/w /dev/full' a; echo $?
+#      FAIL:sed: couldn't write to /dev/full: No space left on device
+# FAIL-NEXT:4
+# FAIL-NEXT:1 2 3 4 11 12 13 14{{ *}}
+# FAIL-NEXT:a a1 b b1{{ *}}
+# FAIL-NEXT:sed: couldn't write to /dev/full: No space left on device
+# FAIL-NEXT:4
+# FAIL-NEXT:1 2 3 4 11 12 13 14{{ *}}
+# FAIL-NEXT:a a1 b b1{{ *}}
+# FAIL-NEXT:5
+# FAIL-NEXT:1 2 11 12 13 14{{ *}}
+# FAIL-NEXT:a a1 a1.bak b b1{{ *}}
+# FAIL-NEXT:sed: couldn't write to /dev/full: No space left on device
+# FAIL-NEXT:4
+# FAIL-NEXT:0
+# Nothing is mapped at address 0, so that reading this file is an I/O error.
+ln -s /proc/self/mem bad
+sed -n p a bad b; echo $?; sed -n '$p' a bad; echo $?; sed 1q a bad; echo $?
+# FAIL-NEXT:1
+# FAIL-NEXT:2
+# FAIL-NEXT:3
+# FAIL-NEXT:4
+# FAIL-NEXT:sed: error reading bad: Input/output error
+# FAIL-NEXT:4
+# FAIL-NEXT:sed: error reading bad: Input/output error
+# FAIL-NEXT:4
+# FAIL-NEXT:1
+# FAIL-NEXT:0
+cp a a1; cp b b1; sed -i s/1/X/ a1 bad b1; echo $?; cat a1 b1 | tr '\n' ' '; echo; readlink bad; ls | tr '\n' ' '; echo
+# FAIL-NEXT:sed: error reading bad: Input/output error
+# FAIL-NEXT:4
+# FAIL-NEXT:X 2 3 4 11 12 13 14{{ *}}
+# FAIL-NEXT:/proc/self/mem
+# FAIL-NEXT:a a1 b b1 bad{{ *}}
+sed 'R bad' a; echo $?; sed 'r bad' a | tr '\n' ' '; echo
+# FAIL-NEXT:sed: error reading bad: Input/output error
+# FAIL-NEXT:4
+# FAIL-NEXT:1 2 3 4{{ *}}
+# The file that a link leads to changes, and not the link.
+ln -s a1 l1; ln -s l1 l2; echo 1 > a1; sed -i --follow-symlinks 's/1/X/' l2; cat a1; readlink l2; sed --follow-symlinks F l2
+# FAIL-NEXT:X
+# FAIL-NEXT:l1
+# FAIL-NEXT:a1
+# FAIL-NEXT:X
+sed -i 's/X/Y/' l2; cat a1 l2; readlink l1
+# FAIL-NEXT:X
+# FAIL-NEXT:Y
+# FAIL-NEXT:a1
+echo end
+# FAIL-NEXT:end

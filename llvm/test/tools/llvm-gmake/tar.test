@@ -37,3 +37,19 @@ tar tf b.tar --exclude=b --exclude=CVS | cut -c1-9 | sort
 # CHECK-NEXT:a/
 # CHECK-NEXT:a/0000000
 # CHECK-NEXT:a/x.o
+# The archive does not take itself in, so that it survives being extracted.
+mkdir w; echo 5 > w/x; (cd w && tar cf t.tar . && tar xf t.tar && tar tf t.tar | sort)
+(cd w && tar czf t.tgz . && tar xzf t.tgz && tar tzf t.tgz | sort)
+# CHECK-NEXT:tar: ./t.tar: {{.*}}
+# CHECK-NEXT:./
+# CHECK-NEXT:./x
+# CHECK-NEXT:tar: ./t.tgz: {{.*}}
+# CHECK-NEXT:./
+# CHECK-NEXT:./t.tar
+# CHECK-NEXT:./x
+tar xf b.tar -C nodir; echo $?; test -e nodir || echo none; tar cf b.tar -C w x -C nodir; tar tf b.tar | head -n 1
+# CHECK-NEXT:tar: nodir: No such file or directory
+# CHECK-NEXT:2
+# CHECK-NEXT:none
+# CHECK-NEXT:tar: nodir: No such file or directory
+# CHECK-NEXT:a/

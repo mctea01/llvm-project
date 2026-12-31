@@ -58,11 +58,23 @@ bool LineReader::fill() {
   char Block[32768];
   long N = readFD(F->fd(), Block, sizeof(Block));
   if (N <= 0) {
+    if (N < 0)
+      Error = lastReadError();
     AtEnd = true;
     return false;
   }
   Buf.append(Block, N);
+  Taken += N;
   return true;
+}
+
+void LineReader::restart() {
+  if (!F)
+    return;
+  unreadFD(F->fd(), Taken);
+  Buf.clear();
+  Pos = Taken = 0;
+  AtEnd = Unended = false;
 }
 
 bool LineReader::more() { return Pos < Buf.size() || fill(); }
@@ -97,7 +109,7 @@ int eachInput(ShellState &S, StringRef Name, const Strings &Files, int Bad,
   for (const std::string &F : L) {
     std::string Err;
     FileRef In = openInput(S, F, &Err);
-    if (!In && F != "-") {
+    if (!In) {
       RC = S.fail(Name, F + ": " + Err, Bad);
       continue;
     }
@@ -224,8 +236,11 @@ bool Options::parse(ShellState &S, const Strings &Args, StringRef Short,
 
 FileRef openInput(ShellState &S, StringRef Name, std::string *Err) {
   if (Name == "-") {
-    auto It = S.FDs.find(0);
-    return It == S.FDs.end() ? nullptr : It->second;
+    if (FileRef F = fdOf(S, 0))
+      return F;
+    if (Err)
+      *Err = "Bad file descriptor";
+    return nullptr;
   }
   if (fs::is_directory(S.path(Name))) {
     *Err = "Is a directory";
@@ -237,7 +252,7 @@ FileRef openInput(ShellState &S, StringRef Name, std::string *Err) {
 bool slurp(ShellState &S, StringRef Name, std::string &Out, std::string *Err) {
   FileRef F = openInput(S, Name, Err);
   if (!F)
-    return Name == "-";
+    return false;
   char Buf[65536];
   long N;
   while ((N = readFD(F->fd(), Buf, sizeof(Buf))) > 0)
@@ -341,7 +356,10 @@ static int doTee(ShellState &S, const Strings &Args) {
     else
       RC = S.fail("tee", F + ": " + Err);
   }
-  FileRef In = fdOf(S, 0);
+  std::string Err;
+  FileRef In = openInput(S, "-", &Err);
+  if (!In)
+    RC = S.fail("tee", "-: " + Err);
   char Buf[65536];
   for (long N; In && (N = readFD(In->fd(), Buf, sizeof(Buf))) > 0;) {
     if (!S.Broken && !S.WriteError)
@@ -904,7 +922,23 @@ struct Test {
     case 's':
       return St.getSize() > 0;
     case 'r':
+#ifdef _WIN32
       return true;
+#else
+      return ::access(P.c_str(), R_OK) == 0;
+#endif
+    case 'u':
+      return St.permissions() & fs::set_uid_on_exe;
+    case 'g':
+      return St.permissions() & fs::set_gid_on_exe;
+    case 'k':
+      return St.permissions() & fs::sticky_bit;
+#ifndef _WIN32
+    case 'O':
+      return St.getUser() == ::geteuid();
+    case 'G':
+      return St.getGroup() == ::getegid();
+#endif
     case 'w':
       return fs::can_write(P);
     case 'x':
@@ -922,7 +956,7 @@ struct Test {
     case 'c':
       return St.type() == fs::file_type::character_file;
     }
-    return true; // -e and the owner tests
+    return true; // -e; on Windows also -O and -G
   }
   bool binary(StringRef L, StringRef O, StringRef R) {
     if (O == "=" || O == "==")

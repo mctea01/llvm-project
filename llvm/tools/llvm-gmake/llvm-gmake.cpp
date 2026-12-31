@@ -504,7 +504,8 @@ static int run(int Argc, char **Argv) {
     outs() << llvm::join(appletNames(), "\n") << "\n";
     return 0;
   }
-  if (!Args.empty() && Args[0] == "--applet") {
+  bool Applet = !Args.empty() && Args[0] == "--applet";
+  if (Applet) {
     Args.erase(Args.begin());
     if (Args.empty()) {
       errs() << "llvm-gmake: --applet requires a name\n";
@@ -527,6 +528,10 @@ static int run(int Argc, char **Argv) {
     S.importEnvironment(environment());
     return S.runCommand(Args);
   }
+  if (Applet && Name != "make" && Name != "gmake") {
+    errs() << "llvm-gmake: there is no applet '" << Name << "'\n";
+    return 127;
+  }
 
   reserveProcessNumber();
   watchInterruptions([] {
@@ -540,6 +545,9 @@ static int run(int Argc, char **Argv) {
 }
 
 int main(int Argc, char **Argv) {
+#ifndef _WIN32
+  noteDescriptors();
+#endif
   InitLLVM X(Argc, Argv);
   int RC = run(Argc, Argv);
   finishBackground();
@@ -549,7 +557,7 @@ int main(int Argc, char **Argv) {
     // Whoever closed the pipe knows.
     if (EC != std::errc::broken_pipe)
       errs() << "llvm-gmake: write error: stdout\n";
-    return RC ? RC : 1;
+    return 1;
   }
   return RC;
 }

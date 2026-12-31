@@ -58,6 +58,47 @@ date -u -d @0 +%FT%TZ; date -u --date='2024-02-28 +2 days' +%F; date -u -R -d @8
 # CHECK-NEXT:2024-03-01
 # CHECK-NEXT:Fri, 02 Jan 1970 00:00:00 +0000
 # CHECK-NEXT:1970-01-01T00:00:00+00:00
+# Time zones by rule, wherever the program runs; an hour that is left out is none.
+TZ=CET-1CEST,M3.5.0,M10.5.0/3 date -d @1700000000 '+%H %Z'; TZ=CET-1CEST,M3.5.0,M10.5.0/3 date -d '2023-07-01 12:00' '+%s %z'
+TZ=EST5EDT,M3.2.0,M11.1.0 date -d '2023-03-12 02:30' 2> /dev/null; echo $?
+# CHECK-NEXT:23 CET
+# CHECK-NEXT:1688205600 +0200
+# CHECK-NEXT:1
+# Between files, the parts that grep shows are apart as well.
+printf '1\nx\n' > g1; printf 'x\n2\n' > g2; grep -hC1 x g1 g2; grep -bo x g1
+# CHECK-NEXT:1
+# CHECK-NEXT:x
+# CHECK-NEXT:--
+# CHECK-NEXT:x
+# CHECK-NEXT:2
+# CHECK-NEXT:2:x
+# sort -m leaves the order in each file as it is.
+printf 'b\na\n' > s1; echo a > s2; sort -m s1 s2 | tr '\n' ' '; seq -w 8 010 | tr '\n' ' '; tail -n 0 s1 s2; echo
+# CHECK-NEXT:a b a 008 009 010 {{$}}
+echo ab | tr '[x*]' y 2> /dev/null || echo ab | tr a '[:alpha:]' 2> /dev/null || echo no
+# CHECK-NEXT:no
+# A missing newline is no difference for -w, but it is one for -i.
+printf 'A' > d1; echo a > d2; diff -iw d1 d2 && echo same; diff -i d1 d2 > /dev/null || echo different
+seq 9 > d1; sed 's/5/x/' d1 > d2; diff -U0 -U1 d1 d2 | sed -n 3p; cmp -b d1 d2
+# CHECK-NEXT:same
+# CHECK-NEXT:different
+# CHECK-NEXT:@@ -4,3 +4,3 @@
+# CHECK-NEXT:d1 d2 differ: byte 9, line 5 is  65 5 170 x
+# Long runs that lead to no match, and files without a common line, take no
+# time that grows with their square.
+awk 'BEGIN { printf "x%200000sy  \n", "" }' | sed 's/ *$/|/' | tail -c 3
+seq 1 30000 > d1; seq 30001 60000 > d2; diff d1 d2 | wc -l | tr -d ' '
+# CHECK-NEXT:y|
+# CHECK-NEXT:60002
+# What a program puts into a field stays a string.
+echo '10 9' | awk '{ print ($1 < $2); $1 = "10"; print ($1 < $2); print 2^70; printf "%'"'"'d\n", 1234 }'
+awk 'BEGIN { print toupper("stra\303\237e") }'
+# CHECK-NEXT:0
+# CHECK-NEXT:1
+# CHECK-NEXT:1180591620717411303424
+# CHECK-NEXT:1234
+# CHECK-NEXT:STRAßE
+for u in cat sort tr\ a\ b wc tee; do $u <&- > /dev/null 2>&1 && echo "$u reads nothing"; done
 # No option is ignored.
 for c in 'sed --nosuch p' 'grep -P a' 'sort --nosuch' 'head --nosuch' 'cat --nosuch' 'cp --nosuch a b' \
          'ls --nosuch' 'date --nosuch' 'awk --nosuch 1' 'find . -nosuch' 'xargs --nosuch'; do

@@ -83,8 +83,12 @@ public:
   bool next(StringRef &Line);
   /// True if there is another line.
   bool more();
+  /// Goes back to where it started, except in what is no file.
+  void restart();
   /// The last line had no newline at its end.
   bool Unended = false;
+  /// Why reading stopped, if that was not the end of the file.
+  std::error_code Error;
 
 private:
   bool fill();
@@ -93,6 +97,7 @@ private:
   char Delim;
   std::string Buf;
   size_t Pos = 0;
+  size_t Taken = 0; // what came from F so far
   bool AtEnd = false;
 };
 

@@ -129,6 +129,7 @@ struct Target {
   bool Mentioned = false;
   bool Named = false; // by a pattern rule, so it is not intermediate
   bool Intermediate = false;
+  bool Precious = false;      // by the pattern of its rule
   bool Old = false;           // by -o
   bool LowResolution = false; // its time has no parts of a second
   Strings Also;               // made by the same recipe
@@ -310,7 +311,6 @@ private:
        DeleteOnError = false, SecondExpansion = false, SilentAll = false,
        IgnoreAll = false;
   llvm::StringSet<> SilentSet, IgnoreSet, PreciousSet, NotParallelSet;
-  Strings PreciousPatterns;
   /// .SECONDARY: kept, but unlike .PRECIOUS not when their recipe fails.
   llvm::StringSet<> SecondarySet;
   Strings SecondaryPatterns;
@@ -318,7 +318,8 @@ private:
 
   Target &target(StringRef Name);
   Target *findTarget(StringRef Name);
-  std::string vpath(StringRef Name);
+  /// Rank: which of the directories it was, or how many there are.
+  std::string vpath(StringRef Name, size_t *Rank = nullptr);
   /// True if there is such a file or member of an archive.
   bool exists(StringRef Name);
   void statMember(Target &T, StringRef Lib, StringRef Member);

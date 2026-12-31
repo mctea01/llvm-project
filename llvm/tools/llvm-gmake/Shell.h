@@ -76,6 +76,7 @@ long readFD(int FD, char *Buf, size_t N);
 /// Whoever takes such a failure for the end of the input leaves it to
 /// runCommand() to report it.
 std::error_code takeReadError();
+std::error_code lastReadError(); // which leaves it there
 /// A pipe that nobody reads any more gives std::errc::broken_pipe.
 bool writeFD(int FD, StringRef S, std::error_code *EC = nullptr);
 /// Writes to the standard output of make.  What fails is not reported at once,
@@ -84,7 +85,14 @@ void writeOutput(StringRef S);
 std::error_code lostOutput();
 /// Gives back the last N bytes read, if FD is a file.
 void unreadFD(int FD, size_t N);
+/// Null if this process has no such descriptor.
 FileRef stdFile(int N);
+#ifndef _WIN32
+/// main() calls this before anything is opened.
+void noteDescriptors();
+/// Those above 2 that this process got, as for "<(...)" of bash.
+llvm::ArrayRef<int> inheritedDescriptors();
+#endif
 
 /// What a process of a shell is: the shell itself, or a job in the background.
 /// All of them run on threads of this process, so they have numbers of their
@@ -138,6 +146,9 @@ void finishBackground();
 /// Keeps the list for signalChildren().
 void noteChild(long long Pid, bool Running);
 
+/// What "ulimit" set: the soft and the hard limit of each resource.
+using ProcessLimits = std::map<int, std::pair<uint64_t, uint64_t>>;
+
 /// Runs a native program and waits for it.  FDs are its descriptors 0, 1 and
 /// 2 (null: closed); More has those a shell opened besides them, which only
 /// POSIX systems pass on.  Returns the exit status, 128+signal (and then sets
@@ -149,7 +160,8 @@ int runProcess(const std::string &Program, const Strings &Args,
                unsigned Umask = currentUmask(),
                const std::map<int, FileRef> *More = nullptr,
                const std::shared_ptr<ShellProcess> &Shell = nullptr,
-               bool *Signaled = nullptr, unsigned Ignored = 0);
+               bool *Signaled = nullptr, unsigned Ignored = 0,
+               const ProcessLimits *Limits = nullptr);
 
 /// The character at I of a UTF-8 string; I moves behind it.  A byte that is
 /// no UTF-8 is a character of its own.
@@ -325,6 +337,7 @@ public:
   std::error_code WriteError;
   /// Of this shell only: others run in the same process.
   unsigned Umask = currentUmask();
+  ProcessLimits Limits;
   /// What "local" replaced, for each function that is running.
   std::vector<std::map<std::string, std::optional<ShellVar>>> Locals;
   bool ErrExit = false, NoUnset = false, XTrace = false, NoGlob = false,

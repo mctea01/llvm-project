@@ -11,6 +11,7 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/Path.h"
+#include <cmath>
 #include <set>
 
 using namespace llvm;
@@ -40,7 +41,7 @@ private:
   ShellState &S;
   Options &O;
   Writer W;
-  size_t Context = 3;
+  size_t Context = 0;
   bool Unified = false;
   Strings Labels, Skip;
   std::string Given; // the options, for the line that -r prints
@@ -73,9 +74,13 @@ std::string Diff::normalize(StringRef L) const {
           R += ' ';
       }
   } else {
+    // A newline is there for a last line without one; see below.
+    bool Open = L.consume_back("\n");
     if (O.has('\5'))
       L.consume_back("\r");
     R = L.str();
+    if (Open)
+      R += '\n';
   }
   return O.has('i') ? StringRef(R).lower() : R;
 }
@@ -93,8 +98,31 @@ std::vector<Change> Diff::compare(ArrayRef<StringRef> A,
               .first->second);
     return R;
   };
-  std::vector<unsigned> X = Number(A), Y = Number(B);
-  std::vector<bool> Gone(X.size()), New(Y.size());
+  const std::vector<unsigned> AllX = Number(A), AllY = Number(B);
+  std::vector<bool> Gone(AllX.size()), New(AllY.size());
+  // Lines that the other file does not have are out of question.
+  std::vector<unsigned> X, Y;
+  std::vector<size_t> AtX, AtY;
+  auto Keep = [&](const std::vector<unsigned> &L,
+                  const std::vector<unsigned> &Other, std::vector<bool> &Out,
+                  std::vector<unsigned> &R, std::vector<size_t> &At) {
+    std::vector<bool> Has(Ids.size());
+    for (unsigned N : Other)
+      Has[N] = true;
+    for (size_t I = 0; I < L.size(); ++I) {
+      if (Has[L[I]]) {
+        R.push_back(L[I]);
+        At.push_back(I);
+      } else {
+        Out[I] = true;
+      }
+    }
+  };
+  Keep(AllX, AllY, Gone, X, AtX);
+  Keep(AllY, AllX, New, Y, AtY);
+  // More effort than this is not worth the shortest result.
+  const int64_t Limit =
+      std::max<int64_t>(1024, std::sqrt(double(X.size() + Y.size())));
   std::vector<int64_t> Fwd(X.size() + Y.size() + 3), Back(Fwd.size());
 
   struct Box {
@@ -109,11 +137,14 @@ std::vector<Change> Diff::compare(ArrayRef<StringRef> A,
       ++Q.A, ++Q.B;
     while (Q.A < Q.AEnd && Q.B < Q.BEnd && X[Q.AEnd - 1] == Y[Q.BEnd - 1])
       --Q.AEnd, --Q.BEnd;
-    if (Q.A == Q.AEnd || Q.B == Q.BEnd) {
+    auto Differ = [&] {
       for (int64_t I = Q.A; I < Q.AEnd; ++I)
-        Gone[I] = true;
+        Gone[AtX[I]] = true;
       for (int64_t I = Q.B; I < Q.BEnd; ++I)
-        New[I] = true;
+        New[AtY[I]] = true;
+    };
+    if (Q.A == Q.AEnd || Q.B == Q.BEnd) {
+      Differ();
       continue;
     }
     int64_t N = Q.AEnd - Q.A, M = Q.BEnd - Q.B, Delta = N - M;
@@ -156,13 +187,20 @@ std::vector<Change> Diff::compare(ArrayRef<StringRef> A,
           Found = true;
         }
       }
+      if (!Found && D == Limit) {
+        // Go on from where most is done.
+        for (int64_t K = -D + 2 * std::max<int64_t>(0, D - M);
+             K <= D - 2 * std::max<int64_t>(0, D - N); K += 2) {
+          int64_t I = std::min(At(Fwd, K), N), J = I - K;
+          if (J >= 0 && J <= M && I + J > MX + MY)
+            MX = I, MY = J;
+        }
+        Found = true;
+      }
     }
     if ((MX == 0 && MY == 0) || (MX == N && MY == M)) {
       // Nothing in common.
-      for (int64_t I = Q.A; I < Q.AEnd; ++I)
-        Gone[I] = true;
-      for (int64_t I = Q.B; I < Q.BEnd; ++I)
-        New[I] = true;
+      Differ();
       continue;
     }
     Work.push_back({Q.A + MX, Q.AEnd, Q.B + MY, Q.BEnd});
@@ -188,16 +226,16 @@ std::vector<Change> Diff::compare(ArrayRef<StringRef> A,
       I = E;
     }
   };
-  Slide(Gone, X);
-  Slide(New, Y);
+  Slide(Gone, AllX);
+  Slide(New, AllY);
 
   std::vector<Change> R;
-  for (size_t I = 0, J = 0; I < X.size() || J < Y.size();) {
-    if ((I < X.size() && Gone[I]) || (J < Y.size() && New[J])) {
+  for (size_t I = 0, J = 0; I < Gone.size() || J < New.size();) {
+    if ((I < Gone.size() && Gone[I]) || (J < New.size() && New[J])) {
       Change C{I, I, J, J};
-      while (I < X.size() && Gone[I])
+      while (I < Gone.size() && Gone[I])
         ++I;
-      while (J < Y.size() && New[J])
+      while (J < New.size() && New[J])
         ++J;
       C.AEnd = I;
       C.BEnd = J;
@@ -272,9 +310,10 @@ int Diff::files(const std::string &A, const std::string &B, bool Inside) {
   }
   bool Open[2];
   SmallVector<StringRef, 0> X = lines(T[0], Open[0]), Y = lines(T[1], Open[1]);
-  // A missing newline at the end is a difference of the last line.
+  // A missing newline at the end is a difference of the last line, unless white
+  // space doesn't count.
   std::string Last[2];
-  if (!Loose)
+  if (!O.has('b') && !O.has('w') && !O.has('Z'))
     for (int I = 0; I < 2; ++I)
       if (Open[I]) {
         auto &L = I ? Y : X;
@@ -401,12 +440,17 @@ int Diff::run() {
     switch (F.first) {
     case 'u':
       Unified = true;
+      Context = std::max<size_t>(Context, 3);
       break;
-    case 'U':
-      Unified = true;
-      if (StringRef(F.second).getAsInteger(10, Context))
+    case 'U': {
+      // The widest of them counts.
+      size_t N;
+      if (StringRef(F.second).getAsInteger(10, N))
         return fail("invalid context length '" + F.second + "'");
+      Unified = true;
+      Context = std::max(Context, N);
       break;
+    }
     case 'L':
       Labels.push_back(F.second);
       break;
@@ -469,14 +513,13 @@ int doDiff(ShellState &S, const Strings &Args) {
 int doCmp(ShellState &S, const Strings &Args) {
   Options O;
   if (!O.parse(S, Args, "slbn:i:",
-               {{"silent", 's'},
+               {{"print-bytes", 'b'},
+                {"silent", 's'},
                 {"quiet", 's'},
                 {"verbose", 'l'},
                 {"bytes", 'n'},
                 {"ignore-initial", 'i'}}))
     return 2;
-  if (O.has('b'))
-    return S.fail("cmp", "unsupported option -- 'b'", 2);
   if (O.Rest.empty() || O.Rest.size() > 4)
     return S.fail("cmp", O.Rest.empty() ? "missing operand" : "extra operand",
                   2);
@@ -517,22 +560,45 @@ int doCmp(ShellState &S, const Strings &Args) {
   size_t P =
       std::mismatch(V[0].begin(), V[0].begin() + Common, V[1].begin()).first -
       V[0].begin();
+  // -b: a byte as "cat -v" shows it.
+  auto Visible = [](unsigned char C) {
+    std::string R;
+    if (C >= 128)
+      R = "M-";
+    C &= 127;
+    if (C < 32 || C == 127)
+      return R + '^' + char(C ^ 64);
+    return R + char(C);
+  };
   if (O.has('l')) {
     Writer W(S);
     size_t Width = std::to_string(std::max(V[0].size(), V[1].size())).size();
     for (; P < Common; ++P)
       if (V[0][P] != V[1][P]) {
         char Buf[64];
-        snprintf(Buf, sizeof(Buf), "%*zu %3o %3o\n", static_cast<int>(Width),
-                 P + 1, static_cast<unsigned char>(V[0][P]),
-                 static_cast<unsigned char>(V[1][P]));
+        unsigned char X = V[0][P], Y = V[1][P];
+        if (O.has('b'))
+          snprintf(Buf, sizeof(Buf), "%*zu %3o %-4s %3o %s\n",
+                   static_cast<int>(Width), P + 1, X, Visible(X).c_str(), Y,
+                   Visible(Y).c_str());
+        else
+          snprintf(Buf, sizeof(Buf), "%*zu %3o %3o\n", static_cast<int>(Width),
+                   P + 1, X, Y);
         W.put(Buf);
       }
   }
   if (P < Common) {
-    S.out(O.Rest[0] + " " + O.Rest[1] + " differ: char " +
-          std::to_string(P + 1) + ", line " +
-          std::to_string(V[0].take_front(P).count('\n') + 1) + "\n");
+    std::string Bytes;
+    if (O.has('b')) {
+      char Buf[64];
+      unsigned char X = V[0][P], Y = V[1][P];
+      snprintf(Buf, sizeof(Buf), " is %3o %s %3o %s", X, Visible(X).c_str(), Y,
+               Visible(Y).c_str());
+      Bytes = Buf;
+    }
+    S.out(O.Rest[0] + " " + O.Rest[1] + " differ: " +
+          (O.has('b') ? "byte " : "char ") + std::to_string(P + 1) + ", line " +
+          std::to_string(V[0].take_front(P).count('\n') + 1) + Bytes + "\n");
     return 1;
   }
   if (V[0].size() != V[1].size()) {

@@ -339,22 +339,29 @@ struct Remover {
 
 int doRm(ShellState &S, const Strings &Args) {
   Options O;
-  if (!O.parse(S, Args, "rRfivd\1",
+  if (!O.parse(S, Args, "rRfivdI\1",
                {{"recursive", 'r'},
                 {"force", 'f'},
                 {"verbose", 'v'},
                 {"dir", 'd'},
                 {"preserve-root", '\1'}}))
     return 1;
-  bool Force = false, Ask = false;
+  bool Force = false, Ask = false, Once = false;
   for (const auto &F : O.Found)
-    if (F.first == 'f' || F.first == 'i') {
+    if (StringRef("fiI").contains(F.first)) {
       Force = F.first == 'f';
-      Ask = !Force;
+      Ask = F.first == 'i';
+      Once = F.first == 'I';
     }
   if (O.Rest.empty())
     return Force ? 0 : S.fail("rm", "missing operand");
-  Remover R{S, O.has('r') || O.has('R'), Force, Ask, O.has('v'), O.has('d')};
+  bool Deep = O.has('r') || O.has('R');
+  if (Once && (Deep || O.Rest.size() > 3) &&
+      !askUser(S, "rm: remove " + std::to_string(O.Rest.size()) +
+                      (O.Rest.size() == 1 ? " argument" : " arguments") +
+                      (Deep ? " recursively? " : "? ")))
+    return 0;
+  Remover R{S, Deep, Force, Ask, O.has('v'), O.has('d')};
   for (const std::string &F : O.Rest) {
     std::string P = S.path(F);
     if (F.empty()) {
@@ -572,7 +579,10 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
     return fail("error writing " + quote(To) + ": " + EC.message());
   };
   bool Device = Exists && Old.type() != fs::file_type::regular_file;
-  if (Device || (Exists && !Replace)) {
+  // What keeps links apart must not write to the other names of the file.
+  bool Anew = Replace || (KeepLinks && Exists && !Device && !isLink(B) &&
+                          Old.getLinkCount() > 1);
+  if (Device || (Exists && !Anew)) {
     // The file that is there keeps its permissions.
     if (FileRef Out = S.open(To, OpenMode::Write, &Err)) {
       if (std::error_code EC = transfer(In, Out))
@@ -649,7 +659,10 @@ bool Copier::copyDirectory(const std::string &From, const std::string &To,
 bool Copier::copy(const std::string &From, const std::string &To,
                   bool Operand) {
   std::string A = S.path(From), B = S.path(To);
-  bool Through = Follow == Always || (Follow == Operands && Operand);
+  // "link/" is the directory.
+  bool Through =
+      Follow == Always ||
+      (Operand && (Follow == Operands || StringRef(From).ends_with("/")));
   bool Link = !Through && isLink(A);
   fs::file_status St;
   if (std::error_code EC = From == "/dev/stdin" && fdOf(S, 0)
@@ -658,6 +671,12 @@ bool Copier::copy(const std::string &From, const std::string &To,
     return fail("cannot stat " + quote(From) + ": " + EC.message());
   if (St.type() == fs::file_type::directory_file && !Link)
     return copyDirectory(From, To, St);
+
+  // The link would count it from where it is, and lead somewhere else.
+  StringRef Where = sys::path::parent_path(To);
+  if (How == SymLinks && !isAbsolute(From) && !Where.empty() && Where != ".")
+    return fail("cannot create link " + quote(To) +
+                ": a relative source needs a target in this directory");
 
   fs::file_status Old;
   if (fileExists(B)) {
@@ -891,7 +910,7 @@ int doCp(ShellState &S, const Strings &Args) {
   if (O.has('\3') && !Into)
     return S.fail("cp", "with --parents, the destination must be a directory");
   bool Ok = true;
-  std::set<std::string> Made;
+  std::map<std::string, fs::UniqueID> Made;
   for (std::string A : O.Rest) {
     if (O.has('\5'))
       A = bare(A);
@@ -911,11 +930,21 @@ int doCp(ShellState &S, const Strings &Args) {
         T = joinPath(To, B);
       else if (!StringRef(To).ends_with("/"))
         T += '/';
-      // Two sources of the same name: the second would hide the first.
-      if (!fs::is_directory(S.path(A)) && !Made.insert(T).second) {
-        Ok = C.fail("will not overwrite just-created " + quote(T) + " with " +
-                    quote(A));
-        continue;
+      // Two sources of the same name: the second would hide the first, unless
+      // it is that one again.
+      fs::file_status St;
+      if (!fs::status(S.path(A), St) &&
+          St.type() != fs::file_type::directory_file) {
+        auto [It, New] = Made.insert({T, St.getUniqueID()});
+        if (!New && It->second == St.getUniqueID()) {
+          S.err("cp: warning: " + quote(A) + " is named more than once\n");
+          continue;
+        }
+        if (!New && !C.NoClobber) {
+          Ok = C.fail("will not overwrite just-created " + quote(T) + " with " +
+                      quote(A));
+          continue;
+        }
       }
     }
     Ok &= C.copy(A, T, true);
@@ -968,6 +997,10 @@ int doMv(ShellState &S, const Strings &Args) {
       continue;
     }
     bool Dir = isRealDirectory(PA), Exists = fileExists(PT);
+    if (!Dir && StringRef(A).ends_with("/")) {
+      CannotMove("Not a directory");
+      continue;
+    }
     if (Exists) {
       bool Same = !fs::status(PT, Old, !isLink(PT)) &&
                   Old.getUniqueID() == St.getUniqueID();
@@ -998,9 +1031,6 @@ int doMv(ShellState &S, const Strings &Args) {
       }
       if (Last == 'n')
         continue;
-      if (O.has('u') &&
-          Old.getLastModificationTime() >= St.getLastModificationTime())
-        continue;
       bool OldDir = isRealDirectory(PT);
       if (Dir && !OldDir) {
         Fail("cannot overwrite non-directory " + quote(T) + " with directory " +
@@ -1012,6 +1042,9 @@ int doMv(ShellState &S, const Strings &Args) {
              quote(A));
         continue;
       }
+      if (O.has('u') &&
+          Old.getLastModificationTime() >= St.getLastModificationTime())
+        continue;
       if (Last == 'i' && !askUser(S, "mv: overwrite " + quote(T) + "? "))
         continue;
     } else if (Into) {
@@ -1110,10 +1143,21 @@ int doLn(ShellState &S, const Strings &Args) {
     return 1;
   }
   int RC = 0;
+  std::set<std::string> Made;
+  // One entry of a directory, by whatever way; not two names of a file.
+  auto SameEntry = [](const std::string &P, const std::string &Q) {
+    std::string X, Y;
+    return !realPath(P, MissingParts::None, X) &&
+           !realPath(Q, MissingParts::None, Y) && X == Y;
+  };
   for (const std::string &A : O.Rest) {
     std::string T = Into ? joinPath(To, baseName(A)) : To;
     std::string PT = S.path(T);
     auto Fail = [&](const Twine &M) { RC = S.fail("ln", M.str()); };
+    if (Into && !Made.insert(T).second && !O.has('s')) {
+      Fail("will not overwrite just-created " + quote(T) + " with " + quote(A));
+      continue;
+    }
     std::string Old = O.has('s') && !isAbsolute(A) && !O.has('r')
                           ? S.path(joinPath(sys::path::parent_path(T), A))
                           : S.path(A);
@@ -1121,15 +1165,19 @@ int doLn(ShellState &S, const Strings &Args) {
       Fail(A + ": hard link not allowed for directory");
       continue;
     }
+    // The new one gets its own name first, so that the old one goes only when
+    // there is something to take its place.
+    std::string New = PT;
     if (fileExists(PT)) {
-      if (!isLink(PT) && fs::equivalent(Old, PT)) {
+      // A symbolic link in place of what it leads to would lead to itself.  Its
+      // source counts from where it is, but may be meant from here.
+      bool Same = !isLink(PT) &&
+                  (O.has('s') ? SameEntry(Old, PT) || SameEntry(S.path(A), PT)
+                              : fs::equivalent(Old, PT));
+      if (Same) {
         // Two names of one file are what was asked for.
-        std::string X, Y;
-        if (O.has('s') || !O.has('f') ||
-            (!realPath(Old, MissingParts::None, X) &&
-             !realPath(PT, MissingParts::None, Y) && X == Y)) {
+        if (O.has('s') || !O.has('f') || SameEntry(Old, PT))
           Fail(quote(A) + " and " + quote(T) + " are the same file");
-        }
         continue;
       }
       if (isRealDirectory(PT)) {
@@ -1148,15 +1196,7 @@ int doLn(ShellState &S, const Strings &Args) {
              ": File exists");
         continue;
       }
-      // The old one must not go if there is nothing to take its place.
-      if (!O.has('s') && !fileExists(Old)) {
-        Fail("failed to access " + quote(A) + ": No such file or directory");
-        continue;
-      }
-      if (std::error_code EC = removeEntry(PT)) {
-        Fail("cannot remove " + quote(T) + ": " + EC.message());
-        continue;
-      }
+      New = temporaryName(PT);
     }
     std::error_code EC;
     if (O.has('s')) {
@@ -1169,19 +1209,30 @@ int doLn(ShellState &S, const Strings &Args) {
       }
       Copier C{S, "ln"};
       C.Recursive = C.KeepMode = C.KeepTimes = true;
-      if (!C.copy(Old, T, true)) {
+      if (!C.copy(Old, New, true)) {
+        if (New != PT)
+          removeTree(New);
         RC = 1;
         continue;
       }
 #else
-      EC = fs::create_link(O.has('r') ? relativeTo(S, A, T) : A, PT);
+      EC = fs::create_link(O.has('r') ? relativeTo(S, A, T) : A, New);
 #endif
     } else {
       std::string From = Old;
       if (O.has('L'))
         if (std::string R; !realPath(Old, MissingParts::None, R))
           From = R;
-      EC = fs::create_hard_link(From, PT);
+      EC = fs::create_hard_link(From, New);
+    }
+    if (!EC && New != PT) {
+      // Windows lets no directory replace anything.
+      if (fs::is_directory(New) || fs::is_directory(PT))
+        EC = removeEntry(PT);
+      if (!EC)
+        EC = moveEntry(New, PT);
+      if (EC)
+        removeTree(New);
     }
     if (EC)
       Fail(StringRef("failed to create ") + (O.has('s') ? "symbolic" : "hard") +
@@ -1261,7 +1312,8 @@ int doInstall(ShellState &S, const Strings &Args) {
     for (const std::string &D : O.Rest) {
       std::string P = S.path(D);
       bool Old = fs::is_directory(P);
-      std::error_code EC = makeDirectory(P, true, S.Umask);
+      // Everyone can reach what is installed, whatever the umask.
+      std::error_code EC = makeDirectory(P, true, 022);
       if (!EC)
         EC = fs::setPermissions(P, static_cast<fs::perms>(Mode));
       if (EC)
@@ -1278,7 +1330,7 @@ int doInstall(ShellState &S, const Strings &Args) {
     std::string T = O.has('t') ? O.value('t').str()
                                : sys::path::parent_path(O.Rest.back()).str();
     if (!T.empty())
-      if (std::error_code EC = makeDirectory(S.path(T), true, S.Umask))
+      if (std::error_code EC = makeDirectory(S.path(T), true, 022))
         return S.fail("install", "cannot create directory " + quote(T) + ": " +
                                      EC.message());
   }
@@ -1286,6 +1338,7 @@ int doInstall(ShellState &S, const Strings &Args) {
   bool Into;
   if (!targets(S, O, To, Into))
     return 1;
+  std::set<std::string> Made;
   for (const std::string &A : O.Rest) {
     std::string T = Into ? joinPath(To, baseName(A)) : To;
     std::string From = A;
@@ -1300,6 +1353,11 @@ int doInstall(ShellState &S, const Strings &Args) {
     std::string PA = S.path(From), PT = S.path(T);
     if (fs::is_directory(PA)) {
       RC = S.fail("install", "omitting directory " + quote(A));
+      continue;
+    }
+    if (Into && !Made.insert(T).second) {
+      RC = S.fail("install", "will not overwrite just-created " + quote(T) +
+                                 " with " + quote(A));
       continue;
     }
     fs::file_status Old;

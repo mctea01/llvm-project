@@ -28,6 +28,7 @@
 #else
 #include <csignal>
 #include <pthread.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -42,6 +43,7 @@ std::string SelfArgv0;
 
 static thread_local std::error_code ReadError;
 
+std::error_code lastReadError() { return ReadError; }
 std::error_code takeReadError() { return std::exchange(ReadError, {}); }
 
 #ifdef _WIN32
@@ -303,11 +305,29 @@ bool writeFD(int FD, StringRef S, std::error_code *EC) {
   return true;
 }
 
+/// Which of the first three descriptors this process started without.
+static unsigned Missing;
+static std::vector<int> Inherited;
+
+void noteDescriptors() {
+  for (int I = 0; I < 3; ++I)
+    if (::fcntl(I, F_GETFD) < 0 && errno == EBADF) {
+      Missing |= 1u << I;
+      // The next file that is opened must not take its place.
+      (void)::open("/dev/null", O_RDWR | O_CLOEXEC);
+    }
+  for (int I = 3; I < 256; ++I)
+    if (int Flags = ::fcntl(I, F_GETFD); Flags >= 0 && !(Flags & FD_CLOEXEC))
+      Inherited.push_back(I);
+}
+
+ArrayRef<int> inheritedDescriptors() { return Inherited; }
+
 FileRef stdFile(int N) {
   static const FileRef Std[3] = {std::make_shared<File>(0, false),
                                  std::make_shared<File>(1, false),
                                  std::make_shared<File>(2, false)};
-  return Std[N];
+  return Missing >> N & 1 ? nullptr : Std[N];
 }
 
 #endif
@@ -816,13 +836,12 @@ static bool readsResponseFiles(StringRef Stem) {
     return R.empty() || R.find_first_not_of("-.0123456789") == StringRef::npos;
   };
   static const char *const Tools[] = {
-      "gcc",       "g++",  "c++",    "cc",       "cpp",      "gfortran",
-      "ld",        "ar",   "ranlib", "nm",       "objcopy",  "objdump",
-      "strip",     "as",   "clang",  "clang++",  "clang-cl", "flang",
-      "flang-new", "lld",  "ld.lld", "lld-link", "cl",       "link",
-      "lib",       "rc",   "ml",     "ml64",     "csc",      "rustc",
-      "swiftc",    "nasm", "yasm",   "dlltool",  "gcc-ar",   "gcc-nm",
-      "gcc-ranlib"};
+      "gcc",       "g++",     "c++",    "cc",       "cpp",       "gfortran",
+      "ld",        "ar",      "ranlib", "nm",       "objcopy",   "objdump",
+      "strip",     "as",      "clang",  "clang++",  "clang-cl",  "flang",
+      "flang-new", "lld",     "ld.lld", "lld-link", "cl",        "link",
+      "lib",       "rc",      "ml",     "ml64",     "csc",       "rustc",
+      "swiftc",    "dlltool", "gcc-ar", "gcc-nm",   "gcc-ranlib"};
   return StringRef(T).starts_with("llvm-") || any_of(Tools, Is);
 }
 
@@ -865,7 +884,7 @@ int runProcess(const std::string &Program, const Strings &Args,
                const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
                const std::map<int, FileRef> *More,
                const std::shared_ptr<ShellProcess> &Shell, bool *Signaled,
-               unsigned) {
+               unsigned, const ProcessLimits *) {
   // The program is found through its full path; the command line keeps
   // argv[0].  Batch files run in cmd.exe.
   std::string Native = Program;
@@ -956,7 +975,7 @@ int runProcess(const std::string &Program, const Strings &Args,
       }
       Text += ' ';
       addForBatch(Text, A,
-                  A.empty() || A.find_first_of("\t \"&'()*<>\\`^|%!") !=
+                  A.empty() || A.find_first_of("\t \"&'()*<>\\`^|%!,;=") !=
                                    StringRef::npos);
     }
     Line = L"cmd.exe /d /e:on /v:off /s /c \"" + wide(Text) + L"\"";
@@ -1079,7 +1098,7 @@ int runProcess(const std::string &Program, const Strings &Args,
                const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
                const std::map<int, FileRef> *More,
                const std::shared_ptr<ShellProcess> &Shell, bool *Signaled,
-               unsigned Ignored) {
+               unsigned Ignored, const ProcessLimits *Limits) {
   std::vector<char *> Argv, Envp;
   for (const std::string &A : Args)
     Argv.push_back(const_cast<char *>(A.c_str()));
@@ -1096,6 +1115,11 @@ int runProcess(const std::string &Program, const Strings &Args,
       if (P.first > 2 && P.second)
         Map.push_back({P.first, P.second->fd(), -1});
   int Above = std::max(10, Map.back()[0] + 1);
+  if (More)
+    // What the shell closed.
+    for (int FD : Inherited)
+      if (auto It = More->find(FD); It == More->end() || !It->second)
+        Map.push_back({FD, -1, -1});
   FileRef ErrRead, ErrWrite;
   if (!makePipe(ErrRead, ErrWrite)) {
     *Err = std::strerror(errno);
@@ -1110,6 +1134,13 @@ int runProcess(const std::string &Program, const Strings &Args,
       if (Ignored >> Signal & 1)
         ::signal(Signal, SIG_IGN);
     ::umask(Umask);
+    if (Limits)
+      for (const auto &L : *Limits) {
+        struct rlimit R;
+        R.rlim_cur = L.second.first;
+        R.rlim_max = L.second.second;
+        ::setrlimit(static_cast<decltype(RLIMIT_CPU)>(L.first), &R);
+      }
     ErrFD = ::fcntl(ErrFD, F_DUPFD_CLOEXEC, Above);
     for (std::array<int, 3> &M : Map)
       if (M[1] >= 0)

@@ -7,8 +7,12 @@
 //===----------------------------------------------------------------------===//
 
 #include "Files.h"
+#include "llvm/Support/Endian.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include <ctime>
+#include <mutex>
 
 using namespace llvm;
 
@@ -36,68 +40,6 @@ static std::time_t utcSeconds(const std::tm &TM) {
       int64_t(TM.tm_hour) * 3600 + int64_t(TM.tm_min) * 60 + TM.tm_sec);
 }
 
-namespace {
-/// The zones that need no data: that of this process, and those with a fixed
-/// distance from UTC.
-struct ZoneInfo {
-  enum { Local, Fixed, Unknown } K = Local;
-  long Offset = 0;
-  std::string Name;
-};
-} // namespace
-
-static ZoneInfo zoneOf(const std::string *Zone, bool UTC) {
-  ZoneInfo Z;
-  if (UTC) {
-    Z.K = ZoneInfo::Fixed;
-    Z.Name = "UTC";
-    return Z;
-  }
-  const char *Own = std::getenv("TZ");
-  if (!Zone ? !Own : Own && *Zone == Own)
-    return Z;
-  StringRef V = Zone ? StringRef(*Zone) : "";
-  if (!Zone)
-    return Z;
-  Z.K = ZoneInfo::Fixed;
-  V.consume_front(":");
-  if (V.empty() || V == "UTC" || V == "GMT" || V == "Etc/UTC" ||
-      V == "Etc/GMT" || V == "Zulu" || V == "Universal") {
-    Z.Name = V == "GMT" || V == "Etc/GMT" ? "GMT" : "UTC";
-    return Z;
-  }
-  // NAME[+-]hh[:mm[:ss]], where a zone west of UTC is positive.
-  StringRef N;
-  if (V.consume_front("<")) {
-    size_t E = V.find('>');
-    N = V.take_front(E);
-    V = V.substr(E == StringRef::npos ? V.size() : E + 1);
-  } else {
-    N = V.take_while(isAlpha);
-    V = V.drop_front(N.size());
-  }
-  bool East = V.consume_front("-");
-  if (!East)
-    V.consume_front("+");
-  SmallVector<StringRef, 3> P;
-  V.split(P, ':');
-  long Sec = 0;
-  bool Ok = N.size() >= 3 && P.size() <= 3;
-  for (size_t I = 0; I < 3 && Ok; ++I) {
-    unsigned X = 0;
-    if (I < P.size())
-      Ok = !P[I].getAsInteger(10, X) && X < 60;
-    Sec = Sec * 60 + X;
-  }
-  if (!Ok) {
-    Z.K = ZoneInfo::Unknown;
-    return Z;
-  }
-  Z.Offset = East ? Sec : -Sec;
-  Z.Name = N.str();
-  return Z;
-}
-
 static std::tm brokenDown(std::time_t T, bool Local) {
   std::tm TM = {};
 #ifdef _WIN32
@@ -106,6 +48,247 @@ static std::tm brokenDown(std::time_t T, bool Local) {
   Local ? ::localtime_r(&T, &TM) : ::gmtime_r(&T, &TM);
 #endif
   return TM;
+}
+
+namespace {
+/// What is on the clocks of a place for a while.
+struct ZoneType {
+  long Offset = 0; // seconds east of UTC
+  std::string Name;
+};
+
+/// A day of each year on which the clocks change.
+struct ZoneChange {
+  char Kind = 'M'; // "Mm.w.d", "Jn" or "n"
+  int Month = 0, Week = 0, Day = 0;
+  int64_t Time = 7200; // on the clocks as they were
+};
+
+/// A time zone, from the data of the system or from a rule as in POSIX.
+struct TimeZone {
+  std::vector<std::pair<int64_t, ZoneType>> Changes;
+  ZoneType First;                  // before them
+  ZoneType Standard, Summer;       // after them, by the rule
+  std::optional<ZoneChange> Start; // of the summer time, if there is one
+  ZoneChange End;
+  bool HasRule = false;
+
+  bool rule(StringRef V);
+  bool load(StringRef Name);
+  const ZoneType &at(int64_t T) const;
+};
+
+struct ZoneInfo {
+  enum { Local, Given, Unknown } K = Local;
+  std::shared_ptr<const TimeZone> Zone;
+};
+} // namespace
+
+/// NAME[+-]hh[:mm[:ss]], where a zone west of UTC is positive.
+static bool zoneName(StringRef &V, std::string &Name) {
+  StringRef N;
+  if (V.consume_front("<")) {
+    size_t E = V.find('>');
+    if (E == StringRef::npos)
+      return false;
+    N = V.take_front(E);
+    V = V.substr(E + 1);
+  } else {
+    N = V.take_while(isAlpha);
+    V = V.drop_front(N.size());
+  }
+  Name = N.str();
+  return N.size() >= 3;
+}
+
+static bool zoneTime(StringRef &V, int64_t &Seconds) {
+  bool Minus = V.consume_front("-");
+  if (!Minus)
+    V.consume_front("+");
+  Seconds = 0;
+  for (int64_t Unit : {3600, 60, 1}) {
+    unsigned X = 0;
+    if (Unit != 3600 && !V.consume_front(":"))
+      break;
+    if (V.consumeInteger(10, X) || X > (Unit == 3600 ? 167 : 59))
+      return false;
+    Seconds += X * Unit;
+  }
+  if (Minus)
+    Seconds = -Seconds;
+  return true;
+}
+
+/// STD offset [DST [offset] [, start [/time], end [/time]]]
+bool TimeZone::rule(StringRef V) {
+  int64_t X;
+  if (!zoneName(V, Standard.Name) || !zoneTime(V, X))
+    return false;
+  Standard.Offset = static_cast<long>(-X);
+  HasRule = true;
+  if (V.empty())
+    return true;
+  if (!zoneName(V, Summer.Name))
+    return false;
+  Summer.Offset = Standard.Offset + 3600;
+  if (!V.empty() && V[0] != ',') {
+    if (!zoneTime(V, X))
+      return false;
+    Summer.Offset = static_cast<long>(-X);
+  }
+  if (V.empty())
+    V = ",M3.2.0,M11.1.0";
+  auto Change = [&](ZoneChange &C) {
+    if (!V.consume_front(","))
+      return false;
+    C.Kind = V.consume_front("M") ? 'M' : V.consume_front("J") ? 'J' : 'n';
+    if (C.Kind != 'M') {
+      if (V.consumeInteger(10, C.Day) || C.Day < (C.Kind == 'J') || C.Day > 365)
+        return false;
+    } else if (V.consumeInteger(10, C.Month) || !V.consume_front(".") ||
+               V.consumeInteger(10, C.Week) || !V.consume_front(".") ||
+               V.consumeInteger(10, C.Day) || C.Month < 1 || C.Month > 12 ||
+               C.Week < 1 || C.Week > 5 || C.Day < 0 || C.Day > 6) {
+      return false;
+    }
+    return !V.consume_front("/") || zoneTime(V, C.Time);
+  };
+  return Change(Start.emplace()) && Change(End) && V.empty();
+}
+
+/// Reads the compiled data of the tz database (RFC 8536).
+bool TimeZone::load(StringRef Name) {
+  Name.consume_front(":");
+  if (Name.empty() || is_contained(llvm::split(Name, '/'), ".."))
+    return false;
+  std::string Path = Name.str();
+  if (!isAbsolute(Name)) {
+    const char *Dir = std::getenv("TZDIR");
+    Path = joinPath(Dir && *Dir ? Dir : "/usr/share/zoneinfo", Name);
+  }
+  if (!sys::fs::is_regular_file(Path))
+    return false;
+  auto File = MemoryBuffer::getFile(Path, false, false);
+  if (!File)
+    return false;
+  StringRef D = (*File)->getBuffer();
+  using support::endian::read32be;
+  using support::endian::read64be;
+  size_t Counts[6]; // UTC, standard, leaps, times, types, characters
+  auto Header = [&] {
+    if (D.size() < 44 || !D.starts_with("TZif"))
+      return false;
+    for (int I = 0; I < 6; ++I)
+      Counts[I] = read32be(D.data() + 20 + I * 4);
+    D = D.drop_front(44);
+    return Counts[4] > 0 && all_of(Counts, [](size_t N) { return N < 65536; });
+  };
+  bool Wide = D.size() > 4 && D[4] >= '2';
+  if (!Header())
+    return false;
+  auto Size = [&](size_t W) {
+    return Counts[3] * (W + 1) + Counts[4] * 6 + Counts[5] +
+           Counts[2] * (W + 4) + Counts[1] + Counts[0];
+  };
+  if (Wide) {
+    // The first half is for readers that know no more than 32 bits.
+    D = D.drop_front(std::min(Size(4), D.size()));
+    if (!Header())
+      return false;
+  }
+  size_t W = Wide ? 8 : 4, N = Counts[3];
+  if (D.size() < Size(W))
+    return false;
+  const char *Times = D.data(), *Index = Times + N * W, *Types = Index + N;
+  StringRef Names(Types + Counts[4] * 6, Counts[5]);
+  auto Type = [&](size_t I) {
+    ZoneType T;
+    I = std::min(I, Counts[4] - 1);
+    T.Offset = static_cast<int32_t>(read32be(Types + I * 6));
+    T.Name = Names.substr(static_cast<unsigned char>(Types[I * 6 + 5]))
+                 .take_until([](char C) { return !C; })
+                 .str();
+    return T;
+  };
+  First = Type(0);
+  for (size_t I = 0; I < N; ++I)
+    Changes.push_back({Wide ? static_cast<int64_t>(read64be(Times + I * 8))
+                            : static_cast<int64_t>(static_cast<int32_t>(
+                                  read32be(Times + I * 4))),
+                       Type(static_cast<unsigned char>(Index[I]))});
+  StringRef Rest = D.substr(Size(W));
+  if (Wide && Rest.consume_front("\n"))
+    rule(Rest.take_until([](char C) { return C == '\n'; }));
+  return true;
+}
+
+const ZoneType &TimeZone::at(int64_t T) const {
+  auto It = llvm::upper_bound(
+      Changes, T, [](int64_t V, const auto &C) { return V < C.first; });
+  if (It != Changes.end() || !HasRule)
+    return It == Changes.begin() ? First : std::prev(It)->second;
+  if (!Start)
+    return Standard;
+  int64_t Year =
+      brokenDown(static_cast<std::time_t>(T + Standard.Offset), false).tm_year +
+      int64_t(1900);
+  auto When = [&](const ZoneChange &C, long Offset) {
+    int64_t Day = daysTo(Year, 1, 1);
+    if (C.Kind == 'M') {
+      Day = daysTo(Year, C.Month, 1);
+      // 1970-01-01 was a Thursday.
+      int64_t First = ((Day + 4) % 7 + 7) % 7;
+      int64_t Next =
+          C.Month == 12 ? daysTo(Year + 1, 1, 1) : daysTo(Year, C.Month + 1, 1);
+      Day += (C.Day - First + 7) % 7 + (C.Week - 1) * 7;
+      if (Day >= Next)
+        Day -= 7;
+    } else {
+      // "Jn" does not count the 29th of February.
+      bool Leap = daysTo(Year, 3, 1) - daysTo(Year, 2, 1) == 29;
+      Day += C.Kind == 'J' ? C.Day - 1 + (Leap && C.Day >= 60) : C.Day;
+    }
+    return Day * 86400 + C.Time - Offset;
+  };
+  int64_t From = When(*Start, Standard.Offset), To = When(End, Summer.Offset);
+  bool In = From < To ? T >= From && T < To : T >= From || T < To;
+  return In ? Summer : Standard;
+}
+
+static ZoneInfo zoneOf(const std::string *Zone, bool UTC) {
+  ZoneInfo Z;
+  if (!UTC && !Zone)
+    return Z;
+#ifndef _WIN32
+  // On Windows the C library knows only names like "EST5EDT".
+  if (const char *Own = std::getenv("TZ"); !UTC && Own && *Zone == Own)
+    return Z;
+#endif
+  Z.K = ZoneInfo::Given;
+  StringRef V = Zone && !UTC ? StringRef(*Zone) : "UTC";
+  static std::mutex Mu;
+  static StringMap<std::shared_ptr<const TimeZone>> Known;
+  std::lock_guard<std::mutex> L(Mu);
+  std::shared_ptr<const TimeZone> &K = Known[V];
+  if (!K) {
+    auto T = std::make_shared<TimeZone>();
+    StringRef N = V;
+    N.consume_front(":");
+    if (N.empty() ||
+        is_contained({"UTC", "GMT", "Etc/UTC", "Etc/GMT", "Zulu", "Universal"},
+                     N)) {
+      T->rule(N.ends_with("GMT") ? "GMT0" : "UTC0");
+    } else if (!T->load(V)) {
+      *T = TimeZone();
+      if (!T->rule(N)) {
+        Z.K = ZoneInfo::Unknown;
+        return Z;
+      }
+    }
+    K = std::move(T);
+  }
+  Z.Zone = K;
+  return Z;
 }
 
 bool zonedTime(sys::TimePoint<> T, const std::string *Zone, bool UTC,
@@ -122,10 +305,11 @@ bool zonedTime(sys::TimePoint<> T, const std::string *Zone, bool UTC,
   ZoneInfo Z = zoneOf(Zone, UTC);
   if (Z.K == ZoneInfo::Unknown)
     return false;
-  if (Z.K == ZoneInfo::Fixed) {
-    Out.TM = brokenDown(Out.Seconds + Z.Offset, false);
-    Out.Offset = Z.Offset;
-    Out.Zone = Z.Name;
+  if (Z.K == ZoneInfo::Given) {
+    const ZoneType &Type = Z.Zone->at(Sec);
+    Out.TM = brokenDown(Out.Seconds + Type.Offset, false);
+    Out.Offset = Type.Offset;
+    Out.Zone = Type.Name;
     return true;
   }
   Out.TM = brokenDown(Out.Seconds, true);
@@ -139,14 +323,22 @@ bool timeOf(const std::tm &TM, const std::string *Zone, std::time_t &Out) {
   ZoneInfo Z = zoneOf(Zone, false);
   if (Z.K == ZoneInfo::Unknown)
     return false;
-  if (Z.K == ZoneInfo::Fixed) {
-    Out = utcSeconds(TM) - Z.Offset;
-    return true;
+  int64_t Clock = utcSeconds(TM);
+  if (Z.K == ZoneInfo::Given) {
+    // An hour that comes twice is the first one; one that is left out is none.
+    for (int64_t Near : {Clock - 86400, Clock + 86400}) {
+      int64_t T = Clock - Z.Zone->at(Near).Offset;
+      if (T + Z.Zone->at(T).Offset == Clock) {
+        Out = static_cast<std::time_t>(T);
+        return true;
+      }
+    }
+    return false;
   }
   std::tm Copy = TM;
   Copy.tm_isdst = -1;
   Out = std::mktime(&Copy);
-  return Out != std::time_t(-1) || utcSeconds(TM) == -1;
+  return utcSeconds(Copy) == Clock;
 }
 
 //===----------------------------------------------------------------------===//

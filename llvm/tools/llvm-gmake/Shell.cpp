@@ -19,6 +19,7 @@
 #include <optional>
 #ifndef _WIN32
 #include <pwd.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #endif
 
@@ -209,6 +210,10 @@ Strings globPaths(StringRef Pattern, const std::string &Cwd) {
 ShellState::ShellState() : Process(std::make_shared<ShellProcess>()) {
   for (int I = 0; I < 3; ++I)
     FDs[I] = stdFile(I);
+#ifndef _WIN32
+  for (int I : inheritedDescriptors())
+    FDs[I] = std::make_shared<File>(I, false);
+#endif
   ShellProcess::identify(Process);
   Pid = Process->Pid;
 }
@@ -427,6 +432,7 @@ public:
   int background(const NodeRef &N);
   int wait(const Strings &Args);
   int kill(const Strings &Args);
+  int ulimit(const Strings &Args);
   void doExit(int RC) {
     S.Status = RC;
     F = Exit;
@@ -1379,11 +1385,11 @@ static bool isReserved(StringRef W) {
 
 static bool isBuiltin(StringRef Name) {
   return is_contained(
-      {":",        ".",      "[",     "alias",   "break",  "cd",     "command",
-       "continue", "echo",   "eval",  "exec",    "exit",   "export", "false",
-       "getopts",  "hash",   "kill",  "local",   "printf", "pwd",    "read",
-       "readonly", "return", "set",   "shift",   "test",   "times",  "trap",
-       "true",     "type",   "umask", "unalias", "unset",  "wait"},
+      {":",        ".",      "[",      "alias", "break",   "cd",     "command",
+       "continue", "echo",   "eval",   "exec",  "exit",    "export", "false",
+       "getopts",  "hash",   "kill",   "local", "printf",  "pwd",    "read",
+       "readonly", "return", "set",    "shift", "test",    "times",  "trap",
+       "true",     "type",   "ulimit", "umask", "unalias", "unset",  "wait"},
       Name);
 }
 
@@ -1683,7 +1689,7 @@ int Interp::exec(const NodeRef &N) {
     restoreFDs(S, Saved);
     if (expandFailed())
       return S.Status;
-    return S.Status = checkErrExit(1);
+    return S.Status = checkErrExit(2);
   }
   int RC = 0;
   // break and continue: true to leave the loop.
@@ -1826,11 +1832,9 @@ int Interp::simple(const Node &N) {
   std::map<int, FileRef> Saved;
   if (!redirect(N.Redirs, Permanent ? nullptr : &Saved)) {
     restoreFDs(S, Saved);
-    if (expandFailed())
-      return 2;
-    if (Special)
-      doExit(1);
-    return 1;
+    if (!expandFailed() && Special)
+      doExit(2);
+    return 2;
   }
   if (Args.empty()) {
     for (const auto &A : N.Assigns) {
@@ -1853,7 +1857,11 @@ int Interp::simple(const Node &N) {
   S.Status = Before;
   std::vector<std::pair<std::string, std::optional<ShellVar>>> Old;
   for (const auto &A : N.Assigns) {
+    if (S.Refused)
+      break;
     std::string V = expandOne(A.second.Raw, true);
+    if (ExpandError)
+      break;
     if (!Special) {
       auto It = S.Vars.find(A.first);
       Old.push_back({A.first, It == S.Vars.end()
@@ -1864,7 +1872,7 @@ int Interp::simple(const Node &N) {
       S.set(A.first, V, Args[0] == "exec" ? 1 : -1);
     }
   }
-  bool Run = !refused() && !expandFailed();
+  bool Failed = expandFailed(), Run = !refused() && !Failed;
   if (S.XTrace && Run)
     S.err("+ " + llvm::join(Args, " ") + "\n");
   int RC = 2;
@@ -1913,7 +1921,7 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
   if (Args.size() > 1 && Args[1] == "--" &&
       is_contained({"export", "readonly", "unset", "local", "umask", "shift",
                     "trap", "wait", ".", "eval", "exec", "command", "type",
-                    "dirname", "basename", "seq", "printenv", "sleep", "expr"},
+                    "sleep", "expr"},
                    StringRef(Args[0]))) {
     Strings A = Args;
     A.erase(A.begin() + 1);
@@ -1941,6 +1949,8 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
     takeReadError();
     RC = A(S, Args);
     ReadError = takeReadError();
+    if (Args[0] == "sed") // it stops at such an error, and has told of it
+      ReadError = {};
   }
   if (!S.Broken) {
     // Output that got lost, on a full disk for example, is an error, and so is
@@ -1985,6 +1995,7 @@ int Interp::script(const std::string &Path, const Strings &Args, bool Bash,
   Sub.Cwd = S.Cwd;
   Sub.importEnvironment(S.envStrings());
   Sub.Umask = S.Umask;
+  Sub.Limits = S.Limits;
   Sub.Bash = Bash;
   Sub.Ignored = S.Ignored;
   Sub.Depth = S.Depth + 20; // this takes more of the stack
@@ -2082,7 +2093,7 @@ int Interp::external(const Strings &Args) {
   }
   std::string Err;
   int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err, S.Umask,
-                      &S.FDs, S.Process, &S.Signaled, S.Ignored);
+                      &S.FDs, S.Process, &S.Signaled, S.Ignored, &S.Limits);
   if (RC < 0)
     return notRun(Args[0] + ": " + Err, 126);
   return RC;
@@ -2098,6 +2109,111 @@ static std::string quoteValue(StringRef V) {
     else
       R += C;
   return R + "'";
+}
+
+/// The limits are those of the programs this shell starts: what it does itself
+/// happens in a process that others share.
+int Interp::ulimit(const Strings &Args) {
+  struct Resource {
+    char Letter;
+    int Id;
+    unsigned Unit;
+    const char *Name;
+  };
+#ifdef _WIN32
+  static const Resource All[] = {{'f', 0, 512, "file size (blocks)"}};
+#else
+  static const Resource All[] = {
+      {'c', RLIMIT_CORE, 512, "core file size (blocks)"},
+      {'d', RLIMIT_DATA, 1024, "data segment (kbytes)"},
+      {'f', RLIMIT_FSIZE, 512, "file size (blocks)"},
+      {'n', RLIMIT_NOFILE, 1, "open files"},
+      {'s', RLIMIT_STACK, 1024, "stack size (kbytes)"},
+      {'t', RLIMIT_CPU, 1, "cpu time (seconds)"},
+#ifdef RLIMIT_AS
+      {'v', RLIMIT_AS, 1024, "address space (kbytes)"},
+#endif
+#ifdef RLIMIT_MEMLOCK
+      {'l', RLIMIT_MEMLOCK, 1024, "locked memory (kbytes)"},
+#endif
+#ifdef RLIMIT_NPROC
+      {'u', RLIMIT_NPROC, 1, "processes"},
+      {'p', RLIMIT_NPROC, 1, "processes"},
+#endif
+  };
+#endif
+  const uint64_t None = ~uint64_t(0);
+  auto Get = [&](int Id) {
+    if (auto It = S.Limits.find(Id); It != S.Limits.end())
+      return It->second;
+    std::pair<uint64_t, uint64_t> L{None, None};
+#ifndef _WIN32
+    struct rlimit R;
+    if (!::getrlimit(static_cast<decltype(RLIMIT_CPU)>(Id), &R))
+      L = {R.rlim_cur == RLIM_INFINITY ? None : uint64_t(R.rlim_cur),
+           R.rlim_max == RLIM_INFINITY ? None : uint64_t(R.rlim_max)};
+#endif
+    return L;
+  };
+  bool Hard = false, Soft = false, Every = false;
+  char Letter = 'f';
+  size_t I = 1;
+  for (; I < Args.size() && Args[I].size() > 1 && Args[I][0] == '-'; ++I)
+    for (char O : StringRef(Args[I]).drop_front()) {
+      if (O == 'H')
+        Hard = true;
+      else if (O == 'S')
+        Soft = true;
+      else if (O == 'a')
+        Every = true;
+      else
+        Letter = O;
+    }
+  auto Text = [&](const Resource &R) {
+    auto L = Get(R.Id);
+    uint64_t V = Hard && !Soft ? L.second : L.first;
+    return (V == None ? "unlimited" : std::to_string(V / R.Unit)) + "\n";
+  };
+  if (Every) {
+    for (const Resource &R : All)
+      if (R.Letter != 'p')
+        S.out("-" + std::string(1, R.Letter) + ": " + R.Name +
+              std::string(28 - StringRef(R.Name).size(), ' ') + Text(R));
+    return 0;
+  }
+  const Resource *R =
+      find_if(All, [&](const Resource &X) { return X.Letter == Letter; });
+  if (R == std::end(All))
+    return S.fail(S.Arg0, std::string("ulimit: unsupported option -") + Letter,
+                  2);
+  if (I >= Args.size()) {
+    S.out(Text(*R));
+    return 0;
+  }
+  uint64_t V = None;
+  if (Args[I] != "unlimited" && StringRef(Args[I]).getAsInteger(10, V))
+    return S.fail(S.Arg0, "ulimit: Illegal number: " + Args[I], 2);
+  if (V != None)
+    V *= R->Unit;
+#ifdef _WIN32
+  if (V != None)
+    return S.fail(S.Arg0, "ulimit: there are no such limits on this system");
+#else
+  auto L = Get(R->Id);
+  if (Soft == Hard || Hard) {
+    if (V > L.second && ::geteuid())
+      return S.fail(S.Arg0, "ulimit: error setting limit: Operation not "
+                            "permitted");
+    L.second = V;
+  } else if (V > L.second) {
+    return S.fail(S.Arg0, "ulimit: error setting limit: Invalid argument");
+  }
+  if (Soft == Hard || Soft)
+    L.first = V;
+  L.first = std::min(L.first, L.second);
+  S.Limits[R->Id] = L;
+#endif
+  return 0;
 }
 
 int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
@@ -2178,6 +2294,18 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
     } else if (const std::string *H = S.get("HOME")) {
       D = *H;
     }
+    // CDPATH is for names, not for "/x", "./x" or "../x".
+    if (const std::string *Dirs = S.get("CDPATH");
+        Dirs && I < N && !D.empty() && !isAbsolute(D) &&
+        !is_contained({".", ".."}, StringRef(D).split('/').first))
+      for (StringRef Up : splitPathList(*Dirs)) {
+        std::string At = joinPath(Up.empty() ? "." : Up, D);
+        if (sys::fs::is_directory(S.path(At))) {
+          Print |= !Up.empty() && Args[I] != "-";
+          D = At;
+          break;
+        }
+      }
     std::string New = cleanPath(S.path(D));
     if (Real) {
       // Links first and ".." after that, unlike without -P.
@@ -2503,6 +2631,8 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
     S.Umask = 0777 & ~M;
     return 0;
   }
+  if (C == "ulimit")
+    return ulimit(Args);
   if (C == "times") {
     S.out("0m0.00s 0m0.00s\n0m0.00s 0m0.00s\n");
     return 0;

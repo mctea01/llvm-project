@@ -1082,6 +1082,7 @@ private:
   bool Paragraph = false;     // and whether RS was empty
   std::string Record;
   Strings Fields; // $1...
+  std::map<int, Value> Assigned; // what a program put into them
   bool Split = true, Joined = true;
   std::vector<std::vector<Cell>> Frames;
   Value Result;
@@ -1123,11 +1124,11 @@ private:
                                  : leadingNumber(V.S);
   }
   std::string number(double N, const char *Fmt) {
-    // Whole numbers are written out, as far as 64 bits go.
-    if (N == std::floor(N) && std::fabs(N) <= 0x1p64) {
+    // Whole numbers are written out.
+    if (std::isfinite(N) && N == std::floor(N)) {
       if (std::fabs(N) < 1e16)
         return std::to_string(static_cast<long long>(N));
-      char Buf[32];
+      char Buf[320];
       std::snprintf(Buf, sizeof(Buf), "%.0f", N);
       return Buf;
     }
@@ -1237,6 +1238,7 @@ private:
     return R;
   }
   void setRecord(std::string T) {
+    Assigned.clear();
     Record = std::move(T);
     RecordFS = FS;
     Paragraph = Fs("RS").empty();
@@ -1256,6 +1258,8 @@ private:
     splitRecord();
     Globals["NF"].V = Value(Keep);
     Fields.resize(std::max(N, 0));
+    Assigned.erase(Assigned.upper_bound(std::max(N, 0)), Assigned.end());
+    Assigned.erase(0);
     Joined = false;
   }
   Value field(int N) {
@@ -1263,15 +1267,20 @@ private:
       die("attempt to access field " + Twine(N));
       return Value();
     }
+    if (auto It = Assigned.find(N); It != Assigned.end())
+      return It->second;
     if (N == 0)
       return input(record());
     splitRecord();
     return static_cast<size_t>(N) <= Fields.size() ? input(Fields[N - 1])
                                                    : Value();
   }
-  void setField(int N, std::string V) {
-    if (N == 0)
-      return setRecord(std::move(V));
+  void setField(int N, const Value &V) {
+    if (N == 0) {
+      setRecord(str(V));
+      Assigned[0] = V;
+      return;
+    }
     if (N < 0)
       return die("attempt to access field " + Twine(N));
     splitRecord();
@@ -1279,7 +1288,10 @@ private:
       Fields.resize(N);
       Globals["NF"].V = Value(static_cast<double>(N));
     }
-    Fields[N - 1] = std::move(V);
+    Fields[N - 1] = str(V);
+    // It stays the string or the number that it was given.
+    Assigned.erase(0);
+    Assigned[N] = V;
     Joined = false;
   }
 
@@ -1473,7 +1485,7 @@ private:
       array(E)[P.Key] = std::move(V);
       break;
     case Expr::Field:
-      setField(P.Field, str(V));
+      setField(P.Field, V);
       break;
     default:
       die("assignment to something that is not a variable");
@@ -1619,8 +1631,10 @@ private:
         N = std::min(std::max(N, -MaxWidth), MaxWidth);
         return N;
       };
-      while (J < F.size() && StringRef("-+ #0").contains(F[J]))
-        Spec += F[J++];
+      // "'" separates thousands in some languages, but not in this one.
+      for (; J < F.size() && StringRef("-+ #0'").contains(F[J]); ++J)
+        if (F[J] != '\'')
+          Spec += F[J];
       int Width = Number(), Prec = -1;
       if (Width)
         Spec += std::to_string(Width);

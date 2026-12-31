@@ -99,13 +99,22 @@ private:
   }
   bool eval() {
     I = Start;
-    bool V = I >= A.size() || orExpr(true);
+    bool V = I >= A.size() || listExpr(true);
     if (Parsing && I < A.size())
       return error("unexpected '" + A[I] + "'");
     return V;
   }
   bool at(StringRef X, StringRef Y) {
     return I < A.size() && (A[I] == X || A[I] == Y);
+  }
+  /// "a , b" is both, and the value of the last.
+  bool listExpr(bool On) {
+    bool V = orExpr(On);
+    while (at(",", ",") && !Bad) {
+      ++I;
+      V = orExpr(On);
+    }
+    return V;
   }
   bool orExpr(bool On) {
     bool V = andExpr(On);
@@ -118,7 +127,7 @@ private:
   }
   bool andExpr(bool On) {
     bool V = notExpr(On);
-    while (I < A.size() && !at("-o", "-or") && A[I] != ")" && !Bad) {
+    while (I < A.size() && !at("-o", "-or") && !at(")", ",") && !Bad) {
       if (at("-a", "-and"))
         ++I;
       bool R = notExpr(On && V);
@@ -163,15 +172,14 @@ bool Find::primary(bool On) {
   On &= !Parsing;
   std::string P = A[I++];
   if (P == "(") {
-    bool V = orExpr(On);
+    bool V = listExpr(On);
     if (I >= A.size() || A[I] != ")")
       return error("missing ')'");
     ++I;
     return V;
   }
-  StringRef Base = StringRef(Path).rtrim('/').rsplit('/').second;
-  if (Base.empty())
-    Base = Path;
+  StringRef Base = StringRef(Path).rtrim('/');
+  Base = Base.empty() ? "/" : Base.substr(Base.rfind('/') + 1);
   if (P == "-name")
     return globMatch(arg(P), Base);
   if (P == "-iname")
@@ -180,6 +188,14 @@ bool Find::primary(bool On) {
     return globMatch(arg(P), Path);
   if (P == "-ipath" || P == "-iwholename")
     return globMatch(StringRef(arg(P)).lower(), StringRef(Path).lower());
+  if (P == "-lname" || P == "-ilname") {
+    std::string Want = arg(P), Is = On && Link ? linkTarget(S.path(Path)) : "";
+    if (P == "-ilname") {
+      Want = StringRef(Want).lower();
+      Is = StringRef(Is).lower();
+    }
+    return Link && globMatch(Want, Is);
+  }
   if (P == "-type") {
     std::string T = arg(P);
     bool V = false;
@@ -226,7 +242,11 @@ bool Find::primary(bool On) {
     auto Age = std::chrono::duration_cast<std::chrono::seconds>(
                    Now - St.getLastModificationTime())
                    .count();
-    return count(P, arg(P), P == "-mtime" ? Age / 86400 : (Age + 59) / 60);
+    std::string T = arg(P);
+    if (P == "-mtime")
+      return count(P, T, Age / 86400);
+    // A minute that has begun counts, but "-N" is about the age itself.
+    return count(P, T, (Age + (StringRef(T).starts_with("-") ? 0 : 59)) / 60);
   }
   if (P == "-perm") {
     std::string T = arg(P);
@@ -291,7 +311,10 @@ bool Find::primary(bool On) {
     HasAction = DepthFirst = Deletes = true;
     if (!On || Path == ".")
       return true;
-    std::error_code EC = removeEntry(S.path(Path));
+    // "link/" is the directory, which cannot go that way; the link stays.
+    std::error_code EC = StringRef(Path).ends_with("/") && isLink(S.path(Path))
+                             ? std::make_error_code(std::errc::not_a_directory)
+                             : removeEntry(S.path(Path));
     if (EC)
       RC = S.fail("find", "cannot delete '" + Path + "': " + EC.message());
     return !EC;
@@ -427,7 +450,10 @@ void Find::print(StringRef F) {
 
 void Find::walk(const std::string &P, int D, std::vector<fs::UniqueID> &Above) {
   std::string Full = S.path(P);
-  bool Through = Follow == Always || (Follow == Operands && D == 0);
+  // "link/" is the directory.
+  bool Through =
+      Follow == Always ||
+      (D == 0 && (Follow == Operands || StringRef(P).ends_with("/")));
   fs::file_status Mine;
   bool MyLink = isLink(Full);
   if (MyLink && Through && !fs::status(Full, Mine))
@@ -526,7 +552,7 @@ int doFind(ShellState &S, const Strings &Args) { return Find(S, Args).run(); }
 
 int doXargs(ShellState &S, const Strings &Args) {
   Options O;
-  if (!O.parse(S, Args, "0rtxn:I:L:P:d:s:a:",
+  if (!O.parse(S, Args, "0rtxn:I:L:P:d:s:a:E:",
                {{"null", '0'},
                 {"no-run-if-empty", 'r'},
                 {"verbose", 't'},
@@ -578,8 +604,13 @@ int doXargs(ShellState &S, const Strings &Args) {
         Items.push_back({X.str(), true});
   } else {
     std::string Cur;
-    bool Have = false;
+    bool Have = false, Done = false;
     auto End = [&](bool Line) {
+      // -E: nothing counts from there on.
+      Done |=
+          Have && O.has('E') && !O.value('E').empty() && Cur == O.value('E');
+      if (Done)
+        return;
       if (Have)
         Items.push_back({Cur, Line});
       else if (Line && !Items.empty())
@@ -587,7 +618,7 @@ int doXargs(ShellState &S, const Strings &Args) {
       Cur.clear();
       Have = false;
     };
-    for (size_t I = 0; I < In.size(); ++I) {
+    for (size_t I = 0; I < In.size() && !Done; ++I) {
       char C = In[I];
       // With -I an item is a line, without the blanks in front.
       if (C == '\n' || (!Insert && isSpace(C))) {
@@ -619,7 +650,16 @@ int doXargs(ShellState &S, const Strings &Args) {
   if (Cmd.empty())
     Cmd.push_back("echo");
   std::vector<Strings> Lines;
-  if (Insert) {
+  // -s is about all that is on a line; without it, a long item is taken alone.
+  auto Length = [](const Strings &L) {
+    size_t N = 0;
+    for (const std::string &X : L)
+      N += X.size() + 1;
+    return N;
+  };
+  bool TooLong = O.has('s') && Length(Cmd) > MaxChars;
+  if (TooLong) {
+  } else if (Insert) {
     std::string Mark = O.value('I').str();
     if (Mark.empty())
       return S.fail("xargs", "-I needs a string to replace");
@@ -629,6 +669,10 @@ int doXargs(ShellState &S, const Strings &Args) {
         for (size_t J = 0; (J = Word.find(Mark, J)) != std::string::npos;
              J += X.first.size())
           Word.replace(J, Mark.size(), X.first);
+      if (O.has('s') && Length(C) > MaxChars) {
+        TooLong = true;
+        break;
+      }
       Lines.push_back(std::move(C));
     }
   } else {
@@ -636,14 +680,19 @@ int doXargs(ShellState &S, const Strings &Args) {
       Lines.push_back(Cmd);
     for (size_t I = 0; I < Items.size();) {
       Strings C = Cmd;
-      size_t Len = 0, NLines = 0;
-      for (size_t K = 0; K < MaxArgs && I < Items.size() &&
-                         (!K || Len + Items[I].first.size() < MaxChars);
+      size_t Len = Length(Cmd), NLines = 0;
+      for (size_t K = 0;
+           K < MaxArgs && I < Items.size() &&
+           ((!K && !O.has('s')) || Len + Items[I].first.size() < MaxChars);
            ++K) {
         Len += Items[I].first.size() + 1;
         C.push_back(Items[I].first);
         if (Items[I++].second && ++NLines == MaxLines && MaxLines)
           break;
+      }
+      if (C.size() == Cmd.size()) {
+        TooLong = true;
+        break;
       }
       Lines.push_back(std::move(C));
     }
@@ -656,7 +705,9 @@ int doXargs(ShellState &S, const Strings &Args) {
   auto Work = [&] {
     for (size_t I; !Stop && (I = Next++) < Lines.size();) {
       ShellState Sub = S;
-      Sub.FDs[0] = openFile("/dev/null", OpenMode::Read, nullptr);
+      // With -a the commands may read what is there.
+      if (!O.has('a'))
+        Sub.FDs[0] = openFile("/dev/null", OpenMode::Read, nullptr);
       if (O.has('t')) {
         std::lock_guard<std::mutex> G(Lock);
         Sub.err(llvm::join(Lines[I], " ") + "\n");
@@ -681,6 +732,8 @@ int doXargs(ShellState &S, const Strings &Args) {
   Work();
   for (llvm::thread &T : Threads)
     T.join();
+  if (TooLong && !Stop)
+    return S.fail("xargs", "argument line too long");
   return RC;
 }
 
@@ -722,9 +775,14 @@ bool List::get(const std::string &Name, const std::string &Path, bool Operand,
   bool Through =
       It.Link && (O.has('L') || (Operand && !O.has('l') && !O.has('d') &&
                                  !O.has('F') && fs::is_directory(Path)));
-  if (Through && !fs::status(Path, It.St)) {
-    It.Link = false;
-    return true;
+  if (Through) {
+    std::error_code EC = fs::status(Path, It.St);
+    if (!EC)
+      It.Link = false;
+    else if (Operand && O.has('L'))
+      RC = S.fail("ls", "cannot access '" + Name + "': " + EC.message(), 2);
+    if (!EC || RC == 2)
+      return !EC;
   }
   if (std::error_code EC = fs::status(Path, It.St, false)) {
     RC = S.fail("ls", "cannot access '" + Name + "': " + EC.message(), 2);
@@ -747,7 +805,8 @@ void List::show(std::vector<Item> &Items, bool Total) {
   });
   if (O.has('r'))
     std::reverse(Items.begin(), Items.end());
-  bool Long = O.has('l') || O.has('n') || O.has('o') || O.has('g');
+  bool Sizes = O.has('s'),
+       Long = O.has('l') || O.has('n') || O.has('o') || O.has('g');
   std::vector<std::vector<std::string>> Rows;
   uint64_t Blocks = 0;
   auto Now = std::chrono::system_clock::now();
@@ -757,6 +816,19 @@ void List::show(std::vector<Item> &Items, bool Total) {
     unsigned M = I.St.permissions();
     if (O.has('i'))
       R.push_back(std::to_string(I.St.getUniqueID().getFile()));
+    if (Long || Sizes) {
+#ifdef _WIN32
+      uint64_t Size = (I.St.getSize() + 1023) / 1024;
+#else
+      uint64_t Size = 0;
+      struct ::stat Raw;
+      if (!(I.Link ? ::lstat : ::stat)(I.Path.c_str(), &Raw))
+        Size = Raw.st_blocks / 2;
+#endif
+      Blocks += Size;
+      if (Sizes)
+        R.push_back(std::to_string(Size));
+    }
     if (Long) {
       std::string P(1, Type == 'f' ? '-' : Type);
       for (int B = 8; B >= 0; --B)
@@ -774,7 +846,6 @@ void List::show(std::vector<Item> &Items, bool Total) {
 #ifdef _WIN32
       User = S.get("USERNAME") ? *S.get("USERNAME") : "user";
       Group = "None";
-      Blocks += (I.St.getSize() + 1023) / 1024;
 #else
       if (!O.has('n')) {
         if (const passwd *E = ::getpwuid(I.St.getUser()))
@@ -782,9 +853,6 @@ void List::show(std::vector<Item> &Items, bool Total) {
         if (const group *E = ::getgrgid(I.St.getGroup()))
           Group = E->gr_name;
       }
-      struct ::stat Raw;
-      if (!::lstat(I.Path.c_str(), &Raw))
-        Blocks += Raw.st_blocks / 2;
 #endif
       if (!O.has('g'))
         R.push_back(User);
@@ -812,7 +880,7 @@ void List::show(std::vector<Item> &Items, bool Total) {
     R.push_back(N);
     Rows.push_back(std::move(R));
   }
-  if (Long && Total)
+  if ((Long || Sizes) && Total)
     W.put("total " + std::to_string(Blocks) + "\n");
   // Columns: names of users to the left, numbers to the right.
   std::vector<size_t> Width;
@@ -898,7 +966,7 @@ int doLs(ShellState &S, const Strings &Args) {
       X = "-1";
   Options O;
   // The output has one name to a line, and names as they are.
-  if (!O.parse(S, A, "1aAdlLtrRFpiSnoguGNU",
+  if (!O.parse(S, A, "1aAdlLtrRFpisSnoguGNU",
                {{"all", 'a'},
                 {"almost-all", 'A'},
                 {"directory", 'd'},
@@ -907,6 +975,7 @@ int doLs(ShellState &S, const Strings &Args) {
                 {"dereference", 'L'},
                 {"classify", 'F'},
                 {"inode", 'i'},
+                {"size", 's'},
                 {"no-group", 'G'},
                 {"numeric-uid-gid", 'n'},
                 {"literal", 'N'}}))

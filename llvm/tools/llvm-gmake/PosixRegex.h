@@ -29,13 +29,15 @@ public:
     Basic = 0,
     Extended = 1,
     IgnoreCase = 2,
-    Multiline = 4,     // '^' and '$' also at a newline, which '.' does not match
+    Multiline = 4,     // '^' and '$' also at a newline, '.' and [^x] not on it
     Literal = 8,       // no special characters at all
     Words = 16,        // grep -w
     WholeLine = 32,    // grep -x
     Escapes = 64,      // \n, \t, \xHH ...: sed and awk
     AwkBrackets = 128, // a backslash quotes in a bracket expression
     Bytes = 256,       // a character is a byte: LC_ALL=C
+    Strict = 512,      // what POSIX leaves undefined is an error: sed
+    NulLines = 1024,   // for Multiline, a line ends with a null character
   };
 
   /// Null with *Err for a syntax error.
