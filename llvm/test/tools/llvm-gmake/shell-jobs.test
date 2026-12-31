@@ -62,6 +62,9 @@ command export K=new; echo "$? $K"; echo new | { read K; echo "$? $K"; }
 # CHECK-NEXT:2 old
 # CHECK-NEXT:run.sh: K: is read only
 # CHECK-NEXT:2 old
+# For another program the variable is not read only.
+env K=new sh -c 'echo "$K"'
+# CHECK-NEXT:new
 # The traps of a shell end with "exec", unless it fails.
 (trap 'echo trap' EXIT; exec sh -c 'echo program; exit 3'); echo $?
 # CHECK-NEXT:program

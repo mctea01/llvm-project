@@ -202,7 +202,8 @@ static std::error_code Lost;
 
 void writeOutput(StringRef S) {
   std::error_code EC;
-  if (writeFD(1, S, &EC))
+  // A make started without a standard output has nothing to lose.
+  if (writeFD(1, S, &EC) || EC == std::errc::bad_file_descriptor)
     return;
   std::lock_guard<std::mutex> L(LostMutex);
   Lost = EC;
@@ -211,7 +212,7 @@ void writeOutput(StringRef S) {
 std::error_code lostOutput() {
   outs().flush();
   std::lock_guard<std::mutex> L(LostMutex);
-  if (outs().has_error())
+  if (outs().has_error() && outs().error() != std::errc::bad_file_descriptor)
     Lost = outs().error();
   outs().clear_error();
   return std::exchange(Lost, {});

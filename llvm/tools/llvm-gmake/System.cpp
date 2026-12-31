@@ -172,6 +172,11 @@ void unreadFD(int FD, size_t N) {
 
 bool writeFD(int FD, StringRef S, std::error_code *EC) {
   HANDLE H = reinterpret_cast<HANDLE>(::_get_osfhandle(FD));
+  if (H == INVALID_HANDLE_VALUE || H == reinterpret_cast<HANDLE>(-2)) {
+    if (EC)
+      *EC = std::make_error_code(std::errc::bad_file_descriptor);
+    return false;
+  }
   DWORD Mode;
   if (::GetFileType(H) == FILE_TYPE_CHAR && ::GetConsoleMode(H, &Mode))
     return writeConsole(H, S);

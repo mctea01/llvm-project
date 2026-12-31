@@ -425,9 +425,11 @@ static int doEnv(ShellState &S, const Strings &Args) {
                false))
     return 125;
   ShellState Sub = S;
-  if (O.has('i'))
-    for (auto &V : Sub.Vars)
+  for (auto &V : Sub.Vars) {
+    V.second.ReadOnly = false; // that is only of the shell
+    if (O.has('i'))
       V.second.Exported = false;
+  }
   for (const auto &F : O.Found)
     if (F.first == 'u')
       Sub.Vars.erase(F.second);

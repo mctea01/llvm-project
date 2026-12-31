@@ -148,6 +148,11 @@ printf 'all:; @:\n$(info text)\n' > info.mk
 if [ -c /dev/full ]; then llvm-gmake -f info.mk > /dev/full; echo $?; else echo "llvm-gmake: write error: stdout"; echo 1; fi
 # CHECK-NEXT:llvm-gmake: write error: stdout
 # CHECK-NEXT:1
+# Without a standard output there is nothing to lose.
+printf 'all: ; touch made\n' > none.mk
+llvm-gmake -f none.mk >&-; echo $?; ls made
+# CHECK-NEXT:0
+# CHECK-NEXT:made
 # A link to itself.
 ln -s loop loop; realpath loop; readlink -f loop/x; echo $?
 # CHECK-NEXT:realpath: loop: Too many levels of symbolic links
