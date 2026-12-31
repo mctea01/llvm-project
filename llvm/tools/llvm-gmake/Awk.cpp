@@ -1013,6 +1013,7 @@ struct Stream {
   FileRef In; // null once there is no more
   std::string Data;
   size_t Pos = 0;
+  int RC = 0; // of a command
 
   Stream() = default;
   Stream(Stream &&) = default;
@@ -1193,7 +1194,7 @@ private:
       }
       return R;
     }
-    if (Sep.size() == 1 && !IsRegex && Sep != "\\") {
+    if (Sep.size() == 1 && !IsRegex) {
       size_t B = 0;
       for (size_t I = 0; I <= T.size(); ++I)
         if (I == T.size() || T[I] == Sep[0] || (Lines && T[I] == '\n')) {
@@ -1536,10 +1537,14 @@ private:
     if (W.Error && W.Error != std::errc::broken_pipe)
       die("can't write to " + N + ": " + W.Error.message());
   }
-  int close(const std::string &N) {
+  /// N is a copy, for it may be the key of what goes away.
+  int close(const std::string N) {
     int RC = -1;
-    if (Readers.erase(N))
-      RC = 0;
+    auto Rd = Readers.find(N);
+    if (Rd != Readers.end()) {
+      RC = Rd->second.RC;
+      Readers.erase(Rd);
+    }
     auto W = Writers.find(N);
     if (W != Writers.end()) {
       W->second->flush();
@@ -1811,6 +1816,9 @@ private:
   Value getline(Expr &E) {
     std::string R;
     Expr *To = E.Kids.size() > 1 ? E.Kids[1].get() : nullptr;
+    Place At = To ? place(*To) : Place(); // also when there is no more input
+    if (stopped())
+      return Value();
     if (E.Op.empty()) {
       if (!mainRecord(R))
         return Value(0.0);
@@ -1823,7 +1831,7 @@ private:
         Stream St;
         std::string Err;
         if (E.Op == "|")
-          runCommand(N, nullptr, &St.Data);
+          St.RC = runCommand(N, nullptr, &St.Data);
         else if (St.In = openInput(S, N, &Err); !St.In)
           return Value(-1.0);
         It = Readers.emplace(N, std::move(St)).first;
@@ -1832,7 +1840,7 @@ private:
         return Value(0.0);
     }
     if (To)
-      store(*To, input(R));
+      store(*To, At, input(R));
     else
       setRecord(std::move(R));
     return Value(1.0);
@@ -2165,7 +2173,7 @@ private:
       for (const std::string &K : Keys) {
         if (!array(*N.E[1]).count(K))
           continue;
-        store(*N.E[0], input(K));
+        store(*N.E[0], Value(K)); // a string, also when it is a number
         Flow F = exec(*N.Kids[0]);
         if (F == Break)
           break;

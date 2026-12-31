@@ -49,6 +49,24 @@ printf 'a,b\nc,d\n\n' | awk 'BEGIN { RS = ""; FS = "," } { print NF, split($0, p
 # CHECK-NEXT:c
 echo atb | awk -Ft -v NR=5 '{ print NR, $2, FILENAME }'
 # CHECK-NEXT:6 b -
+# What is still open at the end is closed.
+printf 'b\na\n' | awk '{ print | "sort"; print > "awkout" }'; cat awkout
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:b
+# CHECK-NEXT:a
+# The destination counts also when there is nothing more to read.
+awk 'BEGIN { while ((getline a[n++] < "awkout") > 0); print n; while (("cat awkout" | getline b[m++]) > 0); print m }'
+# CHECK-NEXT:3
+# CHECK-NEXT:3
+# Subscripts are strings.
+awk 'BEGIN { a[9]; a[10]; for (k in a) if (k > m) m = k; print m }'
+# CHECK-NEXT:9
+# A backslash as the separator, and what close() returns.
+echo 'C:\x\y.txt' | awk -F'\\' '{ print $NF, NF }'
+# CHECK-NEXT:y.txt 3
+awk 'BEGIN { "echo hi; exit 3" | getline x; print x, close("echo hi; exit 3") }'
+# CHECK-NEXT:hi 3
 # NR counts the main input, not what comes from a command.
 printf '1\n2\n' | awk '{ "echo x" $0 | getline v; print NR, FNR, v }'
 # CHECK-NEXT:1 1 x1
