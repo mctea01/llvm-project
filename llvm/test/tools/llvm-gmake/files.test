@@ -140,5 +140,12 @@ fi
 # CHECK-NEXT:4
 # CHECK-NEXT:cat
 # CHECK-NEXT:sort
+# A link to itself.
+ln -s loop loop; realpath loop; readlink -f loop/x; echo $?
+# CHECK-NEXT:realpath: loop: Too many levels of symbolic links
+# CHECK-NEXT:1
+# The options in the first line of a script.
+printf '#!/bin/sh -e\nfalse\necho no\n' > opt; chmod +x opt; ./opt; echo $?
+# CHECK-NEXT:1
 echo end
 # CHECK-NEXT:end

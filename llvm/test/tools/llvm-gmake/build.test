@@ -58,6 +58,9 @@ echo 1 > b.x; make -f only.mk; ls b.y
 # CHECK-NEXT:cp b.x b.y
 # CHECK-NEXT:cp b.y b.z
 # CHECK-NEXT:b.y
+# The directories of -I reach other makes as they are.
+mkdir 'inc dir'; echo 'all: ; @echo found' > 'inc dir/found.mk'; make -I 'inc dir' -f outer.mk
+# CHECK-NEXT:found
 
 # Errors: what runs comes to an end first.
 make -f error.mk -j2; echo $?
@@ -139,6 +142,10 @@ all: b.z
 other: | b.y
 %.z: %.y ; cp $< $@
 %.y: %.x ; cp $< $@
+#--- outer.mk
+all: ; @$(MAKE) -f inner.mk
+#--- inner.mk
+include found.mk
 
 #--- error.mk
 all: slow bad

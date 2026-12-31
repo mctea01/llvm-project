@@ -164,8 +164,9 @@ std::error_code moveEntry(const std::string &From, const std::string &To) {
 #endif
 }
 
-std::error_code realPath(const std::string &P, MissingParts Missing,
-                         std::string &Out) {
+/// Links counts those that led here.
+static std::error_code realPath(const std::string &P, MissingParts Missing,
+                                std::string &Out, unsigned Links) {
   SmallString<256> R;
   if (!fs::real_path(P, R)) {
     Out = cleanPath(R);
@@ -176,20 +177,31 @@ std::error_code realPath(const std::string &P, MissingParts Missing,
   std::string C = bare(P);
 #ifndef _WIN32
   // A link to what does not exist.
-  if (SmallString<256> L; Missing != MissingParts::None && !fs::readlink(C, L))
-    return realPath(joinPath(sys::path::parent_path(C), L), Missing, Out);
+  if (SmallString<256> L;
+      Missing != MissingParts::None && !fs::readlink(C, L)) {
+    if (Links >= 40)
+      return std::make_error_code(std::errc::too_many_symbolic_link_levels);
+    return realPath(joinPath(sys::path::parent_path(C), L), Missing, Out,
+                    Links + 1);
+  }
 #endif
   StringRef Up = sys::path::parent_path(C);
   if (Missing == MissingParts::None || Up.empty() || Up == C)
     return None;
-  if (std::error_code EC = realPath(
-          Up.str(),
-          Missing == MissingParts::Last ? MissingParts::None : Missing, Out))
+  if (std::error_code EC =
+          realPath(Up.str(),
+                   Missing == MissingParts::Last ? MissingParts::None : Missing,
+                   Out, Links))
     return EC;
   if (Missing == MissingParts::Last && !fs::is_directory(Out))
     return std::make_error_code(std::errc::not_a_directory);
   Out = cleanPath(joinPath(Out, sys::path::filename(C)));
   return std::error_code();
+}
+
+std::error_code realPath(const std::string &P, MissingParts Missing,
+                         std::string &Out) {
+  return realPath(P, Missing, Out, 0);
 }
 
 #ifndef _WIN32

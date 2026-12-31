@@ -656,6 +656,19 @@ std::string Make::overrides() {
   return R;
 }
 
+/// A word of MAKEFLAGS.
+static std::string flagWord(StringRef W) {
+  std::string R;
+  for (char C : W) {
+    if (isSpace(C) || C == '\\')
+      R += '\\';
+    R += C;
+    if (C == '$')
+      R += '$';
+  }
+  return R;
+}
+
 std::string Make::makeFlags() {
   std::string L;
   auto Flag = [&](bool On, char C) {
@@ -676,10 +689,10 @@ std::string Make::makeFlags() {
   Flag(Opts.Touch, 't');
   Flag(Opts.PrintDir == 1, 'w');
   for (const std::string &D : Opts.IncludeDirs)
-    L += " -I" + D;
+    L += " -I" + flagWord(D);
   if (Server && Server->active())
     L += " -j" + (Opts.Jobs ? std::to_string(Opts.Jobs) : "") +
-         " --jobserver-auth=" + Server->auth();
+         " --jobserver-auth=" + flagWord(Server->auth());
   else if (Opts.JobsGiven && Opts.Jobs != 1)
     L += " -j" + (Opts.Jobs ? std::to_string(Opts.Jobs) : "");
   if (Opts.Load >= 0) {
@@ -699,19 +712,11 @@ std::string Make::makeFlags() {
                                                 : " -Orecurse";
   if (Opts.Sync != MakeOptions::SyncNone)
     if (std::string M = syncMutex(); !M.empty())
-      L += " --sync-mutex=" + M;
+      L += " --sync-mutex=" + flagWord(M);
   if (Opts.PrintDir == 0)
     L += " --no-print-directory";
-  for (const std::string &E : Opts.Evals) {
-    L += " --eval=";
-    for (char C : E) {
-      if (C == ' ' || C == '\t' || C == '\\')
-        L += '\\';
-      L += C;
-      if (C == '$')
-        L += '$';
-    }
-  }
+  for (const std::string &E : Opts.Evals)
+    L += " --eval=" + flagWord(E);
   if (Opts.WarnUndefined)
     L += " --warn-undefined-variables";
   if (std::string O = overrides(); !O.empty())

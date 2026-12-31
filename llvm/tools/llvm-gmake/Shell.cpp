@@ -459,7 +459,8 @@ public:
   int pipeline(const Node &N);
   int subshell(const std::function<int(Interp &)> &Fn);
   int external(const Strings &Args);
-  int script(const std::string &Path, const Strings &Args, bool Bash);
+  int script(const std::string &Path, const Strings &Args, bool Bash,
+             const Strings &Options = {});
   int builtin(const Strings &Args, bool *Handled);
   int checkErrExit(int RC) {
     if (RC && S.ErrExit && !NoErrExit && F == None)
@@ -1900,7 +1901,8 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
   return 141;
 }
 
-int Interp::script(const std::string &Path, const Strings &Args, bool Bash) {
+int Interp::script(const std::string &Path, const Strings &Args, bool Bash,
+                   const Strings &Options) {
   ErrorOr<std::string> Buf = readText(Path);
   if (!Buf)
     return S.fail(S.Arg0, Args[0] + ": " + Buf.getError().message(), 126);
@@ -1913,6 +1915,10 @@ int Interp::script(const std::string &Path, const Strings &Args, bool Bash) {
   Sub.Ignored = S.Ignored;
   Sub.Depth = S.Depth + 20; // this takes more of the stack
   Sub.Arg0 = Args[0];
+  size_t I = 0;
+  bool Command = false, Stdin = false;
+  if (!Sub.parseOptions(Options, I, Command, Stdin))
+    return 2;
   Sub.Positional.assign(Args.begin() + 1, Args.end());
   return Sub.run(*Buf);
 }
@@ -1959,13 +1965,16 @@ int Interp::external(const Strings &Args) {
           .split(W, ' ', -1, false);
       size_t I = 0;
       if (!W.empty() && W[0].rsplit('/').second == "env")
-        I = 1;
+        I = W.size() > 1 && W[1] == "-S" ? 2 : 1;
       if (I < W.size()) {
         StringRef Name = W[I].contains('/') ? W[I].rsplit('/').second : W[I];
         if (Name == "sh" || Name == "dash" || Name == "ksh" ||
             (Name == "bash" &&
              findProgram("bash", Path ? *Path : "", S.Cwd).empty())) {
-          return script(P, Args, Name == "bash");
+          Strings Options; // as in "#!/bin/sh -e"
+          for (StringRef O : ArrayRef(W).drop_front(I + 1))
+            Options.push_back(O.str());
+          return script(P, Args, Name == "bash", Options);
         }
 #ifdef _WIN32
         std::string IP = findProgram(Name, Path ? *Path : "", S.Cwd);
