@@ -34,6 +34,7 @@
 #include "llvm/Analysis/InstructionSimplify.h"
 #include "llvm/Analysis/LazyValueInfo.h"
 #include "llvm/Analysis/MemoryBuiltins.h"
+#include "llvm/Analysis/ObjCARCUtil.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -4168,6 +4169,12 @@ struct AAIsDeadValueImpl : public AAIsDead {
 
   /// Check if all uses are assumed dead.
   bool areAllUsesAssumedDead(Attributor &A, Value &V) {
+    // A call with operand bundle "clang.arc.attachedcall" implicitly uses the
+    // return value, even if it has no other use.
+    if (auto *CB = dyn_cast<CallBase>(&V))
+      if (objcarc::hasAttachedCallOpBundle(CB))
+        return false;
+
     // Callers might not check the type, void has no uses.
     if (V.getType()->isVoidTy() || V.use_empty())
       return true;

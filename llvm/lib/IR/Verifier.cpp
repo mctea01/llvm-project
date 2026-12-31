@@ -7063,9 +7063,8 @@ void Verifier::visitIntrinsicCall(Intrinsic::ID ID, CallBase &Call) {
       // Check for catch-/cleanup-pad in first funclet block
       bool InEHFunclet = false;
       BasicBlock *CallBB = Call.getParent();
-      const ColorVector &CV = BlockEHFuncletColors.find(CallBB)->second;
-      assert(CV.size() > 0 && "Uncolored block");
-      for (BasicBlock *ColorFirstBB : CV)
+      // An unreachable block has no colors.
+      for (BasicBlock *ColorFirstBB : BlockEHFuncletColors.lookup(CallBB))
         if (auto It = ColorFirstBB->getFirstNonPHIIt();
             It != ColorFirstBB->end())
           if (isa_and_nonnull<FuncletPadInst>(&*It))
