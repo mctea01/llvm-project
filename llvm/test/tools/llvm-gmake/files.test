@@ -72,5 +72,25 @@ mktemp -u x.XXXX | cut -c1-2; ls x.* 2>/dev/null; mkdir z; find z nodir -empty; 
 # CHECK-NEXT:find: 'nodir': No such file or directory
 # CHECK-NEXT:z
 # CHECK-NEXT:1
+# "q" and the end of one file leave the files after it as they are.
+printf '1\n2\n' > p; printf '3\n4\n' > q; sed -i 1q p q; cat p q
+# CHECK-NEXT:1
+# CHECK-NEXT:3
+# CHECK-NEXT:4
+printf '1\n2\n3\n' > p; sed -i 'N;s/\n/ /' p q; cat p q
+# CHECK-NEXT:1 2
+# CHECK-NEXT:3
+# CHECK-NEXT:3 4
+
+# A full disk is an error of whatever writes.
+if [ -c /dev/full ]; then full=/dev/full; else full=/dev/null/x; fi
+for c in 'echo x' 'printf x' 'cat p' 'sed p p' 'sort p' 'grep 3 p' 'awk 1 p' \
+         'tr a b' 'cut -c1 p' 'head p' 'wc p' 'date' 'ls' 'find .'; do
+  eval "$c" < p 2> /dev/null > $full && echo "$c"
+done
+# Real bash runs what is written for it, where there is one.
+printf 'SHELL = /bin/bash\nall: ; @if [[ ab == a* ]]; then echo yes; fi\n' > m
+if [ -x /bin/bash ]; then llvm-gmake -f m; else echo yes; fi
+# CHECK-NEXT:yes
 echo end
 # CHECK-NEXT:end
