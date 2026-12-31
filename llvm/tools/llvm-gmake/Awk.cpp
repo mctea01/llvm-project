@@ -1388,7 +1388,22 @@ private:
     }
     return K;
   }
-  Value load(Expr &E) {
+  // Where an assignment goes.  Its subscript or field number is evaluated once,
+  // also when the old value is read first.
+  struct Place {
+    std::string Key;
+    int Field = 0;
+  };
+  Place place(Expr &E) {
+    Place P;
+    if (E.K == Expr::Index)
+      P.Key = subscript(E, 0);
+    else if (E.K == Expr::Field)
+      P.Field = static_cast<int>(num(eval(*E.Kids[0])));
+    return P;
+  }
+  Value load(Expr &E) { return load(E, place(E)); }
+  Value load(Expr &E, const Place &P) {
     switch (E.K) {
     case Expr::Var:
       if (E.S == "NF")
@@ -1396,17 +1411,16 @@ private:
       return Globals[E.S].V;
     case Expr::Local:
       return Frames.back()[E.Slot].V;
-    case Expr::Index: {
-      std::string K = subscript(E, 0);
-      return array(E)[K];
-    }
+    case Expr::Index:
+      return array(E)[P.Key];
     case Expr::Field:
-      return field(static_cast<int>(num(eval(*E.Kids[0]))));
+      return field(P.Field);
     default:
       return Value();
     }
   }
-  void store(Expr &E, Value V) {
+  void store(Expr &E, Value V) { store(E, place(E), std::move(V)); }
+  void store(Expr &E, const Place &P, Value V) {
     switch (E.K) {
     case Expr::Var:
       setVar(E.S, std::move(V));
@@ -1414,13 +1428,11 @@ private:
     case Expr::Local:
       Frames.back()[E.Slot].V = std::move(V);
       break;
-    case Expr::Index: {
-      std::string K = subscript(E, 0);
-      array(E)[K] = std::move(V);
+    case Expr::Index:
+      array(E)[P.Key] = std::move(V);
       break;
-    }
     case Expr::Field:
-      setField(static_cast<int>(num(eval(*E.Kids[0]))), str(V));
+      setField(P.Field, str(V));
       break;
     default:
       die("assignment to something that is not a variable");
@@ -1703,9 +1715,10 @@ private:
     }
     case Expr::Assign: {
       Value V = eval(*E.Kids[1]);
+      Place To = place(*E.Kids[0]);
       if (!E.Op.empty())
-        V = Value(arith(E.Op, num(load(*E.Kids[0])), num(V)));
-      store(*E.Kids[0], V);
+        V = Value(arith(E.Op, num(load(*E.Kids[0], To)), num(V)));
+      store(*E.Kids[0], To, V);
       return V;
     }
     case Expr::Cond:
@@ -1752,13 +1765,15 @@ private:
       return Value(A + str(eval(*E.Kids[1])));
     }
     case Expr::PreInc: {
-      Value V(num(load(*E.Kids[0])) + E.N);
-      store(*E.Kids[0], V);
+      Place To = place(*E.Kids[0]);
+      Value V(num(load(*E.Kids[0], To)) + E.N);
+      store(*E.Kids[0], To, V);
       return V;
     }
     case Expr::PostInc: {
-      double Old = num(load(*E.Kids[0]));
-      store(*E.Kids[0], Value(Old + E.N));
+      Place To = place(*E.Kids[0]);
+      double Old = num(load(*E.Kids[0], To));
+      store(*E.Kids[0], To, Value(Old + E.N));
       return Value(Old);
     }
     case Expr::Getline:
@@ -1791,8 +1806,6 @@ private:
       }
       if (!readRecord(It->second, R))
         return Value(0.0);
-      if (E.Op == "|")
-        Globals["NR"].V = Value(num(Globals["NR"].V) + 1);
     }
     if (To)
       store(*To, input(R));
@@ -1853,7 +1866,12 @@ private:
     std::string Re = regexText(*E.Kids[0]);
     std::string With = str(eval(*E.Kids[1]));
     Expr *To = E.Kids.size() > 2 ? E.Kids[2].get() : nullptr;
-    std::string T = To ? str(eval(*To)) : record();
+    bool Assignable = To && (To->K == Expr::Var || To->K == Expr::Local ||
+                             To->K == Expr::Index || To->K == Expr::Field);
+    Place At = Assignable ? place(*To) : Place();
+    std::string T = !To          ? record()
+                    : Assignable ? str(load(*To, At))
+                                 : str(eval(*To));
     PosixRegex &X = regex(Re);
     std::string R;
     StringRef In = T;
@@ -1891,7 +1909,7 @@ private:
       if (!To)
         setRecord(R);
       else
-        store(*To, Value(R));
+        store(*To, At, Value(R));
     }
     return Value(static_cast<double>(Count));
   }

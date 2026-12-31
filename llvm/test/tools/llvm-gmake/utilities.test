@@ -21,6 +21,16 @@ a:b:c
 EOF
 # CHECK-NEXT:bb 3
 # CHECK-NEXT:a:[b]:c
+# A subscript or field number with a side effect is evaluated once.
+echo 7 8 | awk '{ i = 1; a[1] = 5; a[i++]++; a[i++] += 2; print i, a[1], a[2]; i = 1; $(i++)++; print i, $0 }'
+# CHECK-NEXT:3 6 2
+# CHECK-NEXT:2 8 8
+awk 'BEGIN { x = 1; a[1] = a[2] = "aa"; sub(/a/, "b", a[x++]); gsub(/a/, "c", a[x++]); print x, a[1], a[2] }'
+# CHECK-NEXT:3 ba cc
+# NR counts the main input, not what comes from a command.
+printf '1\n2\n' | awk '{ "echo x" $0 | getline v; print NR, FNR, v }'
+# CHECK-NEXT:1 1 x1
+# CHECK-NEXT:2 2 x2
 echo path/to/file.c | sed 's,.*/,,;s/\.c$/.o/;y/fo/FO/'
 # CHECK-NEXT:File.O
 mkdir -p src/sub && echo 1 > src/a && echo 2 > src/sub/b
