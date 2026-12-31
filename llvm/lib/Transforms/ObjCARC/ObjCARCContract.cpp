@@ -81,6 +81,13 @@ class ObjCARCContract {
   /// A flag indicating whether this optimization pass should run.
   bool Run;
 
+  /// Whether to turn objc_retain into objc_retainAutoreleasedReturnValue.
+  bool FormRetainRV = false;
+
+  /// Whether to undo RetainRV and UnsafeClaimRV calls that aren't attached to
+  /// the call that returns the object.
+  bool UndoUnattachedRV = false;
+
   /// Whether objc_claimAutoreleasedReturnValue is available.
   bool HasClaimRV = false;
 
@@ -134,6 +141,9 @@ public:
 /// return value. We do this late so we do not disrupt the dataflow analysis in
 /// ObjCARCOpt.
 bool ObjCARCContract::optimizeRetainCall(Function &F, Instruction *Retain) {
+  if (!FormRetainRV)
+    return false;
+
   const auto *Call = dyn_cast<CallBase>(GetArgRCIdentityRoot(Retain));
   if (!Call)
     return false;
@@ -443,6 +453,22 @@ bool ObjCARCContract::tryToPeepholeInstruction(
     if (BundledInsts->contains(Inst))
       return true;
 
+    // Code compiled at -O0 has these calls without the bundle. LTO can inline
+    // it into optimized code, and then inline the function that returned the
+    // object, so another call may precede this one now. Don't take over a
+    // reference.
+    if (UndoUnattachedRV) {
+      Changed = true;
+      if (Class == ARCInstKind::RetainRV) {
+        cast<CallInst>(Inst)->setCalledFunction(
+            EP.get(ARCRuntimeEntryPointKind::Retain));
+        return false;
+      }
+      Inst->replaceAllUsesWith(cast<CallInst>(Inst)->getArgOperand(0));
+      Inst->eraseFromParent();
+      return true;
+    }
+
     // If this isn't a bundled call, and the target doesn't need a special
     // inline-asm marker, we're done: return now, and undo objc-arc-expand.
     if (!RVInstMarker)
@@ -527,6 +553,23 @@ bool ObjCARCContract::tryToPeepholeInstruction(
   }
 }
 
+/// Can we take over the reference that a callee has autoreleased if the call
+/// isn't marked with "clang.arc.attachedcall"?
+static bool canClaimFromUnmarkedCalls(const Triple &TT) {
+  // LTO can inline a function compiled with ARC into one compiled without it,
+  // which may still rely on this reference. Clang marks the calls in ARC code
+  // that can hand it over. Apple platforms, and modules that don't name a
+  // platform, keep the optimization for all calls.
+  return TT.isOSDarwin() || TT.getOS() == Triple::UnknownOS;
+}
+
+/// Does clang mark calls with "clang.arc.attachedcall" for this target? It
+/// never does at -O0.
+static bool hasMarkedCalls(const Triple &TT) {
+  return TT.getArch() == Triple::x86_64 || TT.getArch() == Triple::aarch64 ||
+         TT.getArch() == Triple::aarch64_32;
+}
+
 /// Should we use objc_claimAutoreleasedReturnValue?
 static bool useClaimRuntimeCall(Module &M) {
   // Let the flag override our OS-based default.
@@ -571,6 +614,9 @@ bool ObjCARCContract::init(Module &M) {
 
   EP.init(&M);
 
+  const Triple &TT = M.getTargetTriple();
+  FormRetainRV = canClaimFromUnmarkedCalls(TT);
+  UndoUnattachedRV = !FormRetainRV && hasMarkedCalls(TT);
   HasClaimRV = useClaimRuntimeCall(M);
 
   // Initialize RVInstMarker.
