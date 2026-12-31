@@ -198,6 +198,10 @@ Strings environment();
 std::string envKey(StringRef Name);
 std::string selfPath();
 extern std::string SelfArgv0;
+/// True for the name of this program with all its tools, which is none of them.
+bool isCollection(StringRef Name);
+/// What runs this program as make.
+std::string makeCommand();
 
 //===----------------------------------------------------------------------===//
 // ShellParser.cpp

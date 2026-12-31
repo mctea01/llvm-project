@@ -760,6 +760,23 @@ std::string selfPath() {
   return P;
 }
 
+bool isCollection(StringRef Name) {
+  return Name.starts_with_insensitive("llvm-posix-utils");
+}
+
+std::string makeCommand() {
+  std::string Self = selfPath();
+  if (!isCollection(sys::path::stem(Self)))
+    return Self;
+  SmallString<256> Alias(sys::path::parent_path(Self));
+  sys::path::append(Alias, sys::path::Style::posix,
+                    "llvm-gmake" + sys::path::extension(Self));
+  bool Same = false;
+  if (!sys::fs::equivalent(Self, Alias, Same) && Same)
+    return Alias.str().str();
+  return Self + " make";
+}
+
 unsigned currentUmask() {
 #ifdef _WIN32
   return 022;

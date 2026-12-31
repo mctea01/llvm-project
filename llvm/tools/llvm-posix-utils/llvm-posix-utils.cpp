@@ -1,4 +1,4 @@
-//===- llvm-gmake.cpp - GNU make compatible program maintenance utility ---===//
+//===- llvm-posix-utils.cpp - make, a POSIX shell and utilities -----------===//
 //
 // Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
 // See https://llvm.org/LICENSE.txt for license information.
@@ -10,14 +10,17 @@
 // $(shell ...) go to a POSIX shell interpreter in this process (Shell.h) with
 // the common utilities built in.
 //
-// Under another name the program is that tool: "sh" or, for example, "sed".
-// "llvm-gmake --applet NAME ARGS..." does the same.
+// The first argument names the tool: "llvm-posix-utils sed ...".  Under the
+// name of a tool, for example "sh" or "sed", the program is that tool, and
+// under any other name, such as "llvm-gmake", it is make.  There "llvm-gmake
+// --applet NAME ARGS..." runs another tool.
 //
 //===----------------------------------------------------------------------===//
 
 #include "Make.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/Format.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
@@ -31,10 +34,16 @@ using namespace llvm;
 
 namespace gmake {
 
-static const char Usage[] =
+/// The name in messages.
+static std::string programName() {
+  std::string Name = sys::path::stem(SelfArgv0).str();
+  return Name.empty() || isCollection(Name) || findApplet(Name) ? "make" : Name;
+}
+
+static const char MakeUsage[] =
     "OVERVIEW: GNU make compatible program maintenance utility with a "
     "built-in POSIX shell\n\n"
-    "USAGE: llvm-gmake [options] [target...] [NAME=value...]\n\n"
+    "USAGE: %s [options] [target...] [NAME=value...]\n\n"
     "OPTIONS:\n"
     "  -f FILE, --file=FILE       read FILE as a makefile\n"
     "  -C DIR, --directory=DIR    change to DIR first\n"
@@ -150,7 +159,8 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       O.JobsGiven = true;
       O.Jobs = 0;
       if (!V.empty() && (V.getAsInteger(10, O.Jobs) || O.Jobs == 0)) {
-        errs() << "llvm-gmake: the '-j' option requires a positive integer "
+        errs() << programName()
+               << ": the '-j' option requires a positive integer "
                   "argument\n";
         return false;
       }
@@ -233,8 +243,8 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       break;
     case 'D':
       if (!Kinds(V.empty() ? "b" : V)) {
-        errs() << "llvm-gmake: *** unknown debug level specification '" << V
-               << "'.  Stop.\n";
+        errs() << programName() << ": *** unknown debug level specification '"
+               << V << "'.  Stop.\n";
         return false;
       }
       O.LongDebug = (" --debug=" + V).str();
@@ -253,7 +263,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       O.JobserverPipe = V == "pipe";
       if (V != "fifo" && V != "pipe") {
 #endif
-        errs() << "llvm-gmake: *** unknown jobserver auth style '" << V
+        errs() << programName() << ": *** unknown jobserver auth style '" << V
                << "'.  Stop.\n";
         return false;
       }
@@ -269,7 +279,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       } else if (V == "reverse" || !V.getAsInteger(10, Seed)) {
         O.Shuffle = V.str();
       } else {
-        errs() << "llvm-gmake: *** invalid shuffle mode: '" << V
+        errs() << programName() << ": *** invalid shuffle mode: '" << V
                << "'.  Stop.\n";
         return false;
       }
@@ -286,7 +296,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       else if (V == "recurse")
         O.Sync = MakeOptions::SyncRecurse;
       else {
-        errs() << "llvm-gmake: *** unknown output-sync type '" << V
+        errs() << programName() << ": *** unknown output-sync type '" << V
                << "'.  Stop.\n";
         return false;
       }
@@ -297,13 +307,14 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
     case 'l':
       O.Load = -1;
       if (!V.empty() && V.getAsDouble(O.Load)) {
-        errs() << "llvm-gmake: *** the '-l' option requires a number, not '"
-               << V << "'.  Stop.\n";
+        errs() << programName()
+               << ": *** the '-l' option requires a number, not '" << V
+               << "'.  Stop.\n";
         return false;
       }
       break;
     case 'h':
-      outs() << Usage;
+      outs() << format(MakeUsage, programName().c_str());
       std::_Exit(lostOutput() ? 1 : 0);
     case 'v':
       outs() << "GNU Make 4.4.1 compatible: llvm-gmake (LLVM)\n";
@@ -328,7 +339,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
         char C = L.second[0], Kind = L.second[1];
         if (Kind == ':' && !Eq) {
           if (I + 1 >= Args.size()) {
-            errs() << "llvm-gmake: option '--" << N
+            errs() << programName() << ": option '--" << N
                    << "' requires an argument\n";
             return false;
           }
@@ -339,7 +350,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
         break;
       }
       if (!Hit) {
-        errs() << "llvm-gmake: unrecognized option '--" << A << "'\n";
+        errs() << programName() << ": unrecognized option '--" << A << "'\n";
         return false;
       }
       continue;
@@ -352,8 +363,8 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
           V = A.substr(J + 1);
           if (V.empty()) {
             if (I + 1 >= Args.size()) {
-              errs() << "llvm-gmake: option requires an argument -- '" << C
-                     << "'\n";
+              errs() << programName() << ": option requires an argument -- '"
+                     << C << "'\n";
               return false;
             }
             V = Args[++I];
@@ -371,7 +382,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
               }))
             V = Args[++I];
         } else if (!StringRef("kSnsBeipqrRtwhvdmbL").contains(C)) {
-          errs() << "llvm-gmake: invalid option -- '" << C << "'\n";
+          errs() << programName() << ": invalid option -- '" << C << "'\n";
           return false;
         }
         if (!Apply(C, V))
@@ -443,6 +454,17 @@ void Make::applyMakeFlags() {
 
 using namespace gmake;
 
+static const char Usage[] =
+    "OVERVIEW: make, a POSIX shell and the common utilities in one program\n\n"
+    "USAGE: llvm-posix-utils TOOL [ARGS...]\n\n"
+    "A copy of or a link to this program with the name of a tool is that "
+    "tool.\n"
+    "llvm-gmake is make.\n\n"
+    "OPTIONS:\n"
+    "  --help\n"
+    "  --list-applets  the tools one by one, without make\n\n"
+    "TOOLS: make ";
+
 /// To D as the system sees it: "link/.." is beside what link leads to.
 static std::error_code changeDirectory(const std::string &D) {
 #ifdef _WIN32
@@ -470,7 +492,8 @@ static int makeMain(const Strings &Args) {
     return 2;
   for (const std::string &D : Dirs)
     if (std::error_code EC = changeDirectory(D)) {
-      errs() << "llvm-gmake: *** " << D << ": " << EC.message() << ".  Stop.\n";
+      errs() << programName() << ": *** " << D << ": " << EC.message()
+             << ".  Stop.\n";
       return 2;
     }
   if (O.PrintDir < 0)
@@ -499,7 +522,8 @@ static int run(int Argc, char **Argv) {
 #endif
   SelfArgv0 = Argv[0];
   Strings Args(Argv + 1, Argv + Argc);
-  std::string Name = sys::path::stem(SelfArgv0).str();
+  const std::string Called = sys::path::stem(SelfArgv0).str();
+  std::string Name = Called;
   if (!Args.empty() && Args[0] == "--list-applets") {
     outs() << llvm::join(appletNames(), "\n") << "\n";
     return 0;
@@ -508,9 +532,23 @@ static int run(int Argc, char **Argv) {
   if (Applet) {
     Args.erase(Args.begin());
     if (Args.empty()) {
-      errs() << "llvm-gmake: --applet requires a name\n";
+      errs() << Called << ": --applet requires a name\n";
       return 2;
     }
+    Name = Args[0];
+    Args.erase(Args.begin());
+  } else if (isCollection(Called)) {
+    // Never make just like that, which could run what nobody asked for.
+    if (Args.empty() || StringRef(Args[0]).starts_with("-")) {
+      bool Help = !Args.empty() && (Args[0] == "--help" || Args[0] == "-h");
+      if (!Args.empty() && !Help)
+        errs() << Called << ": the first argument has to be a tool, not '"
+               << Args[0] << "'\n\n";
+      (Help ? outs() : errs())
+          << Usage << llvm::join(appletNames(), " ") << "\n";
+      return Help ? 0 : 2;
+    }
+    Applet = true;
     Name = Args[0];
     Args.erase(Args.begin());
   }
@@ -529,7 +567,8 @@ static int run(int Argc, char **Argv) {
     return S.runCommand(Args);
   }
   if (Applet && Name != "make" && Name != "gmake") {
-    errs() << "llvm-gmake: there is no applet '" << Name << "'\n";
+    errs() << Called << ": there is no "
+           << (isCollection(Called) ? "tool '" : "applet '") << Name << "'\n";
     return 127;
   }
 
@@ -556,7 +595,7 @@ int main(int Argc, char **Argv) {
   if (std::error_code EC = lostOutput()) {
     // Whoever closed the pipe knows.
     if (EC != std::errc::broken_pipe)
-      errs() << "llvm-gmake: write error: stdout\n";
+      errs() << sys::path::stem(SelfArgv0) << ": write error: stdout\n";
     return 1;
   }
   return RC;

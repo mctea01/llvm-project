@@ -2,7 +2,7 @@ set(LLVM_LINK_COMPONENTS
   Support
   )
 
-add_llvm_tool(llvm-gmake
+add_llvm_tool(llvm-posix-utils
   Applets.cpp
   Archive.cpp
   Awk.cpp
@@ -23,12 +23,15 @@ add_llvm_tool(llvm-gmake
   System.cpp
   Tar.cpp
   TextApplets.cpp
-  llvm-gmake.cpp
+  llvm-posix-utils.cpp
   )
+
+# As GNU make.
+add_llvm_tool_symlink(llvm-gmake llvm-posix-utils)
 
 # Shell functions may call themselves; Windows gives threads what this says.
 if(MSVC)
-  target_link_options(llvm-gmake PRIVATE /STACK:16777216)
+  target_link_options(llvm-posix-utils PRIVATE /STACK:16777216)
 elseif(MINGW)
-  target_link_options(llvm-gmake PRIVATE -Wl,--stack,16777216)
+  target_link_options(llvm-posix-utils PRIVATE -Wl,--stack,16777216)
 endif()

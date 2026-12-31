@@ -543,7 +543,7 @@ static int doUname(ShellState &S, const Strings &Args) {
                           "_NT-" + std::to_string(Ver.getMajor()) + "." +
                           std::to_string(Ver.getMinor().value_or(0)) + "-" +
                           std::to_string(Ver.getBuild().value_or(0)),
-                    OS = "Msys", Release = "0", Version = "llvm-gmake", &P = M;
+                    OS = "Msys", Release = "0", Version = "llvm-posix-utils", &P = M;
   const std::string *H = S.get("COMPUTERNAME");
   if (!H)
     H = S.get("HOSTNAME");

@@ -2248,13 +2248,13 @@ void Make::builtins() {
 
 Make::Make(MakeOptions &O) : Opts(O) {
   Program = sys::path::stem(SelfArgv0).str();
-  std::string Command = selfPath();
+  std::string Command = makeCommand();
   bool OtherName = findApplet(Program) != nullptr;
-  if (Program.empty() || OtherName)
+  if (Program.empty() || OtherName || isCollection(Program))
     Program = "make";
   // The shell knows "make" as this program; a path with spaces would need
   // quotes in every recipe.
-  if (OtherName || StringRef(Command).contains(' '))
+  if (OtherName || StringRef(selfPath()).contains(' '))
     Command = "make";
   SmallString<256> P;
   fs::current_path(P);

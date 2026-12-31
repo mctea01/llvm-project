@@ -303,6 +303,7 @@ tools.extend(
         "llvm-objdump",
         "llvm-otool",
         "llvm-pdbutil",
+        "llvm-posix-utils",
         "llvm-profdata",
         "llvm-profgen",
         "llvm-ranlib",

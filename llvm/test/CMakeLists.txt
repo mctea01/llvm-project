@@ -137,6 +137,7 @@ set(LLVM_TEST_DEPENDS
   llvm-offload-wrapper
   llvm-otool
   llvm-pdbutil
+  llvm-posix-utils
   llvm-profdata
   llvm-profgen
   llvm-ranlib
