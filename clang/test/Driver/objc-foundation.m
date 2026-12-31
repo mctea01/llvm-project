@@ -23,7 +23,7 @@
 // GNUSTEP: "-cc1"
 // GNUSTEP-SAME: "-DGNUSTEP"
 // GNUSTEP-SAME: "-internal-isystem" "{{[^"]*}}sysroot{{/|\\\\}}gnustep{{/|\\\\}}include"
-// GNUSTEP: "-lgnustep-base" "-lobjc"
+// GNUSTEP: "--push-state" "--no-as-needed" "-lgnustep-base" "--pop-state" "-lobjc"
 // RUN: %{clang} -fobjc-foundation=none -### %s 2>&1 | FileCheck --check-prefix=NONE --implicit-check-not=warning: %s
 // RUN: %{clang} -fobjc-foundation=swift -no-gnustep-sysroot -### %s 2>&1 | FileCheck --check-prefix=NONE --implicit-check-not=warning: %s
 // NONE: "-cc1"
@@ -38,14 +38,14 @@
 // SWIFT-SAME: "-fblocks"
 // SWIFT-SAME: "-fobjc-runtime=gnustep-2.2"
 // SWIFT: "-L{{[^"]*}}sysroot{{/|\\\\}}objc-swift{{/|\\\\}}lib{{/|\\\\}}x86_64-unknown-linux-gnu"
-// SWIFT-SAME: "-lObjCFoundation" "-lobjc"
+// SWIFT-SAME: "--push-state" "--no-as-needed" "-lObjCFoundation" "--pop-state" "-lobjc"
 
 // Objects need -fobjc-link-runtime; C sources take the option quietly.
 // RUN: %{clang} -fobjc-foundation=swift -### %t/a.o 2>&1 | FileCheck --check-prefix=NOLIB --implicit-check-not=warning: %s
 // RUN: %{clang} -fobjc-foundation=swift -### -x c %s 2>&1 | FileCheck --check-prefix=NOLIB --implicit-check-not=warning: %s
 // NOLIB-NOT: "-lobjc"
 // RUN: %{clang} -fobjc-foundation=swift -fobjc-link-runtime -### %t/a.o 2>&1 | FileCheck --check-prefix=LINK %s
-// LINK: "-lObjCFoundation" "-lobjc"
+// LINK: "--push-state" "--no-as-needed" "-lObjCFoundation" "--pop-state" "-lobjc"
 
 // Statically: whole archives, what libObjCFoundation.deps lists, and the C++
 // library.

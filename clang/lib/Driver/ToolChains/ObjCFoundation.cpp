@@ -323,7 +323,15 @@ bool objcfoundation::addLinkArgs(const ToolChain &TC, const ArgList &Args,
       CmdArgs.push_back("-u");
       CmdArgs.push_back(Import);
     }
+    // The same goes for ELF programs that are linked with --as-needed.
+    bool Keep = T.isOSBinFormatELF() && !T.isOSSolaris();
+    if (Keep) {
+      CmdArgs.push_back("--push-state");
+      CmdArgs.push_back("--no-as-needed");
+    }
     CmdArgs.push_back(Args.MakeArgString("-l" + Library));
+    if (Keep)
+      CmdArgs.push_back("--pop-state");
     CmdArgs.push_back("-lobjc");
     // On MinGW @catch uses the C++ personality and __cxa_* routines.
     return T.isOSWindows();

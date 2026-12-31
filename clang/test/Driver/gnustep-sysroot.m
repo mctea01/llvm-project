@@ -75,7 +75,7 @@
 // RUN: %t/bin/clang -no-canonical-prefixes --target=x86_64-unknown-linux-gnu \
 // RUN:   -fuse-ld=ld -### %s 2>&1 | FileCheck --check-prefix=LDSH -DROOT=%t %s
 // LDSH: "-L[[ROOT]]/sysroot/gnustep/lib/x86_64-unknown-linux-gnu"
-// LDSH-SAME: "-lgnustep-base" "-lobjc"
+// LDSH-SAME: "--push-state" "--no-as-needed" "-lgnustep-base" "--pop-state" "-lobjc"
 // LDSH-NOT: c++
 
 // -static-libobjc (or -static) links the archives whole, since classes are
