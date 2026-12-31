@@ -26,3 +26,14 @@ seq 20000 > s; gzip -c s > s.gz; gunzip -c s.gz | cmp - s && echo same
 head -c 100 s.gz > bad.gz; gzip -t bad.gz; echo $?
 # CHECK-NEXT:gzip: bad.gz: {{.*}}
 # CHECK-NEXT:1
+# A directory in the archive replaces a link or a file that is in its place:
+# nothing goes through the link.
+mkdir q r v; echo keep > v/n; ln -s ../v q/a 2> /dev/null; echo > r/a
+tar cf b.tar a; tar xf b.tar -C q; echo $? $(ls v); tar xf b.tar -C r; echo $? $(cat r/a/b/f)
+# CHECK-NEXT:0 n
+# CHECK-NEXT:0 1
+# What is below an excluded directory stays out, also when reading.
+tar tf b.tar --exclude=b --exclude=CVS | cut -c1-9 | sort
+# CHECK-NEXT:a/
+# CHECK-NEXT:a/0000000
+# CHECK-NEXT:a/x.o

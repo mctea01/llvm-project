@@ -466,11 +466,16 @@ private:
 bool Tar::excluded(StringRef Name) const {
   Name = Name.rtrim('/');
   for (const std::string &P : Exclude) {
-    // A pattern stands for the end of a name, from any '/' on.
+    // A pattern stands for a part of a name, from any '/' to any other: what
+    // is below an excluded directory is excluded too.
     StringRef N = Name;
     while (true) {
-      if (globMatch(P, N))
-        return true;
+      for (size_t E = N.find('/', 1);; E = N.find('/', E + 1)) {
+        if (globMatch(P, N.take_front(E)))
+          return true;
+        if (E == StringRef::npos)
+          break;
+      }
       size_t I = N.find('/');
       if (I == StringRef::npos)
         break;
@@ -981,12 +986,22 @@ int Tar::extract() {
         if (Through) {
           fail(M.Name + ": Cannot open: Not a directory");
         } else if (M.Type == '5') {
-          if (std::error_code EC = makeDirectory(P, true, S.Umask & ~0700))
+          // It replaces a file, and also a link to a directory, through which
+          // the members would go somewhere else.
+          std::error_code EC;
+          if (!KeepOld && C != "." && fileExists(P) && !isRealDirectory(P))
+            EC = removeEntry(P);
+          if (!EC)
+            EC = makeDirectory(P, true, S.Umask & ~0700);
+          if (EC)
             fail(M.Name + ": Cannot mkdir: " + EC.message());
           else
             Dirs.push_back({P, M});
         } else if (M.Type == '1' && !Absolute && Leaves) {
           fail(M.Name + ": Link leaves the directory");
+        } else if (M.Type == '1' && fileExists(P) &&
+                   joinPath(Dir, Absolute ? Link : To) == P) {
+          // The member is there already: a file named twice links to itself.
         } else if (KeepOld && fileExists(P)) {
           fail(M.Name + ": Cannot open: File exists");
         } else {
