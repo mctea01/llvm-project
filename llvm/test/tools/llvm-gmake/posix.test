@@ -41,3 +41,7 @@ mkdir f1 f2 f1/d to in; chmod 777 f1/d; chmod 700 to; ln -s "$PWD/to" f2/d
 (cd f1 && tar cf - d 2> /dev/null | head -c 512) > swap.tar; (cd f2 && tar cf - d) >> swap.tar
 (cd in && tar xf ../swap.tar); mode to
 # CHECK-NEXT: drwx------
+# Programs do not get the signals that the shell ignores.
+(trap '' TERM; /bin/sh -c 'kill -TERM $$; echo survived'); /bin/sh -c 'kill -TERM $$; echo no'; echo $?
+# CHECK-NEXT: survived
+# CHECK-NEXT: 143

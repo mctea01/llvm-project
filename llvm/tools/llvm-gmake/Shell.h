@@ -133,14 +133,15 @@ void noteChild(long long Pid, bool Running);
 /// Runs a native program and waits for it.  FDs are its descriptors 0, 1 and
 /// 2 (null: closed); More has those a shell opened besides them, which only
 /// POSIX systems pass on.  Returns the exit status, 128+signal (and then sets
-/// *Signaled), or -1 with *Err when it cannot be started.
+/// *Signaled), or -1 with *Err when it cannot be started.  Ignored: the signals
+/// that it does not get, a bit for each; also only on POSIX systems.
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
                const FileRef (&FDs)[3], std::string *Err,
                unsigned Umask = currentUmask(),
                const std::map<int, FileRef> *More = nullptr,
                const std::shared_ptr<ShellProcess> &Shell = nullptr,
-               bool *Signaled = nullptr);
+               bool *Signaled = nullptr, unsigned Ignored = 0);
 
 /// The character at I of a UTF-8 string; I moves behind it.  A byte that is
 /// no UTF-8 is a character of its own.

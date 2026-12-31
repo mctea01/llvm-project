@@ -41,6 +41,13 @@ false; echo "$(echo a)" $?; x=$(exit 3); echo $?; true; x=$(false) y=$?; echo $y
 # CHECK-NEXT:3
 # CHECK-NEXT:0
 # CHECK-NEXT:4
+# What "export" and the like assign is one field.
+v='a b=*'; export O=$v; readonly R=$v; f() { local L=$v; echo "$L"; }; echo "$O|$R|$(f)"; command export O=$(echo c d); echo "$O"
+# CHECK-NEXT:a b=*|a b=*|a b=*
+# CHECK-NEXT:c d
+(set -e; ! { false; echo goes on; } | cat; echo end)
+# CHECK-NEXT:goes on
+# CHECK-NEXT:end
 set -C; echo 1 > c; echo 2 > c; echo 3 >| c; cat c; set +C
 # CHECK-NEXT:run.sh: cannot create c: File exists
 # CHECK-NEXT:3

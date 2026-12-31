@@ -447,7 +447,7 @@ public:
   std::string commandOutput(StringRef Script);
   std::string arithmetic(StringRef Expr);
   /// All fields of the words of a command, with pathname expansion.
-  Strings expandWords(const std::vector<Word> &Ws);
+  Strings expandWords(const std::vector<Word> &Ws, bool Command = false);
   /// One string, without field splitting.
   std::string expandOne(StringRef Raw, bool Assign = false);
   std::string expandPattern(StringRef Raw);
@@ -851,12 +851,29 @@ static std::string expandTildes(ShellState &S, StringRef Raw, bool Assign) {
   return R;
 }
 
-Strings Interp::expandWords(const std::vector<Word> &Ws) {
+/// True if the words so far name a command whose "name=value" operands are
+/// expanded as assignments are: into one field, without patterns.
+static bool declares(const Strings &Args) {
+  for (const std::string &A : Args)
+    if (A != "command" && A != "-p")
+      return A == "export" || A == "readonly" || A == "local" || A == "alias";
+  return false;
+}
+
+/// Command: the words are those of a command, and not of a "for".
+Strings Interp::expandWords(const std::vector<Word> &Ws, bool Command) {
   Strings Result;
   for (const Word &W : Ws) {
     // Plain words are by far the most common.
     if (StringRef(W.Raw).find_first_of("\\\"'$`*?[~") == StringRef::npos) {
       Result.push_back(W.Raw);
+      continue;
+    }
+    if (size_t Eq = Command ? W.Raw.find('=') : std::string::npos;
+        Eq != std::string::npos && isName(StringRef(W.Raw).take_front(Eq)) &&
+        declares(Result)) {
+      Result.push_back(W.Raw.substr(0, Eq + 1) +
+                       expandOne(StringRef(W.Raw).substr(Eq + 1), true));
       continue;
     }
     Out O;
@@ -1550,7 +1567,7 @@ int Interp::pipeline(const Node &N) {
       }
       const NodeRef &K = N.Kids[I];
       int *Res = &RCs[I];
-      unsigned NE = NoErrExit;
+      unsigned NE = NoErrExit + N.Negate;
       Threads.emplace_back([Sub, K, Res, NE]() mutable {
         {
           Interp P(*Sub, false);
@@ -1747,7 +1764,7 @@ int Interp::simple(const Node &N) {
   CurLine = N.Line;
   unsigned Ran = Substitutions;
   int Before = S.Status;
-  Strings Args = expandWords(N.Words);
+  Strings Args = expandWords(N.Words, /*Command=*/true);
   if (ExpandError) {
     ExpandError = false;
     doExit(2);
@@ -2009,7 +2026,7 @@ int Interp::external(const Strings &Args) {
   }
   std::string Err;
   int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err, S.Umask,
-                      &S.FDs, S.Process, &S.Signaled);
+                      &S.FDs, S.Process, &S.Signaled, S.Ignored);
   if (RC < 0)
     return S.fail(S.Arg0, Args[0] + ": " + Err, 126);
   return RC;

@@ -848,7 +848,8 @@ int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
                const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
                const std::map<int, FileRef> *More,
-               const std::shared_ptr<ShellProcess> &Shell, bool *Signaled) {
+               const std::shared_ptr<ShellProcess> &Shell, bool *Signaled,
+               unsigned) {
   // The program is found through its full path; the command line keeps
   // argv[0].  Batch files run in cmd.exe.
   std::string Native = Program;
@@ -1061,7 +1062,8 @@ int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
                const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
                const std::map<int, FileRef> *More,
-               const std::shared_ptr<ShellProcess> &Shell, bool *Signaled) {
+               const std::shared_ptr<ShellProcess> &Shell, bool *Signaled,
+               unsigned Ignored) {
   std::vector<char *> Argv, Envp;
   for (const std::string &A : Args)
     Argv.push_back(const_cast<char *>(A.c_str()));
@@ -1088,6 +1090,9 @@ int runProcess(const std::string &Program, const Strings &Args,
   if (PID == 0) {
     // Only async-signal-safe calls here: other threads were running.
     ::signal(SIGPIPE, SIG_DFL);
+    for (int Signal = 1; Signal < 32; ++Signal)
+      if (Ignored >> Signal & 1)
+        ::signal(Signal, SIG_IGN);
     ::umask(Umask);
     ErrFD = ::fcntl(ErrFD, F_DUPFD_CLOEXEC, Above);
     for (std::array<int, 3> &M : Map)
@@ -1102,8 +1107,8 @@ int runProcess(const std::string &Program, const Strings &Args,
     if (Dir.empty() || ::chdir(Dir.c_str()) == 0)
       ::execve(Program.c_str(), Argv.data(), Envp.data());
     int E = errno;
-    ssize_t Ignored = ::write(ErrFD, &E, sizeof(E));
-    (void)Ignored;
+    ssize_t Written = ::write(ErrFD, &E, sizeof(E));
+    (void)Written;
     ::_exit(127);
   }
   int ForkError = errno;
