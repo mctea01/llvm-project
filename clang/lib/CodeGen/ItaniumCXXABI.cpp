@@ -5038,6 +5038,15 @@ static void InitCatchParam(CodeGenFunction &CGF,
         // Bind the reference to the temporary.
         AdjustedExn = ExnPtrTmp.emitRawPointer(CGF);
       }
+
+      // An Objective-C object pointer is also returned by value.  Bind the
+      // reference to a temporary, for the reasons above.
+    } else if (CaughtType->isObjCObjectPointerType() &&
+               CGF.getLangOpts().ObjCRuntime.isGNUFamily()) {
+      Address ExnPtrTmp = CGF.CreateTempAlloca(
+          CGF.Int8PtrTy, CGF.getPointerAlign(), "exn.byref.tmp");
+      CGF.Builder.CreateStore(AdjustedExn, ExnPtrTmp);
+      AdjustedExn = ExnPtrTmp.emitRawPointer(CGF);
     }
 
     llvm::Value *ExnCast =
@@ -5054,6 +5063,12 @@ static void InitCatchParam(CodeGenFunction &CGF,
     // If the catch type is a pointer type, __cxa_begin_catch returns
     // the pointer by value.
     if (CatchType->hasPointerRepresentation()) {
+      // Not for a block, which has the type_info of a fundamental type.
+      if (CatchType.getTypePtr()->isBlockPointerType() &&
+          CGF.getLangOpts().ObjCRuntime.isGNUFamily())
+        AdjustedExn = CGF.Builder.CreateLoad(Address(
+            AdjustedExn, CGF.Int8PtrTy, CGF.getPointerAlign(), KnownNonNull));
+
       llvm::Value *CastExn =
         CGF.Builder.CreateBitCast(AdjustedExn, LLVMCatchTy, "exn.casted");
 

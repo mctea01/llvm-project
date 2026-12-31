@@ -6686,6 +6686,21 @@ def static_libstdcxx : Flag<["-"], "static-libstdc++">;
 def static_libclosure : Flag<["-"], "static-libclosure">,
     Visibility<[ClangOption, CC1Option]>,
     HelpText<"Generate code for statically linking libclosure (BlocksRuntime)">;
+def static_libobjc : Flag<["-"], "static-libobjc">,
+    Visibility<[ClangOption, CLOption]>,
+    Flags<[NoArgumentUnused]>,
+    HelpText<"Link the static libobjc and class library of the Objective-C "
+             "sysroot">;
+def fobjc_foundation_EQ : Joined<["-"], "fobjc-foundation=">,
+    Visibility<[ClangOption, CLOption]>, Flags<[NoArgumentUnused]>,
+    Values<"gnustep,swift,none">,
+    HelpText<"Objective-C class library to use from the sysroot directory next "
+             "to the compiler, off Darwin: 'gnustep' (default, if it is "
+             "there), 'swift' (ObjCFoundation, built on Swift) or 'none'">;
+def no_gnustep_sysroot : Flag<["-"], "no-gnustep-sysroot">,
+    Visibility<[ClangOption, CLOption]>, Flags<[NoArgumentUnused]>,
+    Alias<fobjc_foundation_EQ>, AliasArgs<["none"]>,
+    HelpText<"Alias for -fobjc-foundation=none">;
 def static : Flag<["-", "--"], "static">, Group<Link_Group>,
   Visibility<[ClangOption, FlangOption]>,
   Flags<[NoArgumentUnused]>;

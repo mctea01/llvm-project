@@ -19,6 +19,10 @@
 | MSVC 目標的連結輸入 | `clang/lib/Driver/Driver.cpp` | `clang main.c setargv.obj ole32.lib` 這類不在目前目錄、沒有路徑的 `.obj`/`.lib` 交給連結器從程式庫路徑尋找（與 clang-cl、link.exe 相同），不再報 no such file |
 | Runtimes 建置 | `llvm/runtimes/CMakeLists.txt` | Windows 主機建置 OpenMP 時，runtimes 子建置相依剛建好的 `llvm-ml`（作為 ASM_MASM 組譯器） |
 | ASan CRT | `clang/lib/Driver/ToolChains/MSVC.cpp`、`clang/lib/Driver/SanitizerArgs.cpp` | ASan thunk 依最後一個 `/MD`/`/MT`（含 d）選擇，`-fms-runtime-lib=` 優先；`-fms-runtime-lib=static_dbg`/`dll_dbg` 與 `/MTd`/`/MDd` 一樣報錯 |
+| Objective-C 的類別庫 | `clang/lib/Driver/ToolChains/ObjCFoundation.cpp`、`ToolChains/GNUstep.cpp`、`ToolChains/Clang.cpp`、`ToolChains/Gnu.cpp`、`ToolChains/MinGW.cpp`、`ToolChains/MSVC.cpp`、`clang/include/clang/Options/Options.td` | 新增 `-fobjc-foundation=gnustep`/`swift`/`none`，從 `<prefix>/sysroot` 取得 Objective-C 的標頭與程式庫；沒有這些 sysroot 時和上游相同。另有 `-static-libobjc`、`-no-gnustep-sysroot`。見下方「Objective-C 的類別庫」 |
+| Windows 的 `@finally` | `clang/lib/CodeGen/CGObjCRuntime.cpp` | 上游錯誤修正（取自 llvm/llvm-project#176779）：MSVC 目標的 `@finally` 到外層範圍結束才執行，和 `@catch` 一起用時 clang 會當掉。現在在 `@try` 結束時執行一次，和其他目標相同 |
+| GNUstep 2 的空區段 | `clang/lib/CodeGen/CGObjCGNU.cpp` | 上游錯誤修正：COFF 程式沒有任何 selector 時，連結器會丟掉執行期需要的區段；ELF 的常數字串全被最佳化刪除時，會找不到區段的起訖符號。現在固定留一個空項目 |
+| GNUstep 2 ivar 位移 | `clang/lib/CodeGen/CGObjCGNU.cpp` | 上游錯誤修正：子類別的 ivar 放在父類別尾端的 padding 時（例如父類別最後是 `char`），位移為負值，上游以無號數建立常數，開啟 assertion 的 clang 會當掉；未開 assertion 的輸出不變 |
 | PGO 建置 | `llvm/cmake/modules/HandleLLVMOptions.cmake` | 以 clang-cl + lld-link 且開啟 LTO 建置時，`LLVM_BUILD_INSTRUMENTED=CSIR` 會把 `/lto-cs-profile-generate /lto-cs-profile-file:` 傳給 lld-link，`LLVM_PROFDATA_FILE` 會加上 `/lto-cs-profile-file:`（clang 驅動程式在 ELF 上本來就會傳，直接呼叫 lld-link 時缺少，導致 CS-PGO 的插樁與使用都不會發生）。不含情境敏感資料的設定檔在 LTO 後端會被略過 |
 
 ## DLL 匯出（`ld.lld --msvc-coff`）
@@ -52,6 +56,57 @@ post-install 會在 `bin` 以 hardlink 建立上述 MSVC 名稱，全部指向 `
 - `LLVM_MSVC_SHIM_VERBOSE=1` 會在 stderr 印出實際執行的程式。
 
 參數（Windows 上為原始命令列）、標準輸入輸出與結束碼都原封不動傳遞。Microsoft 原版工具不隨工具鏈散布。
+
+## Objective-C 的類別庫
+
+clang 可以使用放在 `<prefix>/sysroot` 的 Objective-C 執行期（libobjc2）和 Foundation 類別庫。程式庫另外建置，不在本 repo。
+
+| 選項 | 使用的 sysroot | 類別庫 |
+|---|---|---|
+| `-fobjc-foundation=gnustep`（預設） | `sysroot/gnustep` | gnustep-base |
+| `-fobjc-foundation=swift` | `sysroot/objc-swift` | ObjCFoundation，以 Swift 的 Foundation 為底層 |
+| `-fobjc-foundation=none` | 不使用 | 無，和上游相同。`-no-gnustep-sysroot` 是同義寫法 |
+
+同一個程式只能選一種，全部的 Objective-C 檔案都要用同一個選項編譯。
+
+- **支援的目標：** Linux（Hexagon 除外）、Hurd、Managarm、MinGW 和 MSVC。其他目標（例如 FreeBSD、裸機）寫了 `gnustep` 或 `swift` 會報錯，沒寫選項時不使用 sysroot。
+- **沒有 sysroot：** 沒寫選項時，行為和上游相同。寫了 `gnustep` 或 `swift` 而找不到程式庫時會報錯。
+- **sysroot 沒有目前的目標：** 沒寫選項時警告（`-Wno-gnustep-sysroot` 可關閉）並忽略它；寫了選項時報錯。
+- **Darwin 目標：** 使用 Apple 自己的 Foundation，寫 `none` 以外的值會報錯。
+- **其他執行期：** 兩種類別庫都需要 `gnustep` 執行期。同時寫了選項和 `-fobjc-runtime=gcc`、`-fno-objc-nonfragile-abi` 或 `-fobjc-abi-version=1` 會報錯；沒寫選項時不使用 sysroot。
+
+用到 sysroot 時，編譯 Objective-C 和 Objective-C++ 會改用 `gnustep-2.2` 執行期（libobjc2 的 ABI）、開啟 blocks，並加入標頭目錄。GNUstep 另外定義 `gnustep-config --objc-flags` 的巨集。
+
+連結時：
+
+- 命令含有 Objective-C 原始檔就自動連結類別庫和 libobjc。只有物件檔時加 `-fobjc-link-runtime`。
+- `swift` 的共享連結另外加入 Swift 的 `BlocksRuntime`，libobjc 和程式共用這一份 block 執行期。GNUstep 的 libobjc 已經包含 block 執行期。
+- `-static-libobjc` 連結靜態程式庫，非 MSVC 目標的 `-static`、`-static-pie` 也一樣。但 gnustep-base 要用 `dladdr` 找自己的位置，glibc 完全靜態的程式做不到，啟動時會中止，所以 Linux（glibc）請用 `-static-libobjc`。類別要到執行時才查詢，所以會保留靜態庫的全部成員。
+- MSVC 目標依 `/MD` 或 `/MT` 選擇目錄。用 `clang` 編譯時預設是 `/MT`，只有 /MD 程式庫的 sysroot（目前的 ObjCFoundation）要加 `-fms-runtime-lib=dll`。
+- 不會加入執行時的搜尋路徑。Linux 執行共享連結的程式時，設定 `LD_LIBRARY_PATH`，或連結時加 `-Wl,-rpath,<prefix>/sysroot/<名稱>/lib/<triple>`。Windows 把 DLL 放在程式旁邊或加入 `PATH`。
+
+clang-cl 和上游一樣不開啟 Objective-C 例外。用到 `@try`、`@throw` 的檔案要加 `/EHsc -Xclang -fobjc-exceptions`。
+
+MSVC 目標的 `@finally` 區塊會編譯成另一個函式，因此裡面不能使用 `return`、`break`、`continue`、`goto` 離開區塊，也不能使用外面的 `__block` 變數和結構化綁定，clang 會報錯。其他目標沒有這些限制。`@finally` 內的 `@throw;` 在 Objective-C++ 和 MSVC 重拋最近的例外，和 C++ 的 `throw;` 相同；其他目標的 `.m` 檔案重拋外層 `@catch` 接住的那一個。
+
+sysroot 的目錄配置：
+
+| 位置 | 內容 |
+|---|---|
+| `include/` | `objc/`、`Foundation/`、`Block.h` |
+| `include/<triple>/` | 該目標專用的標頭。`gnustep` 必須有這個目錄，`swift` 可以沒有 |
+| `lib/<triple>/` | 該目標的程式庫。MSVC 為 /MD |
+| `lib/<triple>/mt/` | MSVC 的 /MT 程式庫 |
+
+`<triple>` 是 clang 顯示的目標名稱（`clang -print-target-triple`）。沒有同名的目錄時，改用常用的寫法：MSVC 為 `<arch>-pc-windows-msvc`，不帶版本；MinGW 為 `<arch>-w64-windows-gnu`；其他把第二段改為 `unknown`。例如 `x86_64-unknown-windows-msvc` 和 `x86_64-pc-windows-msvc19.40` 都使用 `x86_64-pc-windows-msvc`。
+
+| 目標 | 共享 | 靜態 |
+|---|---|---|
+| Linux 等 | `lib<名稱>.so` | `lib<名稱>.a` |
+| MinGW | `lib<名稱>.dll.a` | `lib<名稱>.a` |
+| MSVC | `<名稱>.lib` | `lib<名稱>.lib` |
+
+`<名稱>` 是 `objc` 和類別庫的 `gnustep-base` 或 `ObjCFoundation`。`swift` 另有 `BlocksRuntime`，名稱規則相同。類別庫必須定義 `NSLog`，Windows 的 DLL 靠它載入。靜態庫在非 MSVC 目標需要的其他程式庫寫在 `lib<名稱>.deps`，每行一個 `-l` 或 `-L`。
 
 ## NASM / YASM 工具
 

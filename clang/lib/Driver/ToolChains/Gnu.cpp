@@ -15,6 +15,7 @@
 #include "Arch/RISCV.h"
 #include "Arch/Sparc.h"
 #include "Arch/SystemZ.h"
+#include "ObjCFoundation.h"
 #include "clang/Config/config.h" // for GCC_INSTALL_PREFIX
 #include "clang/Driver/CommonArgs.h"
 #include "clang/Driver/Compilation.h"
@@ -436,6 +437,8 @@ void tools::gnutools::Linker::ConstructJob(Compilation &C, const JobAction &JA,
 
   Args.addAllArgs(CmdArgs, {options::OPT_L});
 
+  tools::objcfoundation::addLibraryPathArgs(
+      ToolChain, Args, CmdArgs, tools::objcfoundation::LinkStyle::GNU);
   ToolChain.AddFilePathLibArgs(Args, CmdArgs);
 
   if (auto LTO = ToolChain.getLTOMode(Args); LTO != LTOK_None)
@@ -447,17 +450,24 @@ void tools::gnutools::Linker::ConstructJob(Compilation &C, const JobAction &JA,
   bool NeedsSanitizerDeps = addSanitizerRuntimes(ToolChain, Args, CmdArgs);
   bool NeedsXRayDeps = addXRayRuntime(ToolChain, Args, CmdArgs);
   addLinkerCompressDebugSectionsOption(ToolChain, Args, CmdArgs);
+  size_t InputsBegin = CmdArgs.size();
   AddLinkerInputs(ToolChain, Inputs, Args, CmdArgs, JA);
+
+  // Objective-C: libobjc and the class library of the sysroot.
+  bool ObjCNeedsCXXStdlib = tools::objcfoundation::addLinkArgs(
+      ToolChain, Args, Inputs, CmdArgs, tools::objcfoundation::LinkStyle::GNU,
+      InputsBegin);
 
   ToolChain.addOffloadRTLibs(C.getActiveOffloadKinds(), Args, CmdArgs);
 
   // The profile runtime also needs access to system libraries.
   getToolChain().addProfileRTLibs(Args, CmdArgs);
 
-  if (D.CCCIsCXX() &&
+  if ((D.CCCIsCXX() || ObjCNeedsCXXStdlib) &&
       !Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs,
                    options::OPT_r)) {
-    if (ToolChain.ShouldLinkCXXStdlib(Args)) {
+    if (ToolChain.ShouldLinkCXXStdlib(Args) ||
+        (ObjCNeedsCXXStdlib && !Args.hasArg(options::OPT_nostdlibxx))) {
       bool OnlyLibstdcxxStatic = Args.hasArg(options::OPT_static_libstdcxx) &&
                                  !Args.hasArg(options::OPT_static);
       if (OnlyLibstdcxxStatic)

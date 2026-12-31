@@ -135,6 +135,24 @@ namespace {
         CGF.EmitNounwindRuntimeCall(Fn);
     }
   };
+
+  /// Calls the function with the body of an '@finally'.
+  struct CallFinally final : EHScopeStack::Cleanup {
+    CallFinally(llvm::FunctionCallee Fn, llvm::Value *Context)
+        : Fn(Fn), Context(Context) {}
+    llvm::FunctionCallee Fn;
+    llvm::Value *Context;
+
+    void Emit(CodeGenFunction &CGF, Flags flags) override {
+      CGF.EmitRuntimeCallOrInvoke(Fn, Context);
+    }
+  };
+
+  struct CapturedFinallyInfo final : CodeGenFunction::CGCapturedStmtInfo {
+    explicit CapturedFinallyInfo(const CapturedStmt &S)
+        : CGCapturedStmtInfo(S, CR_ObjCAtFinally) {}
+    StringRef getHelperName() const override { return "__objc_finally"; }
+  };
 }
 
 void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
@@ -154,6 +172,33 @@ void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
     if (const ObjCAtFinallyStmt *Finally = S.getFinallyStmt())
       FinallyInfo.enter(CGF, Finally->getFinallyBody(),
                         beginCatchFn, endCatchFn, exceptionRethrowFn);
+
+  // With funclets the finally block is a function, for which Sema has captured
+  // the variables.  A cleanup calls it on the normal paths, and for exceptions
+  // a catch-all, which then rethrows: unlike a cleanup, that may throw another
+  // exception.  Both are pushed before the catch scope, so that they also cover
+  // the handlers.
+  llvm::FunctionCallee FinallyFn;
+  llvm::Value *FinallyContext = nullptr;
+  llvm::BasicBlock *FinallyCatchAll = nullptr;
+  if (useFunclets && S.getFinallyStmt()) {
+    const auto *Body =
+        dyn_cast<CapturedStmt>(S.getFinallyStmt()->getFinallyBody());
+    if (!Body)
+      return CGM.ErrorUnsupported(&S, "@finally");
+    FinallyContext =
+        CGF.GenerateCapturedStmtArgument(*Body).emitRawPointer(CGF);
+    CodeGenFunction FinallyCGF(CGM, /*suppressNewContext=*/true);
+    CapturedFinallyInfo Info(*Body);
+    CodeGenFunction::CGCapturedStmtRAII InfoRAII(FinallyCGF, &Info);
+    FinallyFn = FinallyCGF.GenerateCapturedStmtFunction(*Body);
+    CGF.EHStack.pushCleanup<CallFinally>(NormalCleanup, FinallyFn,
+                                         FinallyContext);
+
+    FinallyCatchAll = CGF.createBasicBlock("finally.catchall");
+    CGF.EHStack.pushCatch(1)->setHandler(0, getCatchAllTypeInfo(),
+                                         FinallyCatchAll);
+  }
 
   SmallVector<CatchHandler, 8> Handlers;
 
@@ -186,28 +231,6 @@ void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
     for (unsigned I = 0, E = Handlers.size(); I != E; ++I)
       Catch->setHandler(I, { Handlers[I].TypeInfo, Handlers[I].Flags }, Handlers[I].Block);
   }
-
-  if (useFunclets)
-    if (const ObjCAtFinallyStmt *Finally = S.getFinallyStmt()) {
-        CodeGenFunction HelperCGF(CGM, /*suppressNewContext=*/true);
-        if (!CGF.CurSEHParent)
-            CGF.CurSEHParent = cast<NamedDecl>(CGF.CurFuncDecl);
-        // Outline the finally block.
-        const Stmt *FinallyBlock = Finally->getFinallyBody();
-        HelperCGF.startOutlinedSEHHelper(CGF, /*isFilter*/false, FinallyBlock);
-
-        // Emit the original filter expression, convert to i32, and return.
-        HelperCGF.EmitStmt(FinallyBlock);
-
-        HelperCGF.FinishFunction(FinallyBlock->getEndLoc());
-
-        llvm::Function *FinallyFunc = HelperCGF.CurFn;
-
-
-        // Push a cleanup for __finally blocks.
-        CGF.pushSEHCleanup(NormalAndEHCleanup, FinallyFunc);
-    }
-
 
   // Emit the try body.
   CGF.EmitStmt(S.getTryBody());
@@ -276,8 +299,31 @@ void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
   CGF.Builder.restoreIP(SavedIP);
 
   // Pop out of the finally.
-  if (!useFunclets && S.getFinallyStmt())
-    FinallyInfo.exit(CGF);
+  if (S.getFinallyStmt()) {
+    if (useFunclets) {
+      CGF.popCatchScope();
+      if (FinallyCatchAll->use_empty()) {
+        delete FinallyCatchAll;
+      } else {
+        SavedIP = CGF.Builder.saveAndClearIP();
+        CGF.EmitBlock(FinallyCatchAll);
+        SaveAndRestore RestorePad(CGF.CurrentFuncletPad);
+        CGF.CurrentFuncletPad =
+            cast<llvm::CatchPadInst>(FinallyCatchAll->getFirstNonPHIIt());
+        CGF.EmitRuntimeCallOrInvoke(FinallyFn, FinallyContext);
+        SmallVector<llvm::Value *, 1> Args;
+        for (llvm::Type *T : exceptionRethrowFn.getFunctionType()->params())
+          Args.push_back(llvm::Constant::getNullValue(T));
+        CGF.EmitRuntimeCallOrInvoke(exceptionRethrowFn, Args)
+            ->setDoesNotReturn();
+        CGF.Builder.CreateUnreachable();
+        CGF.Builder.restoreIP(SavedIP);
+      }
+      CGF.PopCleanupBlock();
+    } else {
+      FinallyInfo.exit(CGF);
+    }
+  }
 
   if (Cont.isValid())
     CGF.EmitBlock(Cont.getBlock());

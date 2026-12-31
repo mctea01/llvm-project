@@ -93,8 +93,10 @@
 // Make sure our init variable is in the correct section for late library init.
 // CHECK-WIN: @.objc_ctor = linkonce hidden global ptr @.objcv2_load_function, section ".CRT$XCLz", comdat
 
-// We shouldn't have emitted any null placeholders on Windows.
-// CHECK-WIN: @llvm.used = appending global [2 x ptr] [ptr @"$_OBJC_INIT_CLASS_X", ptr @.objc_ctor], section "llvm.metadata"
+// The null selector is the only placeholder on Windows: it keeps the output
+// section non-empty.
+// CHECK-WIN: @.objc_null_selector = linkonce_odr hidden global { ptr, ptr } zeroinitializer, section ".objcrt$SEL$m", comdat, align 8
+// CHECK-WIN: @llvm.used = appending global [3 x ptr] [ptr @"$_OBJC_INIT_CLASS_X", ptr @.objc_ctor, ptr @.objc_null_selector], section "llvm.metadata"
 // CHECK-WIN: @llvm.compiler.used = appending global [1 x ptr] [ptr @.objcv2_load_function], section "llvm.metadata"
 
 // Check our load function is in a comdat.

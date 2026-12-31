@@ -38,6 +38,7 @@
 #include "ToolChains/MipsLinux.h"
 #include "ToolChains/NetBSD.h"
 #include "ToolChains/OHOS.h"
+#include "ToolChains/ObjCFoundation.h"
 #include "ToolChains/OpenBSD.h"
 #include "ToolChains/PPCFreeBSD.h"
 #include "ToolChains/PPCLinux.h"
@@ -1790,6 +1791,7 @@ Compilation *Driver::BuildCompilation(ArrayRef<const char *> ArgList) {
   // Owned by the host.
   const ToolChain &TC =
       getToolChain(*UArgs, computeTargetTriple(*this, TargetTriple, *UArgs));
+  tools::objcfoundation::checkOption(TC, *UArgs);
 
   {
     SmallVector<std::string> MultilibMacroDefinesStr =
