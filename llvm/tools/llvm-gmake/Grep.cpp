@@ -347,7 +347,13 @@ int Grep::run() {
       RC = 2;
       continue;
     }
-    if (!file(F, In)) {
+    bool More = file(F, In);
+    if (std::error_code EC = takeReadError()) {
+      if (!O.has('s'))
+        S.fail("grep", F + ": " + EC.message());
+      RC = 2;
+    }
+    if (!More) {
       if (O.has('q'))
         return 0;
       break;

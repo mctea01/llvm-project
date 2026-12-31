@@ -18,6 +18,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <mutex>
+#include <utility>
 
 #ifdef _WIN32
 #include "llvm/Support/Windows/WindowsSupport.h"
@@ -38,6 +39,10 @@ using namespace llvm;
 namespace gmake {
 
 std::string SelfArgv0;
+
+static thread_local std::error_code ReadError;
+
+std::error_code takeReadError() { return std::exchange(ReadError, {}); }
 
 #ifdef _WIN32
 
@@ -119,10 +124,14 @@ bool makePipe(FileRef &Read, FileRef &Write) {
 long readFD(int FD, char *Buf, size_t N) {
   HANDLE H = reinterpret_cast<HANDLE>(::_get_osfhandle(FD));
   DWORD Got = 0;
-  if (!::ReadFile(H, Buf, static_cast<DWORD>(std::min<size_t>(N, 1 << 20)),
-                  &Got, nullptr))
-    return ::GetLastError() == ERROR_BROKEN_PIPE ? 0 : -1;
-  return Got;
+  if (::ReadFile(H, Buf, static_cast<DWORD>(std::min<size_t>(N, 1 << 20)), &Got,
+                 nullptr))
+    return Got;
+  DWORD E = ::GetLastError();
+  if (E == ERROR_BROKEN_PIPE)
+    return 0;
+  ReadError = mapWindowsError(E);
+  return -1;
 }
 
 /// A console shows bytes in its own code page; the text is UTF-8.
@@ -270,6 +279,8 @@ long readFD(int FD, char *Buf, size_t N) {
   do
     R = ::read(FD, Buf, N);
   while (R < 0 && errno == EINTR);
+  if (R < 0)
+    ReadError = std::error_code(errno, std::generic_category());
   return R;
 }
 

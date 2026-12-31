@@ -77,6 +77,50 @@ printf '1\n2\n' | awk '{ "echo x" $0 | getline v; print NR, FNR, v }'
 # CHECK-NEXT:2 2 x2
 echo path/to/file.c | sed 's,.*/,,;s/\.c$/.o/;y/fo/FO/'
 # CHECK-NEXT:File.O
+# With -s and -i a range ends with its file, and an s counts for t only until
+# the next line is read.
+printf 'START\nx\n' > sa; printf 'keep\n' > sb
+sed -i '/START/,/END/d' sa sb; cat sa sb
+# CHECK-NEXT:keep
+printf 'a\nb\n' | sed 's/a/A/;n;t e;s/b/B/;:e'
+# CHECK-NEXT:A
+# CHECK-NEXT:B
+printf 'b\nc\n' | sed '$!N;t e;s/^/n:/;:e;P;D'
+# CHECK-NEXT:n:b
+# CHECK-NEXT:c
+# A file that cannot be written is an error.
+if test -w /dev/full; then echo x | sed -n 'w /dev/full' 2> /dev/null; else (exit 4); fi; echo $?
+# CHECK-NEXT:4
+# So is one that cannot be read to its end, and what depends on it stays.
+printf '2\n1\n' > sc
+if test -r /proc/self/mem; then mem=/proc/self/mem; else mem=.; fi
+(sed -i "r $mem" sc; echo $?; sort -o sc sc $mem; echo $?; grep 1 $mem; echo $?
+awk 1 $mem; echo $?; cat $mem; echo $?; tr a b < $mem; echo $?) 2> /dev/null > codes
+if test $mem = .; then printf '4\n2\n2\n2\n1\n1\n' > codes; fi
+echo $(cat codes sc)
+# CHECK-NEXT:4 2 2 2 1 1 2 1
+# Nothing of the hold space and of what R has read goes on in the next file.
+printf '1\n' > sd; printf '1\n' > se; printf 'r1\nr2\n' > sr
+sed -i -e 'H;$!d;x' -e 'R sr' sd se; echo $(cat sd se)
+# CHECK-NEXT:1 r1 1 r1
+# An empty expression without one before ends sed; the file stays.
+sed -i 's//x/' sd 2> /dev/null; echo $? $(cat sd)
+# CHECK-NEXT:1 1 r1
+# A range that starts at a line number also starts when n or N has gone past it.
+echo $(printf '1\n2\n3\n4\n5\n6\n' | sed -n 'n;3,5p') $(printf 'x\nb\nx\n' | sed '0,/x/d')
+# CHECK-NEXT:4 b x
+echo $(printf '1\n2\n3\n4\n5\n6\n' | sed -n '2,0~4p;3,1p')
+# CHECK-NEXT:2 3 3 4
+# With M neither "." nor "[^x]" matches a newline.
+printf 'ab\ncd\n' | sed 'N;s/^.*$/x/M;s/c[^x]*$/y/Mg'
+# CHECK-NEXT:x
+# CHECK-NEXT:y
+# Only the first "^" is an anchor; a\ takes an empty line for its text.
+echo '^a' | sed 's/^^/x/'; echo '^a' | grep -c '^^a'; echo a | sed 'a\
+' | grep -c ''
+# CHECK-NEXT:xa
+# CHECK-NEXT:1
+# CHECK-NEXT:2
 mkdir -p src/sub && echo 1 > src/a && echo 2 > src/sub/b
 (cd src && tar cf - .) | (mkdir dst && cd dst && tar xf -)
 find dst -type f | sort

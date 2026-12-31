@@ -101,7 +101,10 @@ int eachInput(ShellState &S, StringRef Name, const Strings &Files, int Bad,
       RC = S.fail(Name, F + ": " + Err, Bad);
       continue;
     }
-    if (!Fn(F, In))
+    bool More = Fn(F, In);
+    if (std::error_code EC = takeReadError())
+      RC = S.fail(Name, F + ": " + EC.message(), Bad);
+    if (!More)
       break;
   }
   return RC;
@@ -239,7 +242,9 @@ bool slurp(ShellState &S, StringRef Name, std::string &Out, std::string *Err) {
   long N;
   while ((N = readFD(F->fd(), Buf, sizeof(Buf))) > 0)
     Out.append(Buf, N);
-  return true;
+  if (N < 0)
+    *Err = takeReadError().message();
+  return N == 0;
 }
 
 //===----------------------------------------------------------------------===//
@@ -1060,7 +1065,8 @@ static int runShell(ShellState &S, const Strings &Args, bool Alone) {
       return S.fail(Args[0], Sub.Arg0 + ": " + Buf.getError().message(), 127);
     Text = std::move(*Buf);
   } else {
-    slurp(S, "-", Text, &Err);
+    if (!slurp(S, "-", Text, &Err))
+      return S.fail(Args[0], "standard input: " + Err, 2);
   }
   Sub.Positional.assign(Args.begin() + std::min(I, Args.size()), Args.end());
   int RC = Sub.run(Text);

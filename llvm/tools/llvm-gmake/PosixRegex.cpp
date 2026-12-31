@@ -390,7 +390,7 @@ struct PosixRegex::Impl {
     case Inst::Char:
       return unsigned(C.X) == Ch || (ICase && lowerChar(Ch) == lowerChar(C.X));
     case Inst::Any:
-      return true;
+      return Ch != '\n' || !(Flags & Multiline);
     case Inst::Set:
       return Sets[C.X].match(Ch, ICase, Bytes);
     default:
@@ -446,7 +446,7 @@ NodeP PosixRegex::Impl::parseSeq() {
     if (!X)
       return nullptr;
     bool Anchor = X->K == Node::Leaf && X->Code.K == Inst::Assert;
-    Start &= Anchor;
+    Start = false;
     // Repetitions; "a**" is the same as "a*".
     while (At < P.size() && !(Anchor && !ext())) {
       int Min = 0, Max = -1;
@@ -665,6 +665,8 @@ bool PosixRegex::Impl::parseBracket(CharSet &S) {
   size_t I = At + 1;
   if (I < P.size() && P[I] == '^') {
     S.Negated = true;
+    if (Flags & Multiline)
+      S.add('\n', '\n');
     ++I;
   }
   bool First = true;

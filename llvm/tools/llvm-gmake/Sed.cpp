@@ -44,8 +44,8 @@ struct SedCmd {
   size_t Nth = 1;
   size_t Jump = 0; // b, t, T, and the end of a block
   int Exit = 0;
-  // The state of a range.
-  bool Active = false;
+  // The state of a range; one that starts at a line number does so once.
+  bool Active = false, Used = false;
   size_t End = 0;
 };
 
@@ -103,7 +103,9 @@ private:
   int RC = 0;
   size_t LineNo = 0;
   std::string PS, Hold;
-  bool Ended = true; // the line had a newline
+  bool Ended = true;  // the line had a newline
+  bool Subst = false; // an s succeeded since the last line was read, or t
+  bool Fatal = false; // the rest of the script does not run
   SedOutput *Out = nullptr;
   std::unique_ptr<SedOutput> StdOut;
   std::vector<std::pair<char, std::string>> Append;
@@ -123,8 +125,7 @@ private:
       LastRE = P;
     if (LastRE)
       return LastRE->match(PS);
-    S.fail("sed", "no previous regular expression");
-    RC = 1;
+    die("no previous regular expression", 1);
     return false;
   }
 
@@ -136,6 +137,23 @@ private:
   void writeTo(const std::string &N, StringRef T);
   bool hit(SedAddr &A);
   bool selected(SedCmd &C);
+  /// "0,/RE/" is a range before the first line; no other one is.
+  void startRanges() {
+    for (SedCmd &C : Cmds)
+      C.Active = C.Used = C.A1.K == SedAddr::Line && C.A1.N == 0;
+  }
+  /// Reports what makes sed end at once, with status Status.
+  void die(const Twine &Msg, int Status) {
+    RC = S.fail("sed", Msg.str(), Status);
+    Fatal = true;
+  }
+  /// True if reading from Name went wrong.
+  bool readFailed(StringRef Name) {
+    std::error_code EC = takeReadError();
+    if (EC)
+      die("read error on " + Name + ": " + EC.message(), 4);
+    return bool(EC);
+  }
   bool substitute(SedCmd &C);
   /// Runs the script for the lines of the open input; an exit status, or -1.
   int lines();
@@ -439,13 +457,14 @@ bool Sed::parse(StringRef T) {
         ++I;
         size_t Save = I;
         Space();
-        if (I < T.size() && T[I] == '\n')
+        if (I < T.size() && T[I] == '\n') {
           ++I;
-        else
+        } else {
           I = Save; // "a\  text" keeps its spaces
+          if (I >= T.size())
+            break; // no text at all
+        }
       }
-      if (I >= T.size())
-        break;
       while (I < T.size() && T[I] != '\n') {
         if (T[I] == '\\' && I + 1 < T.size()) {
           size_t K = StringRef("afnrtv").find(T[++I]);
@@ -671,7 +690,7 @@ bool Sed::open() {
 
 bool Sed::isLast() {
   while (!In || !In->more())
-    if (Separate || !open())
+    if (readFailed(FileName) || Separate || !open())
       return true;
   return false;
 }
@@ -681,8 +700,11 @@ bool Sed::readLine(bool Join) {
     return false;
   StringRef L;
   In->next(L);
+  if (readFailed(FileName))
+    return false;
   Ended = !In->Unended;
   ++LineNo;
+  Subst = false;
   if (Join)
     PS += Delim;
   else
@@ -701,10 +723,13 @@ void Sed::flushAppend() {
       Out->line(A.second, Delim);
       continue;
     }
-    std::string T, E;
-    if (slurp(S, A.second == "/dev/stdin" ? "-" : A.second, T, &E) &&
-        !T.empty())
-      Out->text(T);
+    std::string E;
+    char Buf[32768];
+    if (FileRef F = openInput(S, A.second == "/dev/stdin" ? "-" : A.second, &E))
+      for (long N; (N = readFD(F->fd(), Buf, sizeof(Buf))) > 0;)
+        Out->text(StringRef(Buf, N));
+    if (readFailed(A.second))
+      break;
   }
   Append.clear();
   if (Unbuffered)
@@ -717,7 +742,10 @@ void Sed::writeTo(const std::string &N, StringRef T) {
       It != WFiles.end() && It->second ? It->second.get() : StdOut.get();
   W->line(T, Delim);
   // Another command may read it, or may have it open.
+  bool Failed = bool(W->W.Error);
   W->W.flush();
+  if (!Failed && W->W.Error && W != StdOut.get())
+    die("couldn't write " + N + ": " + W->W.Error.message(), 4);
 }
 
 //===----------------------------------------------------------------------===//
@@ -744,23 +772,26 @@ bool Sed::selected(SedCmd &C) {
     return true;
   if (C.A2.K == SedAddr::None)
     return hit(C.A1);
-  bool Search = C.A2.K == SedAddr::RE || C.A2.K == SedAddr::Last;
+  bool Search = C.A2.K == SedAddr::RE || C.A2.K == SedAddr::Last ||
+                C.A2.K == SedAddr::Step;
+  // N and n can go past a line number.
   if (C.Active) {
-    if (Search) {
-      C.Active = !hit(C.A2);
-      return true;
-    }
-    C.Active = LineNo < C.End;
-    if (LineNo <= C.End)
-      return true;
-    // N has gone past the end.
+    C.Active = Search ? !hit(C.A2) : LineNo < C.End;
+    return C.A2.K != SedAddr::Line || LineNo <= C.End;
   }
-  bool FromStart = C.A1.K == SedAddr::Line && C.A1.N == 0;
-  if (FromStart ? LineNo != 1 : !hit(C.A1))
+  if (C.A1.K == SedAddr::Line) {
+    if (C.Used || LineNo < C.A1.N)
+      return false;
+    C.Used = true;
+    if (LineNo > C.A1.N && C.A2.K == SedAddr::Line && LineNo > C.A2.N)
+      return false;
+  } else if (!hit(C.A1)) {
     return false;
+  }
   switch (C.A2.K) {
   case SedAddr::RE:
-    C.Active = !FromStart || !hit(C.A2);
+  case SedAddr::Step:
+    C.Active = true;
     break;
   case SedAddr::Last:
     C.Active = !isLast();
@@ -779,8 +810,7 @@ bool Sed::substitute(SedCmd &C) {
   if (C.P)
     LastRE = C.P;
   if (!LastRE) {
-    S.fail("sed", "no previous regular expression");
-    RC = 1;
+    die("no previous regular expression", 1);
     return false;
   }
   std::shared_ptr<PosixRegex> P = LastRE;
@@ -873,10 +903,13 @@ int Sed::lines() {
   bool Restart = false;
   while (Out->W.ok() && (Restart || readLine(false))) {
     Restart = false;
-    bool Subst = false, Delete = false;
+    bool Delete = false;
     for (size_t PC = 0; PC < Cmds.size() && !Delete;) {
       SedCmd &C = Cmds[PC];
-      if (selected(C) == C.Negate) {
+      bool Hit = selected(C) != C.Negate;
+      if (Fatal)
+        return RC;
+      if (!Hit) {
         PC = C.C == '{' ? C.Jump : PC + 1;
         continue;
       }
@@ -901,6 +934,7 @@ int Sed::lines() {
               nullptr, Delim);
         if (StringRef L; R->next(L))
           Append.push_back({'R', L.str()});
+        readFailed(C.Text);
         break;
       }
       case 'i':
@@ -958,7 +992,7 @@ int Sed::lines() {
         // Without another line, both end the script (and the file, if each is
         // edited on its own).
         if (isLast()) {
-          if (!Quiet)
+          if (!Quiet && !Fatal)
             print();
           Delete = true;
           break;
@@ -1008,12 +1042,14 @@ int Sed::lines() {
           writeTo(C.Text, PS);
         break;
       }
+      if (Fatal)
+        return RC;
     }
     if (!Quiet && !Delete)
       print();
     flushAppend();
   }
-  return -1;
+  return Fatal ? RC : -1;
 }
 
 int Sed::run(const Strings &L) {
@@ -1026,11 +1062,18 @@ int Sed::run(const Strings &L) {
   Out = StdOut.get();
   int Exit = -1;
   if (!Separate) {
+    startRanges();
     Exit = lines();
     return Exit > 0 ? Exit : RC;
   }
   while (Exit < 0 && open()) {
+    // Each file is one on its own.  What R has taken from a pipe is gone.
     LineNo = 0;
+    Hold.clear();
+    startRanges();
+    std::unique_ptr<LineReader> Std = std::move(RFiles["/dev/stdin"]);
+    RFiles.clear();
+    RFiles["/dev/stdin"] = std::move(Std);
     if (!InPlace) {
       Exit = lines();
       continue;
@@ -1055,6 +1098,10 @@ int Sed::run(const Strings &L) {
     std::error_code EC = New.W.Error;
     F.reset();
     In.reset();
+    if (Fatal) { // the file stays as it was
+      sys::fs::remove(Tmp);
+      return RC;
+    }
     if (!EC)
       if (auto Perm = sys::fs::getPermissions(P))
         sys::fs::setPermissions(Tmp, *Perm);

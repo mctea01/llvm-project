@@ -531,7 +531,7 @@ static std::error_code transfer(const FileRef &In, const FileRef &Out) {
     if (!writeFD(Out->fd(), StringRef(Buf.data(), N), &EC))
       return EC;
   }
-  return N < 0 ? std::make_error_code(std::errc::io_error) : std::error_code();
+  return N < 0 ? takeReadError() : std::error_code();
 }
 
 static std::string temporaryName(const std::string &P) {

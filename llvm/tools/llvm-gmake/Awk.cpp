@@ -1387,7 +1387,13 @@ private:
     while (true) {
       if (!Main && !openNext())
         return false;
-      if (readRecord(*Main, R)) {
+      bool Got = readRecord(*Main, R);
+      if (std::error_code EC = takeReadError()) {
+        die("error reading input file " + str(Globals["FILENAME"].V) + ": " +
+            EC.message());
+        return false;
+      }
+      if (Got) {
         Globals["NR"].V = Value(num(Globals["NR"].V) + 1);
         Globals["FNR"].V = Value(num(Globals["FNR"].V) + 1);
         return true;
@@ -1857,7 +1863,10 @@ private:
           It = Readers.emplace(N, std::move(St)).first;
         }
       }
-      if (!readRecord(It->second, R))
+      bool Got = readRecord(It->second, R);
+      if (takeReadError())
+        return Value(-1.0);
+      if (!Got)
         return Value(0.0);
     }
     if (To)

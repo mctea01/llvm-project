@@ -29,7 +29,7 @@ public:
     Basic = 0,
     Extended = 1,
     IgnoreCase = 2,
-    Multiline = 4,     // '^' and '$' also at a newline
+    Multiline = 4,     // '^' and '$' also at a newline, which '.' does not match
     Literal = 8,       // no special characters at all
     Words = 16,        // grep -w
     WholeLine = 32,    // grep -x

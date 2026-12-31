@@ -72,6 +72,10 @@ std::error_code makeDirectory(const std::string &Path, bool Parents,
 bool makePipe(FileRef &Read, FileRef &Write);
 /// Returns the bytes read, 0 at the end and -1 on an error.
 long readFD(int FD, char *Buf, size_t N);
+/// Why readFD() failed last in this thread, unless that has been asked before.
+/// Whoever takes such a failure for the end of the input leaves it to
+/// runCommand() to report it.
+std::error_code takeReadError();
 /// A pipe that nobody reads any more gives std::errc::broken_pipe.
 bool writeFD(int FD, StringRef S, std::error_code *EC = nullptr);
 /// Writes to the standard output of make.  What fails is not reported at once,

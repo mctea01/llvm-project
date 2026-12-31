@@ -1933,18 +1933,24 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
     if (!Mild && is_contained({"export", "readonly", "local"}, Args[0]))
       doExit(RC);
   }
+  std::error_code ReadError;
   if (!Handled) {
     Applet A = findApplet(Args[0]);
     if (!A)
       return external(Args);
+    takeReadError();
     RC = A(S, Args);
+    ReadError = takeReadError();
   }
   if (!S.Broken) {
-    // Output that got lost, on a full disk for example, is an error.
-    if (S.WriteError && F == None) {
-      std::string Why = S.WriteError.message();
-      S.WriteError = {};
-      S.fail(Args[0], "write error: " + Why);
+    // Output that got lost, on a full disk for example, is an error, and so is
+    // input that went missing.
+    bool Lost = S.WriteError && F == None;
+    if (Lost || ReadError) {
+      std::string Why = (Lost ? S.WriteError : ReadError).message();
+      if (Lost)
+        S.WriteError = {};
+      S.fail(Args[0], (Lost ? "write error: " : "read error: ") + Why);
       if (RC)
         return RC;
       // For these, 1 has another meaning.
