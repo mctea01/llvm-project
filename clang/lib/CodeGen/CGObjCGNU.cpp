@@ -4326,16 +4326,24 @@ void CGObjCGNU::EmitTryStmt(CodeGenFunction &CGF,
 void CGObjCGNU::EmitThrowStmt(CodeGenFunction &CGF,
                               const ObjCAtThrowStmt &S,
                               bool ClearInsertionPoint) {
-  llvm::Value *ExceptionAsObject;
+  llvm::Value *ExceptionAsObject = nullptr;
   bool isRethrow = false;
 
   if (const Expr *ThrowExpr = S.getThrowExpr()) {
     llvm::Value *Exception = CGF.EmitObjCThrowOperand(ThrowExpr);
     ExceptionAsObject = Exception;
   } else {
-    assert((!CGF.ObjCEHValueStack.empty() && CGF.ObjCEHValueStack.back()) &&
+    // With the Microsoft ABI the body of an '@finally' is a function of its
+    // own. In a '@catch', an '@throw;' there leaves it to the runtime to know
+    // the exception.
+    bool InFinallyFn = CGF.CapturedStmtInfo &&
+                       CGF.CapturedStmtInfo->getKind() == CR_ObjCAtFinally &&
+                       CGF.ObjCEHValueStack.empty();
+    assert((InFinallyFn ||
+            (!CGF.ObjCEHValueStack.empty() && CGF.ObjCEHValueStack.back())) &&
            "Unexpected rethrow outside @catch block.");
-    ExceptionAsObject = CGF.ObjCEHValueStack.back();
+    if (!InFinallyFn)
+      ExceptionAsObject = CGF.ObjCEHValueStack.back();
     isRethrow = true;
   }
   if (isRethrow &&

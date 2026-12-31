@@ -54,3 +54,26 @@ void throw_again() {
     @throw e;
   }
 }
+
+// '@throw;' in an '@finally' that an exception runs passes on that one, like
+// 'throw;' would, and not the one that the '@catch' around it handles. In
+// Objective-C it is the latter.
+// CHECK-LABEL: define {{.*}}rethrow_in_finallyv(
+// CHECK-NOT: @objc_exception_throw
+// CHECK: cleanup:
+// CHECK: invoke {{void|ptr}} @__cxa_rethrow()
+// CHECK: finally.catchall:
+// CHECK: call ptr @__cxa_begin_catch(
+// CHECK: br label %cleanup
+// CHECK: }
+void rethrow_in_finally() {
+  @try {
+    body();
+  } @catch (id e) {
+    @try {
+      body();
+    } @finally {
+      @throw;
+    }
+  }
+}

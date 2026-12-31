@@ -41,24 +41,40 @@ bool usesStaticMSVCRT(const ArgList &Args) {
   return Static;
 }
 
-// Objective-C with the GNUstep runtime: an explicit gnustep runtime, or the
-// non-fragile ABI that the sysroot makes the default.
-bool usesGNUstepRuntime(const ArgList &Args) {
+// The option that selects another runtime than GNUstep's: another
+// -fobjc-runtime= or the fragile ABI. Without one the sysroot makes GNUstep's
+// the default.
+const Arg *otherRuntimeArg(const ArgList &Args) {
   if (const Arg *A = Args.getLastArgNoClaim(options::OPT_fnext_runtime,
                                             options::OPT_fgnu_runtime,
                                             options::OPT_fobjc_runtime_EQ)) {
     if (A->getOption().matches(options::OPT_fnext_runtime))
-      return false;
+      return A;
     if (A->getOption().matches(options::OPT_fobjc_runtime_EQ)) {
       ObjCRuntime R;
-      return !R.tryParse(A->getValue()) && R.getKind() == ObjCRuntime::GNUstep;
+      if (R.tryParse(A->getValue()) || R.getKind() != ObjCRuntime::GNUstep)
+        return A;
+      return nullptr;
     }
   }
   if (const Arg *A = Args.getLastArgNoClaim(options::OPT_fobjc_abi_version_EQ))
     if (StringRef(A->getValue()) == "1")
-      return false;
-  return Args.hasFlagNoClaim(options::OPT_fobjc_nonfragile_abi,
-                             options::OPT_fno_objc_nonfragile_abi, true);
+      return A;
+  const Arg *A = Args.getLastArgNoClaim(options::OPT_fobjc_nonfragile_abi,
+                                        options::OPT_fno_objc_nonfragile_abi);
+  if (A && A->getOption().matches(options::OPT_fno_objc_nonfragile_abi))
+    return A;
+  return nullptr;
+}
+
+bool usesGNUstepRuntime(const ArgList &Args) { return !otherRuntimeArg(Args); }
+
+// The targets whose linker jobs call the functions here.
+bool isSupported(const llvm::Triple &T) {
+  if (T.isOSLinux())
+    return T.getArch() != llvm::Triple::hexagon;
+  return T.isOSHurd() || T.isOSManagarm() || T.isWindowsMSVCEnvironment() ||
+         T.isWindowsGNUEnvironment();
 }
 
 bool hasObjCSource(const Action *A) {
@@ -94,6 +110,25 @@ std::string sysrootPath(const ToolChain &TC, Kind K) {
   return std::string(Root);
 }
 
+// How the directories of a target can be called: the triple as clang spells it,
+// like lib/<triple> of the runtimes, or with the usual vendor and without the
+// version of an MSVC environment. Swift says x86_64-unknown-windows-msvc.
+SmallVector<std::string, 2> directoryNames(const llvm::Triple &T) {
+  llvm::Triple Usual(T);
+  if (T.isWindowsMSVCEnvironment()) {
+    Usual.setVendor(llvm::Triple::PC);
+    Usual.setEnvironmentName("msvc");
+  } else if (T.isWindowsGNUEnvironment()) {
+    Usual.setVendorName("w64");
+  } else {
+    Usual.setVendorName("unknown");
+  }
+  SmallVector<std::string, 2> Names{T.str()};
+  if (Usual.str() != T.str())
+    Names.push_back(Usual.str());
+  return Names;
+}
+
 // The selected sysroot, if it is there. LibDir is empty when it has no
 // libobjc for this target (and CRT on MSVC).
 std::optional<Sysroot> find(const ToolChain &TC, const ArgList &Args) {
@@ -105,20 +140,16 @@ std::optional<Sysroot> find(const ToolChain &TC, const ArgList &Args) {
   Sysroot S;
   S.K = *K;
   S.Root = sysrootPath(TC, *K);
-  SmallString<128> Probe(S.Root);
-  llvm::sys::path::append(Probe, "include", "objc", "runtime.h");
-  if (!TC.getVFS().exists(Probe))
+  auto Exists = [&](const Twine &A, const Twine &B, const Twine &C = "") {
+    SmallString<128> P(S.Root);
+    llvm::sys::path::append(P, A, B, C);
+    return TC.getVFS().exists(P);
+  };
+  if (!Exists("include", "objc", "runtime.h"))
     return std::nullopt;
-
-  SmallString<128> Inc(S.Root), L(S.Root);
-  // The triple as clang spells it, like lib/<triple> of the runtimes.
-  llvm::sys::path::append(Inc, "include", T.str());
-  llvm::sys::path::append(L, "lib", T.str());
-  if (!TC.getVFS().exists(Inc))
+  if (!isSupported(T))
     return S;
-  if (T.isWindowsMSVCEnvironment() && usesStaticMSVCRT(Args))
-    llvm::sys::path::append(L, "mt");
-  // The directory counts when it has libobjc, shared or static.
+
   StringRef SharedName, StaticName;
   if (T.isWindowsMSVCEnvironment()) {
     SharedName = "objc.lib";
@@ -130,21 +161,33 @@ std::optional<Sysroot> find(const ToolChain &TC, const ArgList &Args) {
     SharedName = "libobjc.so";
     StaticName = "libobjc.a";
   }
-  auto Has = [&](StringRef N) {
-    SmallString<128> P(L);
-    llvm::sys::path::append(P, N);
-    return TC.getVFS().exists(P);
-  };
-  bool HasShared = Has(SharedName);
-  if (!HasShared && !Has(StaticName))
-    return S;
-  S.ArchInclude = std::string(Inc);
-  S.LibDir = std::string(L);
-  // A sysroot built with only the static libraries is used statically.
-  S.Static = Args.hasArg(options::OPT_static_libobjc) ||
-             (!T.isWindowsMSVCEnvironment() &&
-              Args.hasArgNoClaim(options::OPT_static)) ||
-             !HasShared;
+  bool UsesMT = T.isWindowsMSVCEnvironment() && usesStaticMSVCRT(Args);
+  for (const std::string &Name : directoryNames(T)) {
+    // The headers of GNUstep differ between targets.
+    bool HasInclude = Exists("include", Name);
+    if (!HasInclude && *K == Kind::GNUstep)
+      continue;
+    // The directory counts when it has libobjc, shared or static.
+    SmallString<64> Lib(Name);
+    if (UsesMT)
+      llvm::sys::path::append(Lib, "mt");
+    bool HasShared = Exists("lib", Lib, SharedName);
+    if (!HasShared && !Exists("lib", Lib, StaticName))
+      continue;
+    SmallString<128> Inc(S.Root), L(S.Root);
+    llvm::sys::path::append(Inc, "include", Name);
+    llvm::sys::path::append(L, "lib", Lib);
+    if (HasInclude)
+      S.ArchInclude = std::string(Inc);
+    S.LibDir = std::string(L);
+    // A sysroot built with only the static libraries is used statically.
+    S.Static =
+        Args.hasArg(options::OPT_static_libobjc) ||
+        (!T.isWindowsMSVCEnvironment() &&
+         Args.hasArgNoClaim(options::OPT_static, options::OPT_static_pie)) ||
+        !HasShared;
+    break;
+  }
   return S;
 }
 
@@ -161,19 +204,23 @@ std::optional<Sysroot> findFor(const ToolChain &TC, const ArgList &Args,
 
 // Without the option a missing sysroot is normal, and one without this target
 // is worth a warning. A class library that was asked for has to be there.
+// checkOption() has already reported a value that does not exist.
 void diagnose(const ToolChain &TC, const ArgList &Args) {
   const Driver &D = TC.getDriver();
   std::optional<Kind> K = selectedKind(Args);
   const Arg *A = Args.getLastArg(options::OPT_fobjc_foundation_EQ);
-  if (!K) {
-    if (StringRef(A->getValue()) != "none")
-      D.Diag(diag::err_drv_invalid_value)
-          << A->getAsString(Args) << A->getValue();
+  if (!K)
+    return;
+  if (A && !isSupported(TC.getTriple())) {
+    if (!Args.hasArg(options::OPT_fobjc_link_runtime))
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << A->getAsString(Args) << TC.getTripleString();
     return;
   }
-  if (A && TC.getTriple().isOSDarwin()) {
-    D.Diag(diag::err_drv_unsupported_opt_for_target)
-        << A->getAsString(Args) << TC.getTripleString();
+  if (const Arg *Other = otherRuntimeArg(Args)) {
+    if (A)
+      D.Diag(diag::err_drv_argument_not_allowed_with)
+          << A->getAsString(Args) << Other->getAsString(Args);
     return;
   }
   std::optional<Sysroot> S = find(TC, Args);
@@ -189,6 +236,20 @@ void diagnose(const ToolChain &TC, const ArgList &Args) {
 
 } // namespace
 
+void objcfoundation::checkOption(const ToolChain &TC, const ArgList &Args) {
+  const Arg *A = Args.getLastArgNoClaim(options::OPT_fobjc_foundation_EQ);
+  if (!A || StringRef(A->getValue()) == "none")
+    return;
+  const Driver &D = TC.getDriver();
+  if (!selectedKind(Args))
+    D.Diag(diag::err_drv_invalid_value)
+        << A->getAsString(Args) << A->getValue();
+  else if (Args.hasArgNoClaim(options::OPT_fobjc_link_runtime) &&
+           !isSupported(TC.getTriple()))
+    D.Diag(diag::err_drv_unsupported_opt_for_target)
+        << A->getAsString(Args) << TC.getTripleString();
+}
+
 bool objcfoundation::usedFor(const ToolChain &TC, const ArgList &Args,
                              types::ID Ty) {
   return findFor(TC, Args, Ty).has_value();
@@ -197,7 +258,7 @@ bool objcfoundation::usedFor(const ToolChain &TC, const ArgList &Args,
 void objcfoundation::addPreprocessorArgs(const ToolChain &TC,
                                          const ArgList &Args,
                                          ArgStringList &CC1Args, types::ID Ty) {
-  if (types::isObjC(Ty) && usesGNUstepRuntime(Args))
+  if (types::isObjC(Ty))
     diagnose(TC, Args);
   std::optional<Sysroot> S = findFor(TC, Args, Ty);
   if (!S)
@@ -218,8 +279,10 @@ void objcfoundation::addIncludeArgs(const ToolChain &TC, const ArgList &Args,
     return;
   SmallString<128> Inc(S->Root);
   llvm::sys::path::append(Inc, "include");
-  CC1Args.push_back("-internal-isystem");
-  CC1Args.push_back(Args.MakeArgString(S->ArchInclude));
+  if (!S->ArchInclude.empty()) {
+    CC1Args.push_back("-internal-isystem");
+    CC1Args.push_back(Args.MakeArgString(S->ArchInclude));
+  }
   CC1Args.push_back("-internal-isystem");
   CC1Args.push_back(Args.MakeArgString(Inc));
 }
@@ -289,11 +352,10 @@ bool objcfoundation::addLinkArgs(const ToolChain &TC, const ArgList &Args,
   // A relocatable link leaves runtime references unresolved.
   if ((!HasObjCSource && !Args.hasArg(options::OPT_fobjc_link_runtime)) ||
       Args.hasArg(options::OPT_nostdlib, options::OPT_nodefaultlibs,
-                  options::OPT_r) ||
-      !usesGNUstepRuntime(Args))
+                  options::OPT_r))
     return false;
   // Compiling a source has already diagnosed it.
-  if (!HasObjCSource && !TC.getTriple().isOSDarwin())
+  if (!HasObjCSource)
     diagnose(TC, Args);
   std::optional<Sysroot> S = findForLink(TC, Args);
   if (!S)
@@ -317,6 +379,8 @@ bool objcfoundation::addLinkArgs(const ToolChain &TC, const ArgList &Args,
       CmdArgs.push_back(Args.MakeArgString(Twine("-include:") + Import));
       CmdArgs.push_back(LibFile(Library + ".lib"));
       CmdArgs.push_back(LibFile("objc.lib"));
+      if (!IsGNUstep)
+        CmdArgs.push_back(LibFile("BlocksRuntime.lib"));
       return false;
     }
     if (T.isOSWindows()) {
@@ -324,7 +388,7 @@ bool objcfoundation::addLinkArgs(const ToolChain &TC, const ArgList &Args,
       CmdArgs.push_back(Import);
     }
     // The same goes for ELF programs that are linked with --as-needed.
-    bool Keep = T.isOSBinFormatELF() && !T.isOSSolaris();
+    bool Keep = T.isOSBinFormatELF();
     if (Keep) {
       CmdArgs.push_back("--push-state");
       CmdArgs.push_back("--no-as-needed");
@@ -333,6 +397,10 @@ bool objcfoundation::addLinkArgs(const ToolChain &TC, const ArgList &Args,
     if (Keep)
       CmdArgs.push_back("--pop-state");
     CmdArgs.push_back("-lobjc");
+    // libobjc has the Blocks runtime of GNUstep. The other class library uses
+    // Swift's, so that a program has only one.
+    if (!IsGNUstep)
+      CmdArgs.push_back("-lBlocksRuntime");
     // On MinGW @catch uses the C++ personality and __cxa_* routines.
     return T.isOSWindows();
   }

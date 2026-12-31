@@ -107,3 +107,20 @@ __attribute__((objc_root_class)) @interface A {
   }
 }
 @end
+
+// '@throw;' in the @finally block of a @catch.
+// CHECK-LABEL: define dso_local void @rethrow_in_finally()
+// CHECK: define internal void @__objc_finally{{.*}}(
+// CHECK: call void @objc_exception_rethrow()
+// CHECK-NEXT: unreachable
+void rethrow_in_finally(void) {
+  @try {
+    try_body();
+  } @catch (id e) {
+    @try {
+      try_body();
+    } @finally {
+      @throw;
+    }
+  }
+}

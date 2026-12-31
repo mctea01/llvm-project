@@ -18,13 +18,21 @@
 // All have the same layout:
 //
 //   include/             objc/, Foundation/, Block.h
-//   include/<triple>/    headers of that target; the directory must exist
+//   include/<triple>/    headers of that target; must exist for gnustep
 //   lib/<triple>/        shared and static libraries (MSVC: /MD)
 //   lib/<triple>/mt/     MSVC /MT libraries
 //
 // The libraries are objc and the class library: lib<name>.so and lib<name>.a,
 // on MinGW lib<name>.dll.a and lib<name>.a, on MSVC <name>.lib for the DLL and
-// lib<name>.lib. The class library must define NSLog.
+// lib<name>.lib. The class library must define NSLog. Shared ones of swift come
+// with BlocksRuntime, the Blocks runtime of Swift; libobjc of gnustep has its
+// own.
+//
+// <triple> is the target as clang spells it, or with the usual vendor (pc for
+// MSVC, w64 for MinGW, otherwise unknown) and without a version of MSVC.
+//
+// Supported are the targets with the linker jobs of Gnu.cpp (such as Linux),
+// MinGW.cpp and MSVC.cpp.
 //
 //===----------------------------------------------------------------------===//
 
@@ -48,10 +56,15 @@ enum class Kind { GNUstep, Swift };
 struct Sysroot {
   Kind K = Kind::GNUstep;
   std::string Root;        ///< <prefix>/sysroot/<name>
-  std::string ArchInclude; ///< include/<triple>
+  std::string ArchInclude; ///< include/<triple>, or empty
   std::string LibDir;      ///< lib/<triple>, or lib/<triple>/mt for MSVC /MT
-  bool Static = false; ///< -static-libobjc, -static off MSVC, or no shared lib
+  /// -static-libobjc, -static and -static-pie off MSVC, or no shared libobjc.
+  bool Static = false;
 };
+
+/// Reports a value of -fobjc-foundation= that does not exist, for any input,
+/// and an unsupported target when -fobjc-link-runtime is given.
+void checkOption(const ToolChain &TC, const llvm::opt::ArgList &Args);
 
 /// True when an input of type \p Ty uses a sysroot: Objective-C with the
 /// GNUstep runtime (the default off Darwin, or -fobjc-runtime=gnustep-*).

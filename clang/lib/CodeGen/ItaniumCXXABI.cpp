@@ -5063,6 +5063,12 @@ static void InitCatchParam(CodeGenFunction &CGF,
     // If the catch type is a pointer type, __cxa_begin_catch returns
     // the pointer by value.
     if (CatchType->hasPointerRepresentation()) {
+      // Not for a block, which has the type_info of a fundamental type.
+      if (CatchType.getTypePtr()->isBlockPointerType() &&
+          CGF.getLangOpts().ObjCRuntime.isGNUFamily())
+        AdjustedExn = CGF.Builder.CreateLoad(Address(
+            AdjustedExn, CGF.Int8PtrTy, CGF.getPointerAlign(), KnownNonNull));
+
       llvm::Value *CastExn =
         CGF.Builder.CreateBitCast(AdjustedExn, LLVMCatchTy, "exn.casted");
 
