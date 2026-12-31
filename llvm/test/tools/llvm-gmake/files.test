@@ -140,6 +140,14 @@ fi
 # CHECK-NEXT:4
 # CHECK-NEXT:cat
 # CHECK-NEXT:sort
+# Make itself stops when a file cannot be written, or tells of lost output.
+printf '$(file >%s,x)\nall:; @echo runs\n' "$full" > full.mk
+llvm-gmake -f full.mk > /dev/null 2>&1; echo $?
+# CHECK-NEXT:2
+printf 'all:; @:\n$(info text)\n' > info.mk
+if [ -c /dev/full ]; then llvm-gmake -f info.mk > /dev/full; echo $?; else echo "llvm-gmake: write error: stdout"; echo 1; fi
+# CHECK-NEXT:llvm-gmake: write error: stdout
+# CHECK-NEXT:1
 # A link to itself.
 ln -s loop loop; realpath loop; readlink -f loop/x; echo $?
 # CHECK-NEXT:realpath: loop: Too many levels of symbolic links

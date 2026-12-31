@@ -74,6 +74,10 @@ bool makePipe(FileRef &Read, FileRef &Write);
 long readFD(int FD, char *Buf, size_t N);
 /// A pipe that nobody reads any more gives std::errc::broken_pipe.
 bool writeFD(int FD, StringRef S, std::error_code *EC = nullptr);
+/// Writes to the standard output of make.  What fails is not reported at once,
+/// but by lostOutput(), once.
+void writeOutput(StringRef S);
+std::error_code lostOutput();
 /// Gives back the last N bytes read, if FD is a file.
 void unreadFD(int FD, size_t N);
 FileRef stdFile(int N);
@@ -280,6 +284,7 @@ public:
   int runCommand(const Strings &Args);
 
   const std::string *get(StringRef Name) const;
+  /// Does not change a variable that is read only; see Refused.
   void set(StringRef Name, StringRef Value, int Export = -1);
   std::string path(StringRef P) const { return joinPath(Cwd, P); }
   /// Opens a file; /dev/stdin, /dev/stdout, /dev/stderr and /dev/fd/N are the
@@ -330,6 +335,7 @@ public:
   std::shared_ptr<ShellProcess> Process;
   /// The last command was ended by a signal.
   bool Signaled = false;
+  bool Refused = false;     // set() met a variable that is read only
   bool Interrupted = false; // its trap for an interruption of make has run
   unsigned Ignored = 0;     // the signals with an empty trap
   unsigned Depth = 0;       // of commands in each other

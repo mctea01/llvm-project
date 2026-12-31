@@ -304,12 +304,10 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       break;
     case 'h':
       outs() << Usage;
-      outs().flush();
-      std::_Exit(0);
+      std::_Exit(lostOutput() ? 1 : 0);
     case 'v':
       outs() << "GNU Make 4.4.1 compatible: llvm-gmake (LLVM)\n";
-      outs().flush();
-      std::_Exit(0);
+      std::_Exit(lostOutput() ? 1 : 0);
     }
     return true;
   };
@@ -547,5 +545,11 @@ int main(int Argc, char **Argv) {
   finishBackground();
   if (int N = interruption())
     dieOf(N);
+  if (std::error_code EC = lostOutput()) {
+    // Whoever closed the pipe knows.
+    if (EC != std::errc::broken_pipe)
+      errs() << "llvm-gmake: write error: stdout\n";
+    return RC ? RC : 1;
+  }
   return RC;
 }

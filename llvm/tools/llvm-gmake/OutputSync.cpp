@@ -181,9 +181,12 @@ void OutputBuffer::show(StringRef Before, StringRef After) {
     while ((N = readFD(F->fd(), Buf, sizeof(Buf))) > 0) {
       if (!P) {
         P.emplace();
-        writeFD(1, Before);
+        writeOutput(Before);
       }
-      writeFD(To, StringRef(Buf, N));
+      if (To == 1)
+        writeOutput(StringRef(Buf, N));
+      else
+        writeFD(To, StringRef(Buf, N));
     }
     rewind(F, true);
   };
@@ -191,7 +194,27 @@ void OutputBuffer::show(StringRef Before, StringRef After) {
   if (Err != Out)
     Copy(Err, 2);
   if (P)
-    writeFD(1, After);
+    writeOutput(After);
+}
+
+static std::mutex LostMutex;
+static std::error_code Lost;
+
+void writeOutput(StringRef S) {
+  std::error_code EC;
+  if (writeFD(1, S, &EC))
+    return;
+  std::lock_guard<std::mutex> L(LostMutex);
+  Lost = EC;
+}
+
+std::error_code lostOutput() {
+  outs().flush();
+  std::lock_guard<std::mutex> L(LostMutex);
+  if (outs().has_error())
+    Lost = outs().error();
+  outs().clear_error();
+  return std::exchange(Lost, {});
 }
 
 } // namespace gmake

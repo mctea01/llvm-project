@@ -48,6 +48,33 @@ v='a b=*'; export O=$v; readonly R=$v; f() { local L=$v; echo "$L"; }; echo "$O|
 (set -e; ! { false; echo goes on; } | cat; echo end)
 # CHECK-NEXT:goes on
 # CHECK-NEXT:end
+# What is read only stays as it is, whatever assigns to it.
+readonly K=old
+try() { (eval "$1; echo goes on") 2> /dev/null; echo "$?"; }
+try 'export K=new'; try 'readonly K=new'; try 'K=new true'; try 'for K in new; do :; done'; try 'echo $((K=5))'
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+command export K=new; echo "$? $K"; echo new | { read K; echo "$? $K"; }
+# CHECK-NEXT:run.sh: K: is read only
+# CHECK-NEXT:2 old
+# CHECK-NEXT:run.sh: K: is read only
+# CHECK-NEXT:2 old
+# The traps of a shell end with "exec", unless it fails.
+(trap 'echo trap' EXIT; exec sh -c 'echo program; exit 3'); echo $?
+# CHECK-NEXT:program
+# CHECK-NEXT:3
+(trap 'echo trap' EXIT; exec ./nothing); echo $?
+# CHECK-NEXT:run.sh: ./nothing: not found
+# CHECK-NEXT:trap
+# CHECK-NEXT:127
+(X=1 exec sh -c 'echo "<$X>"')
+# CHECK-NEXT:<1>
+getopts :a: o -a; echo "$o $OPTARG"; OPTIND=1; getopts b o -b; echo "$o <$OPTARG>"
+# CHECK-NEXT:: a
+# CHECK-NEXT:b <>
 set -C; echo 1 > c; echo 2 > c; echo 3 >| c; cat c; set +C
 # CHECK-NEXT:run.sh: cannot create c: File exists
 # CHECK-NEXT:3

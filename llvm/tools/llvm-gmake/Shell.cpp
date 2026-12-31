@@ -272,6 +272,11 @@ const std::string *ShellState::get(StringRef Name) const {
 
 void ShellState::set(StringRef Name, StringRef Value, int Export) {
   ShellVar &V = Vars[Name.str()];
+  if (V.ReadOnly) {
+    err((Arg0 + ": " + Name + ": is read only\n").str());
+    Refused = true;
+    return;
+  }
 #ifdef _WIN32
   V.Value = Name == "PATH" ? unixPathList(Value) : Value.str();
 #else
@@ -396,6 +401,11 @@ public:
   std::vector<std::unique_ptr<BackgroundJob>> Jobs;
   std::vector<llvm::thread> Helpers;
   bool ExpandError = false;
+  bool ByCommand = false; // the next command is an operand of "command"
+  bool NotRun = false;    // external() could not run the program
+
+  /// True once after an assignment to a variable that is read only.
+  bool refused() { return std::exchange(S.Refused, false); }
 
   /// Waits for what writes here-documents.
   void endHelpers() {
@@ -461,7 +471,12 @@ public:
   int external(const Strings &Args);
   int script(const std::string &Path, const Strings &Args, bool Bash,
              const Strings &Options = {});
-  int builtin(const Strings &Args, bool *Handled);
+  int notRun(const std::string &Message, int RC) {
+    NotRun = true;
+    return S.fail(S.Arg0, Message, RC);
+  }
+  /// Mild: an error in a special builtin does not end the shell.
+  int builtin(const Strings &Args, bool *Handled, bool Mild);
   int checkErrExit(int RC) {
     if (RC && S.ErrExit && !NoErrExit && F == None)
       doExit(RC);
@@ -653,6 +668,7 @@ void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
       if (!Use) {
         V = expandOne(W);
         S.set(Name, V);
+        ExpandError |= refused();
       }
       break;
     case '?':
@@ -1251,6 +1267,10 @@ std::string Interp::arithmetic(StringRef Expr) {
     return "0";
   bool Ok;
   long long V = Arith(S, O.Cur.Text).eval(&Ok);
+  if (refused()) {
+    ExpandError = true;
+    return "";
+  }
   if (!Ok) {
     S.err(S.Arg0 + ": arithmetic expression: syntax error: \"" + O.Cur.Text +
           "\"\n");
@@ -1598,7 +1618,7 @@ int Interp::exec(const NodeRef &N) {
   if (F != None)
     return S.Status;
   checkSignals();
-  if (F != None)
+  if (F != None || S.NoExec)
     return S.Status;
   SaveAndRestore<unsigned> Level(S.Depth, S.Depth + 1);
   if (S.Depth > 8000) {
@@ -1726,6 +1746,10 @@ int Interp::exec(const NodeRef &N) {
     ++Loops;
     for (const std::string &V : Items) {
       S.set(N->Name, V);
+      if (refused()) {
+        doExit(RC = 2);
+        break;
+      }
       RC = exec(N->Kids[0]);
       if (LoopFlow())
         break;
@@ -1790,13 +1814,11 @@ int Interp::simple(const Node &N) {
   if (Args.empty()) {
     for (const auto &A : N.Assigns) {
       std::string V = expandOne(A.second.Raw, true);
-      auto It = S.Vars.find(A.first);
-      if (It != S.Vars.end() && It->second.ReadOnly) {
-        S.err(S.Arg0 + ": " + A.first + ": is read only\n");
+      S.set(A.first, V);
+      if (refused()) {
         doExit(2);
         break;
       }
-      S.set(A.first, V);
       if (S.XTrace)
         S.err("+ " + A.first + "=" + V + "\n");
     }
@@ -1821,12 +1843,17 @@ int Interp::simple(const Node &N) {
                                   : std::optional<ShellVar>(It->second)});
       S.set(A.first, V, 1);
     } else {
-      S.set(A.first, V);
+      S.set(A.first, V, Args[0] == "exec" ? 1 : -1);
     }
   }
+  bool Run = !refused();
   if (S.XTrace)
     S.err("+ " + llvm::join(Args, " ") + "\n");
-  int RC = command(Args);
+  int RC = 2;
+  if (Run)
+    RC = command(Args);
+  else
+    doExit(2);
   for (auto &P : llvm::reverse(Old)) {
     if (P.second)
       S.Vars[P.first] = *P.second;
@@ -1881,7 +1908,13 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
   // $! must not wait for the end of it.
   if (!S.Process->Pid && (isBuiltin(Args[0]) || findApplet(Args[0])))
     ShellProcess::identify(S.Process);
-  int RC = builtin(Args, &Handled);
+  bool Mild = std::exchange(ByCommand, false);
+  int RC = builtin(Args, &Handled, Mild);
+  if (refused()) {
+    RC = 2;
+    if (!Mild && is_contained({"export", "readonly", "local"}, Args[0]))
+      doExit(RC);
+  }
   if (!Handled) {
     Applet A = findApplet(Args[0]);
     if (!A)
@@ -1922,7 +1955,7 @@ int Interp::script(const std::string &Path, const Strings &Args, bool Bash,
                    const Strings &Options) {
   ErrorOr<std::string> Buf = readText(Path);
   if (!Buf)
-    return S.fail(S.Arg0, Args[0] + ": " + Buf.getError().message(), 126);
+    return notRun(Args[0] + ": " + Buf.getError().message(), 126);
   ShellState Sub;
   Sub.FDs = S.FDs;
   Sub.Cwd = S.Cwd;
@@ -1963,8 +1996,8 @@ int Interp::external(const Strings &Args) {
       }
     bool Slash = StringRef(Args[0]).contains('/');
     if (Slash && sys::fs::exists(S.path(Args[0])))
-      return S.fail(S.Arg0, Args[0] + ": Permission denied", 126);
-    return S.fail(S.Arg0, Args[0] + ": not found", 127);
+      return notRun(Args[0] + ": Permission denied", 126);
+    return notRun(Args[0] + ": not found", 127);
   }
   // Shell scripts run in this process; other "#!" scripts need their
   // interpreter named on Windows.
@@ -1996,8 +2029,7 @@ int Interp::external(const Strings &Args) {
 #ifdef _WIN32
         std::string IP = findProgram(Name, Path ? *Path : "", S.Cwd);
         if (IP.empty())
-          return S.fail(S.Arg0, Args[0] + ": " + Name.str() + ": not found",
-                        127);
+          return notRun(Args[0] + ": " + Name.str() + ": not found", 127);
         Full[0] = P;
         for (size_t J = W.size(); J-- > I + 1;)
           Full.insert(Full.begin(), W[J].str());
@@ -2028,7 +2060,7 @@ int Interp::external(const Strings &Args) {
   int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err, S.Umask,
                       &S.FDs, S.Process, &S.Signaled, S.Ignored);
   if (RC < 0)
-    return S.fail(S.Arg0, Args[0] + ": " + Err, 126);
+    return notRun(Args[0] + ": " + Err, 126);
   return RC;
 }
 
@@ -2044,7 +2076,7 @@ static std::string quoteValue(StringRef V) {
   return R + "'";
 }
 
-int Interp::builtin(const Strings &Args, bool *Handled) {
+int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
   *Handled = true;
   StringRef C = Args[0];
   size_t N = Args.size();
@@ -2191,7 +2223,8 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     ErrorOr<std::string> Buf = readText(P);
     if (!Buf) {
       S.fail(S.Arg0, ".: cannot open " + Args[1], 2);
-      doExit(2);
+      if (!Mild)
+        doExit(2);
       return 2;
     }
     int RC = runText(*Buf);
@@ -2205,7 +2238,17 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     if (N == 1)
       return 0;
     Strings A(Args.begin() + 1, Args.end());
+    // The program takes the place of the shell and of its traps, unless it
+    // cannot be run.
+    std::map<int, std::string> Old = Traps;
+    for (const auto &T : Old)
+      if (!T.second.empty())
+        setTrap(T.first, nullptr);
+    NotRun = false;
     int RC = command(A, true);
+    if (NotRun)
+      for (const auto &T : Old)
+        setTrap(T.first, &T.second);
     doExit(RC);
     return RC;
   }
@@ -2219,6 +2262,7 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     }
     if (I >= N)
       return 0;
+    ByCommand = !V;
     if (!V)
       return command(Strings(Args.begin() + I, Args.end()), true);
     bool H = S.Functions.count(Args[I]) || findApplet(Args[I]) ||
@@ -2276,6 +2320,8 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
                       2);
       if (StringRef(Args[I]).contains('=')) {
         S.set(Name, Value);
+        if (S.Refused)
+          return 2;
       } else if (!S.Vars.count(Name.str())) {
         S.Vars[Name.str()].Set = false;
       }
@@ -2316,7 +2362,8 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
         S.Functions.erase(Args[I]);
       else if (auto It = S.Vars.find(Args[I]);
                It != S.Vars.end() && It->second.ReadOnly) {
-        doExit(2);
+        if (!Mild)
+          doExit(2);
         return S.fail(S.Arg0, "unset: " + Args[I] + ": is read only", 2);
       } else {
         S.Vars.erase(Args[I]);
@@ -2334,7 +2381,7 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
   if (C == "set") {
     auto Bad = [&](StringRef A) {
       int RC = Unsupported(A);
-      if (!S.Bash) // POSIX: an error in this one ends the shell
+      if (!S.Bash && !Mild) // POSIX: an error in this one ends the shell
         doExit(RC);
       return RC;
     };
@@ -2457,6 +2504,7 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
       S.Vars.erase("_OPTOFF");
       return 1;
     }
+    S.Vars.erase("OPTARG");
     const std::string &W = A[Ind - 1];
     char O = W[Off++];
     size_t P = Opts.find(O);
@@ -2476,7 +2524,9 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
         S.set("OPTARG", A[Ind++]);
       } else {
         S.set(Args[2], Silent ? ":" : "?");
-        if (!Silent)
+        if (Silent)
+          S.set("OPTARG", std::string(1, O));
+        else
           S.err(S.Arg0 + ": No arg for -" + std::string(1, O) + " option\n");
         S.set("OPTIND", std::to_string(Ind + 1));
         S.Vars.erase("_OPTOFF");

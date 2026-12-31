@@ -1541,8 +1541,12 @@ bool Make::synced(const Job &J, const CommandLine &C) const {
 void Make::echo(const Job &J, const CommandLine &C) {
   if ((Opts.Touch || Opts.Question) && !C.Always)
     return;
-  if (Opts.DryRun || !C.Silent || Opts.debug('p'))
-    writeFD(synced(J, C) ? J.Output->out()->fd() : 1, C.Text + "\n");
+  if (Opts.DryRun || !C.Silent || Opts.debug('p')) {
+    if (synced(J, C))
+      writeFD(J.Output->out()->fd(), C.Text + "\n");
+    else
+      writeOutput(C.Text + "\n");
+  }
 }
 
 static std::string signalText(int N) {

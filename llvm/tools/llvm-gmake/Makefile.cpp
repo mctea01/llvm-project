@@ -691,6 +691,11 @@ std::string Make::function(StringRef F, StringRef Raw) {
       bool App = N.consume_front(">>");
       bool Wr = App || N.consume_front(">");
       std::string Err;
+      if (!Wr && !N.consume_front("<"))
+        fatal("file: invalid file operation: " + N);
+      N = N.trim();
+      if (N.empty())
+        fatal("file: missing filename");
       if (Wr) {
         FileRef Fl = openFile(joinPath(Cwd, N.trim()),
                               App ? OpenMode::Append : OpenMode::Write, &Err);
@@ -700,12 +705,15 @@ std::string Make::function(StringRef F, StringRef Raw) {
           std::string T = Expand(A[1]);
           if (T.empty() || T.back() != '\n')
             T += '\n';
-          writeFD(Fl->fd(), T);
+          std::error_code EC;
+          if (!writeFD(Fl->fd(), T, &EC))
+            fatal("write: " + N.trim() + ": " + EC.message());
         }
         return "";
       }
-      N.consume_front("<");
       ErrorOr<std::string> Buf = readText(joinPath(Cwd, N.trim()));
+      if (!Buf && Buf.getError() != std::errc::no_such_file_or_directory)
+        fatal("read: " + N.trim() + ": " + Buf.getError().message());
       if (!Buf)
         return "";
       StringRef T = *Buf;
