@@ -8,6 +8,7 @@
 
 #include "MSVC.h"
 #include "Darwin.h"
+#include "ObjCFoundation.h"
 #include "clang/Config/config.h"
 #include "clang/Driver/CommonArgs.h"
 #include "clang/Driver/Compilation.h"
@@ -592,6 +593,14 @@ void visualstudio::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     A.renderAsInput(Args, CmdArgs);
   }
   size_t InputsEnd = CmdArgs.size();
+
+  // Objective-C: libobjc and the class library of the sysroot. The
+  // static libraries carry their CRT and system libraries as /DEFAULTLIB.
+  tools::objcfoundation::addLibraryPathArgs(
+      TC, Args, CmdArgs, tools::objcfoundation::LinkStyle::MSVC);
+  tools::objcfoundation::addLinkArgs(TC, Args, Inputs, CmdArgs,
+                                     tools::objcfoundation::LinkStyle::MSVC,
+                                     InputsBegin, &InputsEnd);
 
   TC.addOffloadRTLibs(C.getActiveOffloadKinds(), Args, CmdArgs);
 

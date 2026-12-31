@@ -1638,11 +1638,13 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
           GetClassVar(clsAlias.first) }, sectionName<ClassAliasSection>());
     // On ELF platforms, add a null value for each special section so that we
     // can always guarantee that the _start and _stop symbols will exist and be
-    // meaningful.  This is not required on COFF platforms, where our start and
-    // stop symbols will create the section.
+    // meaningful.  On COFF platforms our start and stop symbols create the
+    // sections, but they are empty, and all the sections end up in one output
+    // section: one non-empty entry, the selector, keeps the linker from
+    // discarding it in a program that has no other entries.
+    createNullGlobal(".objc_null_selector", {NULLPtr, NULLPtr},
+                     sectionName<SelectorSection>());
     if (!CGM.getTriple().isOSBinFormatCOFF()) {
-      createNullGlobal(".objc_null_selector", {NULLPtr, NULLPtr},
-          sectionName<SelectorSection>());
       if (Categories.empty())
         createNullGlobal(".objc_null_category", {NULLPtr, NULLPtr,
                       NULLPtr, NULLPtr, NULLPtr, NULLPtr, NULLPtr},
@@ -1663,12 +1665,12 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
       if (ClassAliases.empty())
         createNullGlobal(".objc_null_class_alias", { NULLPtr, NULLPtr },
             sectionName<ClassAliasSection>());
-      if (ConstantStrings.empty()) {
-        auto i32Zero = llvm::ConstantInt::get(Int32Ty, 0);
-        createNullGlobal(".objc_null_constant_string", { NULLPtr, i32Zero,
-            i32Zero, i32Zero, i32Zero, NULLPtr },
-            sectionName<ConstantStringSection>());
-      }
+      // Always: the optimizers can delete every constant string of the file,
+      // which leaves no section for the _start and _stop symbols.
+      auto *i32Zero = llvm::ConstantInt::get(Int32Ty, 0);
+      createNullGlobal(".objc_null_constant_string",
+                       {NULLPtr, i32Zero, i32Zero, i32Zero, i32Zero, NULLPtr},
+                       sectionName<ConstantStringSection>());
     }
     ConstantStrings.clear();
     Categories.clear();
@@ -1885,8 +1887,9 @@ class CGObjCGNUstep2 : public CGObjCGNUstep {
         ivarBuilder.add(MakeConstantString(TypeStr));
         // int *offset;
         uint64_t BaseOffset = ComputeIvarBaseOffset(CGM, OID, IVD);
-        uint64_t Offset = BaseOffset - superInstanceSize;
-        llvm::Constant *OffsetValue = llvm::ConstantInt::get(IntTy, Offset);
+        int64_t Offset = static_cast<int64_t>(BaseOffset) - superInstanceSize;
+        llvm::Constant *OffsetValue =
+            llvm::ConstantInt::getSigned(IntTy, Offset);
         std::string OffsetName = GetIVarOffsetVariableName(classDecl, IVD);
         llvm::GlobalVariable *OffsetVar = TheModule.getGlobalVariable(OffsetName);
         if (OffsetVar)
@@ -3804,11 +3807,11 @@ void CGObjCGNU::GenerateClass(const ObjCImplementationDecl *OID) {
             Context.getTypeSize(IVD->getType())));
       // Get the offset
       uint64_t BaseOffset = ComputeIvarBaseOffset(CGM, OID, IVD);
-      uint64_t Offset = BaseOffset;
+      int64_t Offset = static_cast<int64_t>(BaseOffset);
       if (CGM.getLangOpts().ObjCRuntime.isNonFragile()) {
-        Offset = BaseOffset - superInstanceSize;
+        Offset = static_cast<int64_t>(BaseOffset) - superInstanceSize;
       }
-      llvm::Constant *OffsetValue = llvm::ConstantInt::get(IntTy, Offset);
+      llvm::Constant *OffsetValue = llvm::ConstantInt::getSigned(IntTy, Offset);
       // Create the direct offset value
       std::string OffsetName = "__objc_ivar_offset_value_" + ClassName +"." +
           IVD->getNameAsString();

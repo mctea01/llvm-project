@@ -751,6 +751,12 @@ def warn_drv_portable_msvc_sysroot_incomplete : Warning<
   "and Windows SDK; populate it with 'xwin splat --use-winsysroot-style "
   "--output %0'">,
   InGroup<DiagGroup<"portable-msvc-sysroot">>;
+def err_drv_objc_foundation_not_found : Error<
+  "no Objective-C class library for '%0' and target '%1' in '%2'">;
+def warn_drv_gnustep_sysroot_no_target : Warning<
+  "GNUstep sysroot '%0' has no headers or libraries for target '%1'; "
+  "it is not used">,
+  InGroup<DiagGroup<"gnustep-sysroot">>;
 
 def warn_drv_fuse_ld_path : Warning<
   "'-fuse-ld=' taking a path is deprecated; use '--ld-path=' instead">,
