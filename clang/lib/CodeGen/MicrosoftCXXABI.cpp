@@ -953,8 +953,22 @@ void MicrosoftCXXABI::emitBeginCatch(CodeGenFunction &CGF,
   }
 
   CodeGenFunction::AutoVarEmission var = CGF.EmitAutoVarAlloca(*CatchParam);
-  CPI->setArgOperand(2, var.getObjectAddress(CGF).emitRawPointer(CGF));
+  Address ParamAddr = var.getObjectAddress(CGF);
+  // The runtime copies an Objective-C object pointer bit by bit.  A variable
+  // that owns the object or refers to it weakly needs more than that.
+  Qualifiers::ObjCLifetime Lifetime = CatchParam->getType().getObjCLifetime();
+  Address CaughtAddr = ParamAddr;
+  if (Lifetime == Qualifiers::OCL_Weak)
+    CaughtAddr = CGF.CreateTempAlloca(ParamAddr.getElementType(),
+                                      ParamAddr.getAlignment(), "exn.object");
+  CPI->setArgOperand(2, CaughtAddr.emitRawPointer(CGF));
   CGF.EHStack.pushCleanup<CatchRetScope>(NormalCleanup, CPI);
+  if (Lifetime == Qualifiers::OCL_Strong)
+    CGF.Builder.CreateStore(
+        CGF.EmitARCRetainNonBlock(CGF.Builder.CreateLoad(CaughtAddr)),
+        ParamAddr);
+  else if (Lifetime == Qualifiers::OCL_Weak)
+    CGF.EmitARCInitWeak(ParamAddr, CGF.Builder.CreateLoad(CaughtAddr));
   CGF.EmitAutoVarCleanups(var);
 }
 

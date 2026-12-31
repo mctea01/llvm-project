@@ -692,9 +692,11 @@ bool ObjCARCOpt::OptimizeInlinedAutoreleaseRVCall(
   // AutoreleaseRV and RetainRV cancel out, replace UnsafeClaimRV with Release.
   assert(Class == ARCInstKind::UnsafeClaimRV);
   Value *CallArg = cast<CallInst>(Inst)->getArgOperand(0);
+  SmallVector<OperandBundleDef, 1> OpBundles;
+  addOpBundleForFunclet(Inst->getParent(), OpBundles);
   CallInst *Release =
-      CallInst::Create(EP.get(ARCRuntimeEntryPointKind::Release), CallArg, "",
-                       Inst->getIterator());
+      CallInst::Create(EP.get(ARCRuntimeEntryPointKind::Release), CallArg,
+                       OpBundles, "", Inst->getIterator());
   assert(IsAlwaysTail(ARCInstKind::UnsafeClaimRV) &&
          "Expected UnsafeClaimRV to be safe to tail call");
   Release->setTailCall();
@@ -990,8 +992,10 @@ void ObjCARCOpt::OptimizeIndividualCallImpl(Function &F, Instruction *Inst,
       LLVMContext &C = Inst->getContext();
 
       Function *Decl = EP.get(ARCRuntimeEntryPointKind::Release);
-      CallInst *NewCall = CallInst::Create(Decl, Call->getArgOperand(0), "",
-                                           Call->getIterator());
+      SmallVector<OperandBundleDef, 1> OpBundles;
+      addOpBundleForFunclet(Call->getParent(), OpBundles);
+      CallInst *NewCall = CallInst::Create(Decl, Call->getArgOperand(0),
+                                           OpBundles, "", Call->getIterator());
       NewCall->setMetadata(MDKindCache.get(ARCMDKindID::ImpreciseRelease),
                            MDNode::get(C, {}));
 
@@ -2118,8 +2122,10 @@ void ObjCARCOpt::OptimizeWeakCalls(Function &F) {
           // If the load has a builtin retain, insert a plain retain for it.
           if (Class == ARCInstKind::LoadWeakRetained) {
             Function *Decl = EP.get(ARCRuntimeEntryPointKind::Retain);
-            CallInst *CI =
-                CallInst::Create(Decl, EarlierCall, "", Call->getIterator());
+            SmallVector<OperandBundleDef, 1> OpBundles;
+            addOpBundleForFunclet(Call->getParent(), OpBundles);
+            CallInst *CI = CallInst::Create(Decl, EarlierCall, OpBundles, "",
+                                            Call->getIterator());
             CI->setTailCall();
           }
           // Zap the fully redundant load.
@@ -2148,8 +2154,10 @@ void ObjCARCOpt::OptimizeWeakCalls(Function &F) {
           // If the load has a builtin retain, insert a plain retain for it.
           if (Class == ARCInstKind::LoadWeakRetained) {
             Function *Decl = EP.get(ARCRuntimeEntryPointKind::Retain);
-            CallInst *CI =
-                CallInst::Create(Decl, EarlierCall, "", Call->getIterator());
+            SmallVector<OperandBundleDef, 1> OpBundles;
+            addOpBundleForFunclet(Call->getParent(), OpBundles);
+            CallInst *CI = CallInst::Create(Decl, EarlierCall, OpBundles, "",
+                                            Call->getIterator());
             CI->setTailCall();
           }
           // Zap the fully redundant load.

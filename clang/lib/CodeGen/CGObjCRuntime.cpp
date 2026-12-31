@@ -135,6 +135,24 @@ namespace {
         CGF.EmitNounwindRuntimeCall(Fn);
     }
   };
+
+  /// Calls the function with the body of an '@finally'.
+  struct CallFinally final : EHScopeStack::Cleanup {
+    CallFinally(llvm::FunctionCallee Fn, llvm::Value *Context)
+        : Fn(Fn), Context(Context) {}
+    llvm::FunctionCallee Fn;
+    llvm::Value *Context;
+
+    void Emit(CodeGenFunction &CGF, Flags flags) override {
+      CGF.EmitRuntimeCallOrInvoke(Fn, Context);
+    }
+  };
+
+  struct CapturedFinallyInfo final : CodeGenFunction::CGCapturedStmtInfo {
+    explicit CapturedFinallyInfo(const CapturedStmt &S)
+        : CGCapturedStmtInfo(S, CR_ObjCAtFinally) {}
+    StringRef getHelperName() const override { return "__objc_finally"; }
+  };
 }
 
 void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
@@ -155,20 +173,32 @@ void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
       FinallyInfo.enter(CGF, Finally->getFinallyBody(),
                         beginCatchFn, endCatchFn, exceptionRethrowFn);
 
-  // With funclets the finally block is outlined and called by a cleanup.  The
-  // cleanup is pushed before the catch scope, so that it also covers the
-  // handlers and popCatchScope() below finds the catch scope on top.
-  if (useFunclets)
-    if (const ObjCAtFinallyStmt *Finally = S.getFinallyStmt()) {
-      CodeGenFunction HelperCGF(CGM, /*suppressNewContext=*/true);
-      if (!CGF.CurSEHParent)
-        CGF.CurSEHParent = cast<NamedDecl>(CGF.CurFuncDecl);
-      const Stmt *FinallyBlock = Finally->getFinallyBody();
-      HelperCGF.startOutlinedSEHHelper(CGF, /*isFilter*/ false, FinallyBlock);
-      HelperCGF.EmitStmt(FinallyBlock);
-      HelperCGF.FinishFunction(FinallyBlock->getEndLoc());
-      CGF.pushSEHCleanup(NormalAndEHCleanup, HelperCGF.CurFn);
-    }
+  // With funclets the finally block is a function, for which Sema has captured
+  // the variables.  A cleanup calls it on the normal paths, and for exceptions
+  // a catch-all, which then rethrows: unlike a cleanup, that may throw another
+  // exception.  Both are pushed before the catch scope, so that they also cover
+  // the handlers.
+  llvm::FunctionCallee FinallyFn;
+  llvm::Value *FinallyContext = nullptr;
+  llvm::BasicBlock *FinallyCatchAll = nullptr;
+  if (useFunclets && S.getFinallyStmt()) {
+    const auto *Body =
+        dyn_cast<CapturedStmt>(S.getFinallyStmt()->getFinallyBody());
+    if (!Body)
+      return CGM.ErrorUnsupported(&S, "@finally");
+    FinallyContext =
+        CGF.GenerateCapturedStmtArgument(*Body).emitRawPointer(CGF);
+    CodeGenFunction FinallyCGF(CGM, /*suppressNewContext=*/true);
+    CapturedFinallyInfo Info(*Body);
+    CodeGenFunction::CGCapturedStmtRAII InfoRAII(FinallyCGF, &Info);
+    FinallyFn = FinallyCGF.GenerateCapturedStmtFunction(*Body);
+    CGF.EHStack.pushCleanup<CallFinally>(NormalCleanup, FinallyFn,
+                                         FinallyContext);
+
+    FinallyCatchAll = CGF.createBasicBlock("finally.catchall");
+    CGF.EHStack.pushCatch(1)->setHandler(0, getCatchAllTypeInfo(),
+                                         FinallyCatchAll);
+  }
 
   SmallVector<CatchHandler, 8> Handlers;
 
@@ -270,10 +300,29 @@ void CGObjCRuntime::EmitTryCatchStmt(CodeGenFunction &CGF,
 
   // Pop out of the finally.
   if (S.getFinallyStmt()) {
-    if (useFunclets)
+    if (useFunclets) {
+      CGF.popCatchScope();
+      if (FinallyCatchAll->use_empty()) {
+        delete FinallyCatchAll;
+      } else {
+        SavedIP = CGF.Builder.saveAndClearIP();
+        CGF.EmitBlock(FinallyCatchAll);
+        SaveAndRestore RestorePad(CGF.CurrentFuncletPad);
+        CGF.CurrentFuncletPad =
+            cast<llvm::CatchPadInst>(FinallyCatchAll->getFirstNonPHIIt());
+        CGF.EmitRuntimeCallOrInvoke(FinallyFn, FinallyContext);
+        SmallVector<llvm::Value *, 1> Args;
+        for (llvm::Type *T : exceptionRethrowFn.getFunctionType()->params())
+          Args.push_back(llvm::Constant::getNullValue(T));
+        CGF.EmitRuntimeCallOrInvoke(exceptionRethrowFn, Args)
+            ->setDoesNotReturn();
+        CGF.Builder.CreateUnreachable();
+        CGF.Builder.restoreIP(SavedIP);
+      }
       CGF.PopCleanupBlock();
-    else
+    } else {
       FinallyInfo.exit(CGF);
+    }
   }
 
   if (Cont.isValid())

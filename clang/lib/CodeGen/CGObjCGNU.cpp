@@ -171,6 +171,9 @@ protected:
   bool usesSEHExceptions;
   /// Does the current target uses C++-based exceptions?
   bool usesCxxExceptions;
+  /// Flag indicating that handlers begin and end with the C++ runtime's
+  /// functions, so that '@throw;' has to rethrow what that runtime has caught.
+  bool rethrowsCaughtCxxException = false;
 
   /// Helper to check if we are targeting a specific runtime version or later.
   bool isRuntime(ObjCRuntime::Kind kind, unsigned major, unsigned minor=0) {
@@ -859,9 +862,11 @@ class CGObjCGNUstep : public CGObjCGNU {
         EnterCatchFn.init(&CGM, "__cxa_begin_catch", PtrTy, PtrTy);
         // void __cxa_end_catch(void)
         ExitCatchFn.init(&CGM, "__cxa_end_catch", VoidTy);
-        // void _Unwind_Resume_or_Rethrow(void*)
-        ExceptionReThrowFn.init(&CGM, "_Unwind_Resume_or_Rethrow", VoidTy,
-                                PtrTy);
+        // void __cxa_rethrow(void)
+        // This also marks the exception as rethrown, so that the call of
+        // __cxa_end_catch on the way out doesn't destroy it.
+        ExceptionReThrowFn.init(&CGM, "__cxa_rethrow", VoidTy);
+        rethrowsCaughtCxxException = true;
       } else if (R.getVersion() >= VersionTuple(1, 7)) {
         // id objc_begin_catch(void *e)
         EnterCatchFn.init(&CGM, "objc_begin_catch", IdTy, PtrTy);
@@ -4333,7 +4338,11 @@ void CGObjCGNU::EmitThrowStmt(CodeGenFunction &CGF,
     ExceptionAsObject = CGF.ObjCEHValueStack.back();
     isRethrow = true;
   }
-  if (isRethrow && (usesSEHExceptions || usesCxxExceptions)) {
+  if (isRethrow &&
+      (usesSEHExceptions || usesCxxExceptions || rethrowsCaughtCxxException)) {
+    // In Objective-C++, ExceptionAsObject may be the address of a C++ object
+    // that '@catch (...)' has caught.
+    //
     // For SEH, ExceptionAsObject may be undef, because the catch handler is
     // not passed it for catchalls and so it is not visible to the catch
     // funclet.  The real thrown object will still be live on the stack at this

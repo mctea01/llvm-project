@@ -655,9 +655,15 @@ void CodeGenFunction::EnterCXXTryStmt(const CXXTryStmt &S, bool IsFnTryBlock) {
           C->getCaughtType().getNonReferenceType(), CaughtTypeQuals);
 
       CatchTypeInfo TypeInfo{nullptr, 0};
-      if (CaughtType->isObjCObjectPointerType())
+      if (CaughtType->isObjCObjectPointerType()) {
         TypeInfo.RTTI = CGM.getObjCRuntime().GetEHType(CaughtType);
-      else
+        // The Microsoft runtime has to know when a handler wants a reference.
+        if (CGM.getTarget().getCXXABI().isMicrosoft())
+          TypeInfo.Flags =
+              CGM.getCXXABI()
+                  .getAddrOfCXXCatchHandlerType(CaughtType, C->getCaughtType())
+                  .Flags;
+      } else
         TypeInfo = CGM.getCXXABI().getAddrOfCXXCatchHandlerType(
             CaughtType, C->getCaughtType());
       CatchScope->setHandler(I, TypeInfo, Handler);

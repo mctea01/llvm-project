@@ -5038,6 +5038,15 @@ static void InitCatchParam(CodeGenFunction &CGF,
         // Bind the reference to the temporary.
         AdjustedExn = ExnPtrTmp.emitRawPointer(CGF);
       }
+
+      // An Objective-C object pointer is also returned by value.  Bind the
+      // reference to a temporary, for the reasons above.
+    } else if (CaughtType->isObjCObjectPointerType() &&
+               CGF.getLangOpts().ObjCRuntime.isGNUFamily()) {
+      Address ExnPtrTmp = CGF.CreateTempAlloca(
+          CGF.Int8PtrTy, CGF.getPointerAlign(), "exn.byref.tmp");
+      CGF.Builder.CreateStore(AdjustedExn, ExnPtrTmp);
+      AdjustedExn = ExnPtrTmp.emitRawPointer(CGF);
     }
 
     llvm::Value *ExnCast =
