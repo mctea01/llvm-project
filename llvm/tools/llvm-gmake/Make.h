@@ -80,7 +80,10 @@ struct Variable {
   int Export = -1; // -1: by the default rule
 };
 
-using VarSet = llvm::StringMap<Variable>;
+struct VarSet : llvm::StringMap<Variable> {
+  bool IsCall = false; // only $(0), $(1) ... of $(call)
+  size_t Outside = 0;  // for those: the scopes around, without other calls
+};
 
 struct Location {
   std::string File;
@@ -241,6 +244,7 @@ private:
   Strings CallArgs;
   std::string Expand(StringRef S);
   std::string lookup(StringRef Name);
+  Variable *scoped(llvm::StringRef Name, size_t &I);
   Variable *find(StringRef Name);
   std::string valueOf(StringRef Name, Variable &V, size_t Scope);
   std::string reference(StringRef Body);

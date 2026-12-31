@@ -732,6 +732,10 @@ int doDate(ShellState &S, const Strings &Args) {
     Format = "%a, %d %b %Y %H:%M:%S %z";
   if (O.has('I') || O.has('\1')) {
     StringRef V = O.value(O.has('I') ? 'I' : '\1');
+    // The name may be shortened, as in "-Is".
+    for (StringRef Name : {"date", "hours", "minutes", "seconds", "ns"})
+      if (!V.empty() && Name.starts_with(V))
+        V = Name;
     std::string Sep = O.has('I') ? "T" : " ", Zone = "%:z";
     if (V == "date" || (V.empty() && O.has('I')))
       Format = "%Y-%m-%d";

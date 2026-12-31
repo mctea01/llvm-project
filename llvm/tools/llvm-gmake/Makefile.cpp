@@ -240,13 +240,27 @@ void Make::stop() {
 // Variables
 //===----------------------------------------------------------------------===//
 
-Variable *Make::find(StringRef Name) {
-  for (VarSet *S : llvm::reverse(Scopes)) {
-    auto It = S->find(Name);
-    if (It != S->end())
+/// Name in the innermost of the first I scopes that has it; I is then the
+/// number of the scopes around that one.
+Variable *Make::scoped(StringRef Name, size_t &I) {
+  const bool Argument = !Name.empty() && isDigit(Name[0]);
+  while (I > 0) {
+    VarSet &S = *Scopes[--I];
+    if (S.IsCall && !Argument) {
+      I = S.Outside; // a function that calls itself makes thousands of these
+      continue;
+    }
+    auto It = S.find(Name);
+    if (It != S.end())
       return &It->second;
   }
-  return global(Name);
+  return nullptr;
+}
+
+Variable *Make::find(StringRef Name) {
+  size_t I = Scopes.size();
+  Variable *V = scoped(Name, I);
+  return V ? V : global(Name);
 }
 
 Variable *Make::global(StringRef Name) {
@@ -265,12 +279,7 @@ std::string Make::valueOf(StringRef Name, Variable &V, size_t Scope) {
   if (V.Append) {
     // The value outside comes first.
     size_t I = Scope;
-    Variable *O = nullptr;
-    while (I > 0 && !O) {
-      auto It = Scopes[--I]->find(Name);
-      if (It != Scopes[I]->end())
-        O = &It->second;
-    }
+    Variable *O = scoped(Name, I);
     if (!O)
       O = global(Name);
     // Without "override" this adds nothing to what wins over makefiles.
@@ -288,14 +297,8 @@ std::string Make::valueOf(StringRef Name, Variable &V, size_t Scope) {
 
 std::string Make::lookup(StringRef Name) {
   size_t Scope = Scopes.size();
-  Variable *V = nullptr;
-  while (Scope > 0 && !V) {
-    auto It = Scopes[--Scope]->find(Name);
-    if (It != Scopes[Scope]->end())
-      V = &It->second;
-  }
+  Variable *V = scoped(Name, Scope);
   if (!V) {
-    Scope = 0;
     V = global(Name);
     if (!V) {
       if (Name == "MAKEFLAGS")
@@ -589,6 +592,10 @@ std::string Make::function(StringRef F, StringRef Raw) {
     }
     std::string Body = V->Value;
     bool Rec = V->Recursive;
+    S.IsCall = true;
+    S.Outside = !Scopes.empty() && Scopes.back()->IsCall
+                    ? Scopes.back()->Outside
+                    : Scopes.size();
     Scopes.push_back(&S);
     // A function may call itself.
     bool Was = Expanding.erase(Name);

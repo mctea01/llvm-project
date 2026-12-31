@@ -53,10 +53,11 @@ printf '%s-%d\n' '5s%n' 010; printf 'a\001b' | tr -d '[:cntrl:]'; echo; echo 'a-
 # CHECK-NEXT:5s%n-8
 # CHECK-NEXT:ab
 # CHECK-NEXT:123
-date -u -d @0 +%FT%TZ; date -u --date='2024-02-28 +2 days' +%F; date -u -R -d @86400
+date -u -d @0 +%FT%TZ; date -u --date='2024-02-28 +2 days' +%F; date -u -R -d @86400; date -u -Is -d @0
 # CHECK-NEXT:1970-01-01T00:00:00Z
 # CHECK-NEXT:2024-03-01
 # CHECK-NEXT:Fri, 02 Jan 1970 00:00:00 +0000
+# CHECK-NEXT:1970-01-01T00:00:00+00:00
 # No option is ignored.
 for c in 'sed --nosuch p' 'grep -P a' 'sort --nosuch' 'head --nosuch' 'cat --nosuch' 'cp --nosuch a b' \
          'ls --nosuch' 'date --nosuch' 'awk --nosuch 1' 'find . -nosuch' 'xargs --nosuch'; do
