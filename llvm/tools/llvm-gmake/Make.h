@@ -311,6 +311,9 @@ private:
        IgnoreAll = false;
   llvm::StringSet<> SilentSet, IgnoreSet, PreciousSet, NotParallelSet;
   Strings PreciousPatterns;
+  /// .SECONDARY: kept, but unlike .PRECIOUS not when their recipe fails.
+  llvm::StringSet<> SecondarySet;
+  Strings SecondaryPatterns;
   RecipeRef DefaultRecipe;
 
   Target &target(StringRef Name);
@@ -355,6 +358,7 @@ private:
   bool canMake(StringRef Name, unsigned Depth);
   void stat(Target &T);
   bool precious(StringRef Name);
+  bool secondary(StringRef Name);
   void lateExpand(Target &T, RuleInst &R);
   Step startJob(Target &T, RuleInst &R);
   void finishTarget(Target &T, bool Ok, bool Remade);

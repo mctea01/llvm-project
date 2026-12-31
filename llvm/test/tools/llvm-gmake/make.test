@@ -14,6 +14,20 @@
 # RUN: llvm-gmake -f stale.mk OPT=1 2>&1 | FileCheck --check-prefix=OPT %s
 # RUN: llvm-gmake --no-print-directory -n -f oneshell.mk | FileCheck --check-prefix=ONE --match-full-lines %s
 
+# .SECONDARY keeps a file, but not one whose recipe failed; .PRECIOUS does.
+# RUN: not llvm-gmake -f secondary.mk
+# RUN: not ls half
+# RUN: ls whole part
+#--- secondary.mk
+.DELETE_ON_ERROR:
+.SECONDARY: half part
+.PRECIOUS: whole
+all: end half
+end: part ; cp part end
+part: ; echo part > part
+half: whole ; echo half > half; false
+whole: ; echo whole > whole
+
 # With -n, a recipe that is one script calls make again as well.
 #--- oneshell.mk
 .ONESHELL:

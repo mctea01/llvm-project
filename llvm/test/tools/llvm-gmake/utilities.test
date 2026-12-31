@@ -67,6 +67,10 @@ echo 'C:\x\y.txt' | awk -F'\\' '{ print $NF, NF }'
 # CHECK-NEXT:y.txt 3
 awk 'BEGIN { "echo hi; exit 3" | getline x; print x, close("echo hi; exit 3") }'
 # CHECK-NEXT:hi 3
+# A command is read while it runs.
+awk 'BEGIN { c = "while :; do echo y; done"; c | getline x; print x; close(c); print "closed" }'
+# CHECK-NEXT:y
+# CHECK-NEXT:closed
 # NR counts the main input, not what comes from a command.
 printf '1\n2\n' | awk '{ "echo x" $0 | getline v; print NR, FNR, v }'
 # CHECK-NEXT:1 1 x1

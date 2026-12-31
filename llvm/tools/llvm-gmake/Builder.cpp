@@ -51,11 +51,20 @@ std::string Make::vpath(StringRef Name) {
   return "";
 }
 
-bool Make::precious(StringRef Name) {
-  return PreciousSet.count(Name) ||
-         llvm::any_of(PreciousPatterns, [&](const std::string &P) {
+static bool listed(const StringSet<> &Names, const Strings &Patterns,
+                   StringRef Name) {
+  return Names.count(Name) ||
+         llvm::any_of(Patterns, [&](const std::string &P) {
            return patternMatch(P, Name, nullptr);
          });
+}
+
+bool Make::precious(StringRef Name) {
+  return listed(PreciousSet, PreciousPatterns, Name);
+}
+
+bool Make::secondary(StringRef Name) {
+  return AllSecondary || listed(SecondarySet, SecondaryPatterns, Name);
 }
 
 /// A prerequisite -lNAME is a library, by the patterns in .LIBPATTERNS.
@@ -2058,7 +2067,7 @@ int Make::build() {
 void Make::removeIntermediates(const Strings &Goals) {
   std::string Removed;
   for (const std::string &N : Intermediates) {
-    if (precious(N) || is_contained(Goals, N))
+    if (precious(N) || secondary(N) || is_contained(Goals, N))
       continue;
     if (!fs::remove(joinPath(Cwd, N), false))
       Removed += " " + N;

@@ -1008,19 +1008,35 @@ struct Cell {
   std::shared_ptr<Array> A;
 };
 
+/// A command that runs while its output is read.
+struct Producer {
+  llvm::thread T;
+  int RC = 0;
+};
+
 /// Input that comes as it is asked for.
 struct Stream {
   FileRef In; // null once there is no more
   std::string Data;
   size_t Pos = 0;
-  int RC = 0; // of a command
+  std::unique_ptr<Producer> Command;
 
   Stream() = default;
   Stream(Stream &&) = default;
-  Stream &operator=(Stream &&) = default;
   ~Stream() {
-    if (In && Pos < Data.size())
+    if (In && !Command && Pos < Data.size())
       unreadFD(In->fd(), Data.size() - Pos);
+    finish();
+  }
+  /// The exit status of the command. One that still writes gets an error, for
+  /// nobody reads that.
+  int finish() {
+    if (!Command)
+      return 0;
+    In.reset();
+    if (Command->T.joinable())
+      Command->T.join();
+    return Command->RC;
   }
 };
 
@@ -1459,17 +1475,20 @@ private:
   }
 
   //===--- Input and output ---===//
-  int runCommand(const std::string &Cmd, const std::string *In,
-                 std::string *Output) {
+  /// What a command gets as its files, after all output so far.
+  void commandFiles(FileRef (&FDs)[3]) {
     flush();
     for (auto &W : Writers)
       W.second->flush();
-    FileRef FDs[3];
     for (int I = 0; I < 3; ++I) {
       auto It = S.FDs.find(I);
       if (It != S.FDs.end())
         FDs[I] = It->second;
     }
+  }
+  int runCommand(const std::string &Cmd, const std::string *In) {
+    FileRef FDs[3];
+    commandFiles(FDs);
     llvm::thread Feed;
     FileRef R, W;
     if (In) {
@@ -1480,27 +1499,27 @@ private:
         W.reset();
       });
     }
-    int RC = 0;
-    if (Output) {
-      FileRef OR, OW;
-      makePipe(OR, OW);
-      FDs[1] = std::move(OW);
-      llvm::thread T([&] {
-        RC = runShellScript(Cmd, S.Cwd, S.envStrings(), FDs);
-        FDs[1].reset();
-      });
-      char Buf[65536];
-      long N;
-      while ((N = readFD(OR->fd(), Buf, sizeof(Buf))) > 0)
-        Output->append(Buf, N);
-      T.join();
-    } else {
-      RC = runShellScript(Cmd, S.Cwd, S.envStrings(), FDs);
-    }
+    int RC = runShellScript(Cmd, S.Cwd, S.envStrings(), FDs);
     FDs[0].reset();
     if (Feed.joinable())
       Feed.join();
     return RC;
+  }
+  /// Starts a command whose output is read.
+  Stream startCommand(const std::string &Cmd) {
+    FileRef FDs[3];
+    commandFiles(FDs);
+    Stream St;
+    makePipe(St.In, FDs[1]);
+    St.Command = std::make_unique<Producer>();
+    St.Command->T = llvm::thread(
+        [Cmd, &RC = St.Command->RC, Cwd = S.Cwd, Env = S.envStrings(),
+         In = std::move(FDs[0]), Out = std::move(FDs[1]),
+         Err = std::move(FDs[2])]() mutable {
+          FileRef FDs[3] = {std::move(In), std::move(Out), std::move(Err)};
+          RC = runShellScript(Cmd, Cwd, Env, FDs);
+        });
+    return St;
   }
   void write(const std::string &Redir, const std::string &To,
              const std::string &Text) {
@@ -1542,7 +1561,7 @@ private:
     int RC = -1;
     auto Rd = Readers.find(N);
     if (Rd != Readers.end()) {
-      RC = Rd->second.RC;
+      RC = Rd->second.finish();
       Readers.erase(Rd);
     }
     auto W = Writers.find(N);
@@ -1556,7 +1575,7 @@ private:
     if (It != Pipes.end()) {
       std::string In = std::move(It->second);
       Pipes.erase(It);
-      RC = runCommand(N, &In, nullptr);
+      RC = runCommand(N, &In);
     }
     return RC;
   }
@@ -1828,13 +1847,15 @@ private:
         return Value();
       auto It = Readers.find(N);
       if (It == Readers.end()) {
-        Stream St;
-        std::string Err;
-        if (E.Op == "|")
-          St.RC = runCommand(N, nullptr, &St.Data);
-        else if (St.In = openInput(S, N, &Err); !St.In)
-          return Value(-1.0);
-        It = Readers.emplace(N, std::move(St)).first;
+        if (E.Op == "|") {
+          It = Readers.emplace(N, startCommand(N)).first;
+        } else {
+          Stream St;
+          std::string Err;
+          if (St.In = openInput(S, N, &Err); !St.In)
+            return Value(-1.0);
+          It = Readers.emplace(N, std::move(St)).first;
+        }
       }
       if (!readRecord(It->second, R))
         return Value(0.0);
@@ -2077,7 +2098,7 @@ private:
     }
     if (N == "system")
       return Value(
-          static_cast<double>(runCommand(str(Arg(0)), nullptr, nullptr)));
+          static_cast<double>(runCommand(str(Arg(0)), nullptr)));
     if (N == "close")
       return Value(static_cast<double>(close(str(Arg(0)))));
     if (N == "fflush")
