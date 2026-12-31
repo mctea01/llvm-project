@@ -1039,6 +1039,9 @@ public:
 
   int run();
   void setVar(const std::string &N, Value V) {
+    // $0 has the OFS of the time when a field was changed.
+    if (N == "OFS")
+      record();
     Cell &C = Globals[N];
     C.V = std::move(V);
     if (N == "NF")
@@ -1058,6 +1061,8 @@ private:
 
   std::string Fs(const char *N) { return str(Globals[N].V); }
   std::string FS = " ";
+  std::string RecordFS = " "; // FS when the record was read
+  bool Paragraph = false;     // and whether RS was empty
   std::string Record;
   Strings Fields; // $1...
   bool Split = true, Joined = true;
@@ -1084,6 +1089,9 @@ private:
     Fatal = true;
     Status = 2;
   }
+  /// After a fatal error, "exit" or "next" nothing more is evaluated.
+  bool stopped() const { return Fatal || Exiting || Pending != Normal; }
+  Flow stop() const { return Fatal || Exiting ? Exit : Pending; }
   void flush() {
     if (!Out.empty())
       S.out(Out);
@@ -1098,8 +1106,13 @@ private:
                                  : leadingNumber(V.S);
   }
   std::string number(double N, const char *Fmt) {
-    if (N == std::floor(N) && std::fabs(N) < 1e16) {
-      return std::to_string(static_cast<long long>(N));
+    // Whole numbers are written out, as far as 64 bits go.
+    if (N == std::floor(N) && std::fabs(N) <= 0x1p64) {
+      if (std::fabs(N) < 1e16)
+        return std::to_string(static_cast<long long>(N));
+      char Buf[32];
+      std::snprintf(Buf, sizeof(Buf), "%.0f", N);
+      return Buf;
     }
     std::string F = Fmt ? Fs(Fmt) : "%.6g";
     if (F.empty())
@@ -1148,14 +1161,15 @@ private:
     if (Split)
       return;
     Split = true;
-    Fields = splitText(Record, FS, false);
+    Fields = splitText(Record, RecordFS, false, Paragraph);
     Globals["NF"].V = Value(static_cast<double>(Fields.size()));
   }
-  Strings splitText(StringRef T, const std::string &Sep, bool IsRegex) {
+  /// Lines: a newline separates as well.
+  Strings splitText(StringRef T, const std::string &Sep, bool IsRegex,
+                    bool Lines = false) {
     Strings R;
     if (T.empty())
       return R;
-    bool Paragraph = Fs("RS").empty();
     if (Sep == " " && !IsRegex) {
       for (size_t I = 0; I < T.size();) {
         while (I < T.size() && isSpace(T[I]))
@@ -1182,13 +1196,13 @@ private:
     if (Sep.size() == 1 && !IsRegex && Sep != "\\") {
       size_t B = 0;
       for (size_t I = 0; I <= T.size(); ++I)
-        if (I == T.size() || T[I] == Sep[0] || (Paragraph && T[I] == '\n')) {
+        if (I == T.size() || T[I] == Sep[0] || (Lines && T[I] == '\n')) {
           R.push_back(T.slice(B, I).str());
           B = I + 1;
         }
       return R;
     }
-    PosixRegex &X = regex(Paragraph ? "(" + Sep + ")|\n" : Sep);
+    PosixRegex &X = regex(Lines ? "(" + Sep + ")|\n" : Sep);
     size_t B = 0, I = 0;
     SmallVector<StringRef, 4> M;
     while (I < T.size() && X.match(T, I, &M)) {
@@ -1207,6 +1221,8 @@ private:
   }
   void setRecord(std::string T) {
     Record = std::move(T);
+    RecordFS = FS;
+    Paragraph = Fs("RS").empty();
     Split = false;
     Joined = true;
   }
@@ -1344,7 +1360,7 @@ private:
         Status = 2;
         continue;
       }
-      Globals["FILENAME"].V = input(N == "-" ? "" : N);
+      Globals["FILENAME"].V = input(N);
       Globals["FNR"].V = Value(0.0);
       Main = std::move(St);
       return true;
@@ -1421,6 +1437,8 @@ private:
   }
   void store(Expr &E, Value V) { store(E, place(E), std::move(V)); }
   void store(Expr &E, const Place &P, Value V) {
+    if (stopped())
+      return;
     switch (E.K) {
     case Expr::Var:
       setVar(E.S, std::move(V));
@@ -1641,12 +1659,16 @@ private:
       case 'c': {
         Value V = Arg();
         std::string T;
-        if (V.K != Value::Number)
+        // Input that looks like a number is one.
+        double Code = clamp(num(V));
+        if (V.K == Value::String || !numeric(V))
           T = textSlice(V.S, 0, 1, Bytes).str();
         else if (Bytes)
-          T = static_cast<char>(static_cast<int>(clamp(V.N)));
+          T = static_cast<char>(static_cast<int>(Code));
         else
-          encodeChar(static_cast<unsigned>(clamp(V.N)), T);
+          encodeChar(static_cast<unsigned>(Code), T);
+        if (T.empty())
+          T = std::string(1, '\0');
         Prec = -1;
         Text(T);
         break;
@@ -1689,7 +1711,7 @@ private:
   unsigned Depth = 0;
 
   Value eval(Expr &E) {
-    if (Fatal)
+    if (stopped())
       return Value();
     SaveAndRestore<unsigned> Level(Depth, Depth + 1);
     if (Depth > 100000) {
@@ -1794,6 +1816,8 @@ private:
         return Value(0.0);
     } else {
       std::string N = str(eval(*E.Kids[0]));
+      if (stopped())
+        return Value();
       auto It = Readers.find(N);
       if (It == Readers.end()) {
         Stream St;
@@ -1846,17 +1870,22 @@ private:
         Frame[I].V = eval(A);
       }
     }
+    if (stopped())
+      return Value();
     Frames.push_back(std::move(Frame));
     Result = Value();
     Flow R = exec(*F.Body);
     Frames.pop_back();
     if (R == Exit)
       Exiting = true;
+    else if (R == Next || R == NextFile)
+      Pending = R;
     Value V = std::move(Result);
     Result = Value();
     return V;
   }
   bool Exiting = false;
+  Flow Pending = Normal; // "next" or "nextfile" in a function
 
   Value substitute(Expr &E, bool Global) {
     if (E.Kids.size() < 2) {
@@ -1866,6 +1895,8 @@ private:
     std::string Re = regexText(*E.Kids[0]);
     std::string With = str(eval(*E.Kids[1]));
     Expr *To = E.Kids.size() > 2 ? E.Kids[2].get() : nullptr;
+    if (stopped())
+      return Value();
     bool Assignable = To && (To->K == Expr::Var || To->K == Expr::Local ||
                              To->K == Expr::Index || To->K == Expr::Field);
     Place At = Assignable ? place(*To) : Place();
@@ -1940,6 +1971,8 @@ private:
       std::string T = str(eval(*E.Kids[0]));
       bool IsRegex = E.Kids.size() > 2 && E.Kids[2]->K == Expr::Match;
       std::string Sep = E.Kids.size() > 2 ? regexText(*E.Kids[2]) : FS;
+      if (stopped())
+        return Value();
       Strings F = splitText(T, Sep, IsRegex);
       Array &A = array(*E.Kids[1]);
       A.clear();
@@ -1967,13 +2000,15 @@ private:
     std::vector<Value> A;
     for (ExprRef &K : E.Kids)
       A.push_back(eval(*K));
+    if (stopped())
+      return Value();
     auto Arg = [&](size_t I) { return I < A.size() ? A[I] : Value(); };
     if (N == "substr") {
       std::string T = str(Arg(0));
-      double B = std::nearbyint(num(Arg(1)));
-      double End = A.size() > 2 ? B + std::nearbyint(num(Arg(2)))
+      // A start before the text is its start, with the whole length.
+      double B = std::max(std::trunc(num(Arg(1))), 1.0);
+      double End = A.size() > 2 ? B + std::trunc(num(Arg(2)))
                                 : static_cast<double>(T.size()) + 1;
-      B = std::max(B, 1.0);
       End = std::min(End, static_cast<double>(T.size()) + 1);
       if (!(End > B))
         return Value(std::string());
@@ -2044,8 +2079,8 @@ private:
 
   //===--- Statements ---===//
   Flow exec(Stmt &N) {
-    if (Fatal || Exiting)
-      return Exit;
+    if (stopped())
+      return stop();
     switch (N.K) {
     case Stmt::Block:
       for (StmtRef &K : N.Kids)
@@ -2066,7 +2101,7 @@ private:
       }
       T += Fs("ORS");
       std::string To = N.To ? str(eval(*N.To)) : "";
-      if (!Fatal)
+      if (!stopped())
         write(N.Redir, To, T);
       break;
     }
@@ -2082,11 +2117,12 @@ private:
       A.erase(A.begin());
       std::string To = N.To ? str(eval(*N.To)) : "";
       std::string T = format(F, A);
-      if (!Fatal)
+      if (!stopped())
         write(N.Redir, To, T);
       break;
     }
     case Stmt::If:
+      // exec() does nothing when the condition ended it all.
       if (truth(eval(*N.E[0])))
         return exec(*N.Kids[0]);
       if (N.Kids.size() > 1)
@@ -2099,7 +2135,7 @@ private:
         exec(*N.Kids[0]);
       Stmt &Body = *N.Kids[N.K == Stmt::For ? 2 : 0];
       bool First = N.K == Stmt::Do;
-      while (!Fatal && !Exiting) {
+      while (!stopped()) {
         if (!First && N.E[0] && !truth(eval(*N.E[0])))
           break;
         First = false;
@@ -2147,27 +2183,37 @@ private:
     case Stmt::Continue:
       return Continue;
     case Stmt::Exit:
-      if (!N.E.empty())
-        Status = static_cast<int>(num(eval(*N.E[0])));
+      if (!N.E.empty()) {
+        int Code = static_cast<int>(num(eval(*N.E[0])));
+        if (stopped())
+          break;
+        Status = Code;
+      }
       return Exit;
     case Stmt::Return:
       Result = N.E.empty() ? Value() : eval(*N.E[0]);
+      if (stopped())
+        break;
       return Return;
     case Stmt::Delete: {
       Expr &E = *N.E[0];
-      if (E.K == Expr::Index)
-        array(E).erase(subscript(E, 0));
-      else
+      if (E.K == Expr::Index) {
+        std::string K = subscript(E, 0);
+        if (!stopped())
+          array(E).erase(K);
+      } else
         array(E).clear();
       break;
     }
     }
-    return Fatal || Exiting ? Exit : Normal;
+    return stop();
   }
 
   /// False when the program ends.
   bool rules(int Kind) {
     for (Rule &R : P.Rules) {
+      if (stopped())
+        break;
       if (Kind != Rule::Always && R.K != Kind)
         continue;
       if (Kind == Rule::Always) {
@@ -2181,8 +2227,8 @@ private:
           R.Active = !truth(eval(*R.B));
         }
       }
-      if (Fatal)
-        return false;
+      if (stopped())
+        break;
       if (!R.Body) {
         write("", "", record() + Fs("ORS"));
         continue;
@@ -2191,17 +2237,21 @@ private:
       case Exit:
         return false;
       case Next:
+        Pending = Normal;
         return true;
       case NextFile:
+        Pending = Normal;
         Main.reset();
         return true;
       default:
         break;
       }
-      if (Exiting)
-        return false;
     }
-    return true;
+    Flow F = stop();
+    Pending = Normal;
+    if (F == NextFile)
+      Main.reset();
+    return F != Exit;
   }
 };
 
@@ -2214,7 +2264,8 @@ int Awk::run() {
       Globals[D.first].V = Value(std::string(D.second));
   FS = Fs("FS");
   for (const char *N : {"NR", "FNR", "NF", "RSTART"})
-    Globals[N].V = Value(0.0);
+    if (!Globals.count(N)) // -v NR=10
+      Globals[N].V = Value(0.0);
   Globals["RLENGTH"].V = Value(-1.0);
   Globals["ARGC"].V = Value(static_cast<double>(Args.size()));
   for (size_t I = 0; I < Args.size(); ++I)
@@ -2275,7 +2326,7 @@ static int awk(ShellState &S, const Strings &Args) {
       V = Args[I];
     }
     if (C == 'F') {
-      Vars.push_back({"FS", V == "t" ? "\t" : Parser::unescape(V)});
+      Vars.push_back({"FS", Parser::unescape(V)});
     } else if (C == 'v') {
       auto [N, X] = V.split('=');
       if (!isName(N))

@@ -27,6 +27,28 @@ echo 7 8 | awk '{ i = 1; a[1] = 5; a[i++]++; a[i++] += 2; print i, a[1], a[2]; i
 # CHECK-NEXT:2 8 8
 awk 'BEGIN { x = 1; a[1] = a[2] = "aa"; sub(/a/, "b", a[x++]); gsub(/a/, "c", a[x++]); print x, a[1], a[2] }'
 # CHECK-NEXT:3 ba cc
+# "next" in a function ends the rules for this record.
+printf 'a\nb\nc\n' | awk 'function skip(x) { if (x == "b") next; return x } { y = skip($0) "!"; print y } END { print NR }'
+# CHECK-NEXT:a!
+# CHECK-NEXT:c!
+# CHECK-NEXT:3
+# A new FS is for the next record.
+printf 'a b,c\nd,e f\n' | awk '{ FS = ","; print $1 }'
+# CHECK-NEXT:a
+# CHECK-NEXT:d
+# A new OFS is for the next change of a field.
+echo a b | awk '{ $1 = "x"; OFS = "-"; print; $1 = "y"; print }'
+# CHECK-NEXT:x b
+# CHECK-NEXT:y-b
+# Large whole numbers, characters by number, a start before the text.
+printf '9000000000000000 65\n9000000000000000 66\n' | awk '{ s += $1; printf "%c", $2 } END { print s, substr("hello", 0, 2), substr("hello", 1.9, 1.9) }'
+# CHECK-NEXT:AB18000000000000000 he h
+# With RS="" a newline separates fields, but not what split() gets.
+printf 'a,b\nc,d\n\n' | awk 'BEGIN { RS = ""; FS = "," } { print NF, split($0, p, ","), p[2] }'
+# CHECK-NEXT:4 3 b
+# CHECK-NEXT:c
+echo atb | awk -Ft -v NR=5 '{ print NR, $2, FILENAME }'
+# CHECK-NEXT:6 b -
 # NR counts the main input, not what comes from a command.
 printf '1\n2\n' | awk '{ "echo x" $0 | getline v; print NR, FNR, v }'
 # CHECK-NEXT:1 1 x1
