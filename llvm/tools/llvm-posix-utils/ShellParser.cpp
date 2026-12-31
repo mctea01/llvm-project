@@ -30,7 +30,7 @@ static size_t skipDouble(StringRef S, size_t I);
 static size_t skipExpansion(StringRef S, size_t I, bool InDouble);
 
 /// The position after the quoted string or expansion at I (unterminated: npos).
-static size_t skipQuoted(StringRef S, size_t I) {
+size_t skipQuoted(StringRef S, size_t I) {
   switch (S[I]) {
   case '\\':
     return I + 1 < S.size() ? I + 2 : I + 1;

@@ -73,7 +73,7 @@ llvm-gmake install prefix=D:/out
 llvm-posix-utils sed -n 1,5p file.txt
 ```
 
-`llvm-posix-utils` 的第一個參數是工具名稱，`llvm-posix-utils make` 等於 `llvm-gmake`。沒有寫工具名稱時只列出用法並傳回 2，不會執行 make。
+`llvm-posix-utils` 的第一個參數是工具名稱，`llvm-posix-utils make` 等於 `llvm-gmake`。沒有寫工具名稱時只列出用法並傳回 2，不會執行 make。只安裝主程式而沒有別名 `llvm-gmake` 時，`$(MAKE)` 是含有空格的 `llvm-posix-utils make`，makefile 把它寫成加引號的 `"$(MAKE)"` 會找不到程式。一起安裝別名就沒有這個問題。
 
 - **make**：POSIX 2024 與 GNU make 4.x 的 makefile 語法，包含條件式、`define`/`eval`/`call`/`foreach`/`let`、pattern 與 static pattern 規則、`::` 規則、目標專用變數、`.SECONDEXPANSION`、`.ONESHELL`、`VPATH`/`vpath`、grouped target、order-only 相依、`.WAIT`、archive 成員 `lib.a(x.o)`、自動重建 include 的 makefile、`-j` 與 jobserver（子 make 為 GNU make 時也能共用，`--jobserver-style=pipe` 供舊版使用）、`-O`、`-l`、`-L`、`--trace`、`--debug`、`--shuffle`。按 Ctrl-C 或收到 `SIGTERM` 時，等執行中的 recipe 結束，再刪除未完成的目標檔；非 Windows 上再按一次 Ctrl-C 會要求執行中的程式立即結束，仍會刪除。
 - **shell**：recipe 與 `$(shell)` 在程式內執行，不必為每一行啟動行程。支援 POSIX sh 的複合指令、函式、here-document、展開、`trap`、背景工作（`&`、`$!`、`wait`、`kill`）、`alias`、`set -e`/`-u`/`-x`/`-C`/`-o pipefail` 等，另支援 `local`。`SHELL` 指向 `sh` 或 `dash` 時用內建 shell；指向 `bash`、`ksh`、`zsh` 時用系統上的，沒有安裝才用內建 shell；指向其他程式（例如 `python3`、`cmd.exe`）時照常執行該程式。用內建 shell 代替 bash 時，`[[ ]]`、陣列等 bash 專用語法會報錯，不會照字面執行。

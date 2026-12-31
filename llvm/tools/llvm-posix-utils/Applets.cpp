@@ -543,7 +543,8 @@ static int doUname(ShellState &S, const Strings &Args) {
                           "_NT-" + std::to_string(Ver.getMajor()) + "." +
                           std::to_string(Ver.getMinor().value_or(0)) + "-" +
                           std::to_string(Ver.getBuild().value_or(0)),
-                    OS = "Msys", Release = "0", Version = "llvm-posix-utils", &P = M;
+                    OS = "Msys", Release = "0", Version = "llvm-posix-utils",
+                    &P = M;
   const std::string *H = S.get("COMPUTERNAME");
   if (!H)
     H = S.get("HOSTNAME");
@@ -1074,6 +1075,7 @@ static int runShell(ShellState &S, const Strings &Args, bool Alone) {
   Sub.set("PWD", S.Cwd);
   Sub.Arg0 = Args[0];
   Sub.Umask = S.Umask;
+  Sub.Limits = S.Limits;
   Sub.Ignored = S.Ignored;
   Sub.Depth = S.Depth + 20; // this takes more of the stack
   Sub.Bash = Args[0] == "bash";

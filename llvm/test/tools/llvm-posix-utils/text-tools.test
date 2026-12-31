@@ -98,6 +98,28 @@ awk 'BEGIN { print toupper("stra\303\237e") }'
 # CHECK-NEXT:1180591620717411303424
 # CHECK-NEXT:1234
 # CHECK-NEXT:STRAßE
+# The last of these counts, and -q prints nothing.
+printf 'b\n' > g1; printf 'c\n' > g2; grep -l -L b g1 g2; grep -L -l b g1 g2; grep -q -L b g2; echo $?
+# CHECK-NEXT:g2
+# CHECK-NEXT:g1
+# CHECK-NEXT:1
+printf 'a\na\nb\n' | uniq -D -u; expr 1 \| 1 / 0; expr 0 \& a + 1; printf '%c' '' | wc -c | tr -d ' '; printf '%.1e %d\n' '"a' "'"
+# CHECK-NEXT:a
+# CHECK-NEXT:1
+# CHECK-NEXT:0
+# CHECK-NEXT:1
+# CHECK-NEXT:9.7e+01 0
+echo | sort -n -M; echo $?; echo | sort -c -o x; echo $?
+# CHECK-NEXT:sort: options '-Mn' are incompatible
+# CHECK-NEXT:2
+# CHECK-NEXT:sort: options '-co' are incompatible
+# CHECK-NEXT:2
+printf '%s\n' z-1 z.c z z.1.c a-10.tar.gz a-9.tar.gz .x Z | sort -V | tr '\n' ' '; printf 'B1\na2\nb\n' | sort -Vf | tr '\n' ' '; echo
+# CHECK-NEXT:.x Z a-9.tar.gz a-10.tar.gz z z.c z-1 z.1.c a2 b B1
+# Many ways to try for back references, and none that leads anywhere.
+printf 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\n' \
+  | grep -c '\(a*\)\(a*\)\(a*\)\(a*\)\(a*\)\1\2\3\4c'
+# CHECK-NEXT:0
 for u in cat sort tr\ a\ b wc tee; do $u <&- > /dev/null 2>&1 && echo "$u reads nothing"; done
 # No option is ignored.
 for c in 'sed --nosuch p' 'grep -P a' 'sort --nosuch' 'head --nosuch' 'cat --nosuch' 'cp --nosuch a b' \

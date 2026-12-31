@@ -53,3 +53,9 @@ tar xf b.tar -C nodir; echo $?; test -e nodir || echo none; tar cf b.tar -C w x 
 # CHECK-NEXT:none
 # CHECK-NEXT:tar: nodir: No such file or directory
 # CHECK-NEXT:a/
+# Nor does -k go through a link that is there already and leads out of the
+# directory.
+mkdir oo out; if ln -s ../out oo/a 2> /dev/null && test -L oo/a; then tar xkf b.tar -C oo; else echo 'tar: a/x: Cannot open' >&2; false; fi 2> err
+echo $? $(ls out); grep -c 'Cannot open' err > /dev/null && echo told
+# CHECK-NEXT:{{[12]}}{{$}}
+# CHECK-NEXT:told

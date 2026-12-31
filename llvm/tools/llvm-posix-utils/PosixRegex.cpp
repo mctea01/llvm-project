@@ -14,6 +14,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "PosixRegex.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/ConvertUTF.h"
@@ -21,7 +22,6 @@
 #include "llvm/Support/xxhash.h"
 #include <bitset>
 #include <map>
-#include <set>
 #include <unordered_map>
 #include <vector>
 
@@ -1053,6 +1053,12 @@ PosixRegex::Impl::Step &PosixRegex::Impl::step(State &S, unsigned Ch) {
       if (holds(C.X, S.Before, Ch))
         Work.push_back(PC + 1);
       break;
+    case Inst::Back:
+      // Any text, which tells at least where there is no match.
+      if (Ch != End)
+        To.push_back(PC);
+      Work.push_back(PC + 1);
+      break;
     default:
       if (Ch != End && takes(C, Ch))
         To.push_back(PC + 1);
@@ -1247,7 +1253,7 @@ size_t PosixRegex::Impl::backtrack(StringRef T, size_t From,
   size_t BestEnd = StringRef::npos;
   // After a while it notes where it has been: from the same place, with the
   // same text in the groups that count, nothing better can come.
-  std::set<std::pair<uint64_t, uint64_t>> Seen;
+  DenseSet<std::pair<uint64_t, uint64_t>> Seen;
   std::vector<size_t> Key;
   auto New = [&](int PC, size_t Pos) {
     Key.assign({size_t(PC), Pos});
@@ -1367,7 +1373,9 @@ bool PosixRegex::match(StringRef T, size_t From,
   size_t Read = 0;
   auto Try = [&](size_t B, bool *Hit) {
     SmallVector<size_t, 20> Caps;
-    size_t E = M.HasBack ? M.backtrack(T, B, Caps) : M.longest(T, B, &Read);
+    size_t E = M.longest(T, B, &Read);
+    if (M.HasBack && E != StringRef::npos)
+      E = M.backtrack(T, B, Caps);
     if (E == StringRef::npos)
       return false;
     if (Word) {
@@ -1408,12 +1416,10 @@ bool PosixRegex::match(StringRef T, size_t From,
     }
     return false;
   }
-  if (!M.HasBack) {
-    if (!M.exists(T, From))
-      return false;
-    if (!Groups && !Word)
-      return true;
-  }
+  if (!M.exists(T, From))
+    return false;
+  if (!M.HasBack && !Groups && !Word)
+    return true;
   for (size_t B = From;;) {
     if (Try(B, &Hit))
       return true;

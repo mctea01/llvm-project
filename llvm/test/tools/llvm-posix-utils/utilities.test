@@ -133,6 +133,23 @@ touch r1 r2 r3 r4; echo n | rm -I r1 r2 r3 r4 2> /dev/null; ls r?; rm -I r1 r2; 
 # CHECK-NEXT:r2
 # CHECK-NEXT:r3
 # CHECK-NEXT:r4
+# A command that fails, with whatever status, does not keep xargs from the rest.
+printf 'a\nb\n' | xargs -n1 sh -c 'echo $1; exit 200' _; echo $?; printf 'a\nb\n' | xargs -n1 sh -c 'echo $1; exit 255' _; echo $?
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:123
+# CHECK-NEXT:a
+# CHECK-NEXT:124
+printf 'a \n\nb\nc\n' | xargs -L1 echo; printf 'a b\nc\n' | xargs -0 -d '\n' -n1 echo
+# CHECK-NEXT:a b
+# CHECK-NEXT:c
+# CHECK-NEXT:a b
+# CHECK-NEXT:c
+mkdir qd; : > qd/x; find qd/ -printf '%f %h\n'; find qd -name x -quit -print; find qd -name none -quit -o -type d; find qd -type f -mmin 0; find qd -type f -mmin +0
+# CHECK-NEXT:qd/ qd
+# CHECK-NEXT:x qd
+# CHECK-NEXT:qd
+# CHECK-NEXT:qd/x
 basename -- /a/b.c .c; dirname -- /a/b.c; echo 'a b' | tr ' ' '\n' | wc -l | tr -d ' '
 # CHECK-NEXT:b
 # CHECK-NEXT:/a

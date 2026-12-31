@@ -1081,7 +1081,7 @@ private:
   std::string RecordFS = " "; // FS when the record was read
   bool Paragraph = false;     // and whether RS was empty
   std::string Record;
-  Strings Fields; // $1...
+  Strings Fields;                // $1...
   std::map<int, Value> Assigned; // what a program put into them
   bool Split = true, Joined = true;
   std::vector<std::vector<Cell>> Frames;
@@ -1530,13 +1530,13 @@ private:
     Stream St;
     makePipe(St.In, FDs[1]);
     St.Command = std::make_unique<Producer>();
-    St.Command->T = llvm::thread(
-        [Cmd, &RC = St.Command->RC, Cwd = S.Cwd, Env = S.envStrings(),
-         In = std::move(FDs[0]), Out = std::move(FDs[1]),
-         Err = std::move(FDs[2])]() mutable {
-          FileRef FDs[3] = {std::move(In), std::move(Out), std::move(Err)};
-          RC = runShellScript(Cmd, Cwd, Env, FDs);
-        });
+    St.Command->T = llvm::thread([Cmd, &RC = St.Command->RC, Cwd = S.Cwd,
+                                  Env = S.envStrings(), In = std::move(FDs[0]),
+                                  Out = std::move(FDs[1]),
+                                  Err = std::move(FDs[2])]() mutable {
+      FileRef FDs[3] = {std::move(In), std::move(Out), std::move(Err)};
+      RC = runShellScript(Cmd, Cwd, Env, FDs);
+    });
     return St;
   }
   void write(const std::string &Redir, const std::string &To,
@@ -2120,8 +2120,7 @@ private:
       return Value(Old);
     }
     if (N == "system")
-      return Value(
-          static_cast<double>(runCommand(str(Arg(0)), nullptr)));
+      return Value(static_cast<double>(runCommand(str(Arg(0)), nullptr)));
     if (N == "close")
       return Value(static_cast<double>(close(str(Arg(0)))));
     if (N == "fflush")

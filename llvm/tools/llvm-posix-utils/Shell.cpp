@@ -448,6 +448,8 @@ public:
     Field Cur;
     bool Started = false; // Cur exists even if it is empty
     bool AfterSpace = false;
+    bool EmptyAt = false; // "$@" without arguments
+    bool Assign = false;  // for an assignment, where a tilde may follow a ':'
   };
   void add(Out &O, StringRef T, bool Q) {
     O.Cur.Text += T;
@@ -463,7 +465,10 @@ public:
     O.Started = false;
   }
   void addSplit(Out &O, StringRef T);
-  void expandInto(Out &O, StringRef Raw, bool InDouble, bool Split);
+  /// InDouble: the text of ${name-text} within double quotes.  SplitText: the
+  /// same without quotes, where also what is not an expansion is split.
+  void expandInto(Out &O, StringRef Raw, bool InDouble, bool Split,
+                  bool SplitText = false);
   void expandDollar(Out &O, StringRef Ref, bool Quoted, bool Split);
   void expandBrace(Out &O, StringRef Body, bool Quoted, bool Split);
   void addPositional(Out &O, char C, bool Quoted, bool Split);
@@ -473,7 +478,8 @@ public:
   /// All fields of the words of a command, with pathname expansion.
   Strings expandWords(const std::vector<Word> &Ws, bool Command = false);
   /// One string, without field splitting.
-  std::string expandOne(StringRef Raw, bool Assign = false);
+  std::string expandOne(StringRef Raw, bool Assign = false,
+                        bool InDouble = false);
   std::string expandPattern(StringRef Raw);
   std::string expandHereDoc(StringRef Body);
 
@@ -594,10 +600,14 @@ bool Interp::parameter(StringRef Name, std::string &V) {
 }
 
 void Interp::addPositional(Out &O, char C, bool Quoted, bool Split) {
-  if (Quoted && C == '*') {
+  if (Quoted && C == '@' && S.Positional.empty()) {
+    O.EmptyAt = true;
+    return;
+  }
+  if (C == '*' && (Quoted || !Split)) {
     StringRef IFS = ifsOf(S);
     std::string Sep = IFS.empty() ? "" : IFS.take_front(1).str();
-    add(O, llvm::join(S.Positional, Sep), true);
+    add(O, llvm::join(S.Positional, Sep), Quoted);
     return;
   }
   for (size_t I = 0; I < S.Positional.size(); ++I) {
@@ -617,6 +627,8 @@ void Interp::addPositional(Out &O, char C, bool Quoted, bool Split) {
       add(O, S.Positional[I], false);
   }
 }
+
+static std::string expandTildes(ShellState &S, StringRef Raw, bool Assign);
 
 void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
   auto Emit = [&](StringRef V) {
@@ -674,25 +686,33 @@ void Interp::expandBrace(Out &O, StringRef B, bool Quoted, bool Split) {
   StringRef W = Op.drop_front();
   if (StringRef("-=?+").contains(C)) {
     bool Use = IsSet && !(Colon && V.empty());
+    auto Text = [&] {
+      if (Quoted || !W.contains('~'))
+        expandInto(O, W, Quoted, Split, Split);
+      else
+        expandInto(O, expandTildes(S, W, O.Assign), false, Split, Split);
+    };
     switch (C) {
     case '-':
       if (!Use)
-        return expandInto(O, W, Quoted, Split);
+        return Text();
       break;
     case '+':
       if (Use)
-        expandInto(O, W, Quoted, Split);
+        Text();
+      else if (Name == "@")
+        O.EmptyAt = Quoted && S.Positional.empty();
       return;
     case '=':
       if (!Use) {
-        V = expandOne(W);
+        V = expandOne(W, false, Quoted);
         S.set(Name, V);
         ExpandError |= refused();
       }
       break;
     case '?':
       if (!Use) {
-        std::string M = expandOne(W);
+        std::string M = expandOne(W, false, Quoted);
         S.err((S.Arg0 + ": " + Name + ": " +
                (M.empty() ? "parameter null or not set" : M) + "\n")
                   .str());
@@ -765,8 +785,9 @@ void Interp::expandDollar(Out &O, StringRef R, bool Quoted, bool Split) {
   expandBrace(O, R.drop_front(), Quoted, Split);
 }
 
-void Interp::expandInto(Out &O, StringRef Raw, bool InDouble, bool Split) {
-  bool Double = InDouble;
+void Interp::expandInto(Out &O, StringRef Raw, bool InDouble, bool Split,
+                        bool SplitText) {
+  bool Double = InDouble, OuterEmptyAt = false;
   for (size_t I = 0; I < Raw.size();) {
     char C = Raw[I];
     if (C == '\\' && I + 1 < Raw.size()) {
@@ -783,9 +804,14 @@ void Interp::expandInto(Out &O, StringRef Raw, bool InDouble, bool Split) {
       continue;
     }
     if (C == '"') {
-      Double = !Double;
-      O.Started = true;
       ++I;
+      if (InDouble) // still quoted by the ones around the expansion
+        continue;
+      Double = !Double;
+      if (Double)
+        OuterEmptyAt = std::exchange(O.EmptyAt, false);
+      else if (!std::exchange(O.EmptyAt, OuterEmptyAt))
+        O.Started = true;
       continue;
     }
     if (C == '\'' && !Double) {
@@ -798,22 +824,19 @@ void Interp::expandInto(Out &O, StringRef Raw, bool InDouble, bool Split) {
       size_t E = Double ? skipQuotedExpansion(Raw, I) : skipExpansion(Raw, I);
       if (E == StringRef::npos)
         E = Raw.size();
-      // "$@" without arguments is no field at all.
-      StringRef R = Raw.slice(I, E);
-      if (Double && Split && S.Positional.empty() &&
-          (R == "$@" || R == "${@}") && Raw.size() == R.size() + 2)
-        O.Started = false;
-      expandDollar(O, R, Double, Split);
-      if (Double && Split && S.Positional.empty() &&
-          (R == "$@" || R == "${@}") && Raw.size() == R.size() + 2)
-        return;
+      expandDollar(O, Raw.slice(I, E), Double, Split);
+      if (InDouble) // the text of "${name-$@}" is there, if empty
+        O.EmptyAt = false;
       I = E;
       continue;
     }
     size_t E = Raw.find_first_of("\\\"'$`", I + 1);
     if (E == StringRef::npos)
       E = Raw.size();
-    add(O, Raw.slice(I, E), Double);
+    if (SplitText && !Double)
+      addSplit(O, Raw.slice(I, E));
+    else
+      add(O, Raw.slice(I, E), Double);
     I = E;
   }
 }
@@ -869,21 +892,7 @@ static std::string expandTildes(ShellState &S, StringRef Raw, bool Assign) {
     if (!Assign)
       return R + Raw.substr(I).str();
     At = Raw[I] == ':';
-    size_t E = I + 1;
-    if (Raw[I] == '\\')
-      E = I + 2;
-    else if (Raw[I] == '\'')
-      E = Raw.find('\'', I + 1) + 1;
-    else if (Raw[I] == '$' || Raw[I] == '`')
-      E = skipExpansion(Raw, I);
-    else if (Raw[I] == '"')
-      while (E < Raw.size() && Raw[E - 1 + (E == I + 1)] != '"')
-        E = Raw[E] == '\\' ? E + 2
-            : Raw[E] == '$' || Raw[E] == '`'
-                ? std::max(skipQuotedExpansion(Raw, E), E + 1)
-                : E + 1;
-    if (E == 0 || E > Raw.size())
-      E = Raw.size();
+    size_t E = std::min(skipQuoted(Raw, I), Raw.size());
     R += Raw.slice(I, E);
     I = E;
   }
@@ -943,11 +952,14 @@ Strings Interp::expandWords(const std::vector<Word> &Ws, bool Command) {
   return Result;
 }
 
-std::string Interp::expandOne(StringRef Raw, bool Assign) {
+std::string Interp::expandOne(StringRef Raw, bool Assign, bool InDouble) {
   if (Raw.find_first_of("\\\"'$`~") == StringRef::npos)
     return Raw.str();
   Out O;
-  if (Raw.contains('~'))
+  O.Assign = Assign;
+  if (InDouble)
+    expandInto(O, Raw, true, false);
+  else if (Raw.contains('~'))
     expandInto(O, expandTildes(S, Raw, Assign), false, false);
   else
     expandInto(O, Raw, false, false);
@@ -1980,6 +1992,7 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
     return 128 + S.deadly();
   if (auto It = Traps.find(13); It != Traps.end())
     return S.fail(Args[0], "write error: Broken pipe");
+  S.Signaled = true;
   if (Handled || Args[0] == "echo" || Args[0] == "printf")
     doExit(141);
   return 141;
@@ -2757,13 +2770,9 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
     }
     for (; I < N; ++I) {
       size_t B = P;
-      if (I + 1 == N) {
-        S.set(Args[I], StringRef(Line).slice(B, E));
-        break;
-      }
       while (P < E && !IsSep(P))
         ++P;
-      S.set(Args[I], StringRef(Line).slice(B, P));
+      size_t End = P;
       while (P < E && IsWS(P))
         ++P;
       if (P < E && IsSep(P)) {
@@ -2771,6 +2780,10 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
         while (P < E && IsWS(P))
           ++P;
       }
+      // The last one takes all that is left, if that is more than one field.
+      if (I + 1 == N && P < E)
+        End = E;
+      S.set(Args[I], StringRef(Line).slice(B, End));
     }
     return Eof;
   }

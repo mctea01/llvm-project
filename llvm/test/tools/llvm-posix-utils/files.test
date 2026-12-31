@@ -179,5 +179,26 @@ cp -r kl/ kc; cat kc/x; ls -d kc/kl 2> /dev/null; cp -s k/x kc; echo $?
 # CHECK-NEXT:data
 # CHECK-NEXT:cp: cannot create link 'kc/x': a relative source needs a target in this directory
 # CHECK-NEXT:1
+# Nothing is left of the names that are only there while something is replaced.
+mkdir n; cd n; echo 1 > a; ln a p; ln -s a l; ln -P l q
+ln -f a p; ln -f l q; ln -sf a p; cp --remove-destination a p; install a p; echo $?; ls -A; cat a p
+# CHECK-NEXT:0
+# CHECK-NEXT:a
+# CHECK-NEXT:l
+# CHECK-NEXT:p
+# CHECK-NEXT:q
+# CHECK-NEXT:1
+# CHECK-NEXT:1
+ln a h; cp -l a h; echo $?; cp -n a a; echo $?; cp a h; echo $?; ln -s none d; cp -f a d; echo $?; readlink d
+# CHECK-NEXT:0
+# CHECK-NEXT:0
+# CHECK-NEXT:cp: 'a' and 'h' are the same file
+# CHECK-NEXT:1
+# CHECK-NEXT:cp: not writing through dangling symlink 'd'
+# CHECK-NEXT:1
+# CHECK-NEXT:none
+mkdir v; ln -s v dl; ln dl dm; readlink dm; install -T a dl; cat dl; ls v; cd ..
+# CHECK-NEXT:v
+# CHECK-NEXT:1
 echo end
 # CHECK-NEXT:end

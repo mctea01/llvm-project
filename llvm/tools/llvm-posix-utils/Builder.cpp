@@ -61,8 +61,7 @@ std::string Make::vpath(StringRef Name, size_t *Rank) {
 
 static bool listed(const StringSet<> &Names, const Strings &Patterns,
                    StringRef Name) {
-  return Names.count(Name) ||
-         llvm::any_of(Patterns, [&](const std::string &P) {
+  return Names.count(Name) || llvm::any_of(Patterns, [&](const std::string &P) {
            return patternMatch(P, Name, nullptr);
          });
 }

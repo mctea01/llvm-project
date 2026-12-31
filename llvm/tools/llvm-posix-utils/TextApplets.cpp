@@ -100,15 +100,18 @@ static int doEcho(ShellState &S, const Strings &Args) {
   return 0;
 }
 
+/// Before the character whose code is the number.
+static bool isQuote(char C) { return C == '\'' || C == '"'; }
+
 /// The number that S starts with, as strtoll() reads it, or the code of a
 /// character after a quote.  Bits beyond a signed number are kept.
 static unsigned long long printfInt(ShellState &S, const std::string &V,
                                     int &RC) {
   if (V.empty())
     return 0;
-  if ((V[0] == '\'' || V[0] == '"') && V.size() > 1) {
+  if (isQuote(V[0])) {
     size_t I = 1;
-    return decodeChar(V, I);
+    return V.size() > 1 ? decodeChar(V, I) : 0;
   }
   char *End;
   errno = 0;
@@ -238,8 +241,12 @@ static int doPrintf(ShellState &S, const Strings &Args) {
       case 'A': {
         std::string V = Next();
         char *End = nullptr;
-        double D = std::strtod(V.c_str(), &End);
-        if (!V.empty() && (*End || End == V.c_str()))
+        double D = 0;
+        if (!V.empty() && isQuote(V[0]))
+          D = printfInt(S, V, RC);
+        else
+          D = std::strtod(V.c_str(), &End);
+        if (End && !V.empty() && (*End || End == V.c_str()))
           RC = S.fail("printf", V + ": expected a numeric value");
         Format("", D);
         break;
@@ -253,8 +260,11 @@ static int doPrintf(ShellState &S, const Strings &Args) {
           Stop = !expandEscapes(V, E, true);
           V = std::move(E);
         }
-        if (C == 'c')
+        if (C == 'c') {
           Prec = 1;
+          if (V.empty())
+            V = '\0';
+        }
         if (Prec >= 0 && size_t(Prec) < V.size())
           V.resize(Prec);
         std::string Fill(size_t(Width) > V.size() ? Width - V.size() : 0, ' ');
@@ -309,7 +319,7 @@ static int compareNumbers(StringRef A, StringRef B) {
 }
 
 /// Compares the way versions are read: digits as numbers, '~' before all else.
-static int compareVersions(StringRef A, StringRef B) {
+static int compareVersionParts(StringRef A, StringRef B) {
   auto Order = [](StringRef V) {
     return V.empty() || isDigit(V[0]) ? 0
            : isAlpha(V[0])            ? (unsigned char)V[0]
@@ -331,6 +341,37 @@ static int compareVersions(StringRef A, StringRef B) {
       return C;
   }
   return 0;
+}
+
+/// The same for names of files, as the manual of GNU coreutils describes it.
+static int compareVersions(StringRef A, StringRef B) {
+  // Hidden files come first, and before them these.
+  auto Rank = [](StringRef V) {
+    return V.empty()            ? 0
+           : V == "."           ? 1
+           : V == ".."          ? 2
+           : V.starts_with(".") ? 3
+                                : 4;
+  };
+  int X = Rank(A), Y = Rank(B);
+  if (X != Y || X < 3)
+    return X - Y;
+  // Without suffixes like ".tar.gz" first.
+  auto Stem = [](StringRef V) {
+    size_t End = V.size();
+    for (size_t I = End; --I > 0;) { // the dot of a hidden file is no suffix
+      if (V[I] == '.') {
+        if (I + 1 == End || !(isAlpha(V[I + 1]) || V[I + 1] == '~'))
+          break;
+        End = I;
+      } else if (!isAlnum(V[I]) && V[I] != '~') {
+        break;
+      }
+    }
+    return V.take_front(End);
+  };
+  int C = compareVersionParts(Stem(A), Stem(B));
+  return C ? C : compareVersionParts(A, B);
 }
 
 static int compareSizes(StringRef A, StringRef B) {
@@ -437,6 +478,31 @@ static int doSort(ShellState &S, const Strings &Args) {
       }
       Keys.push_back(K);
     }
+  // Each of these is an order of its own.
+  auto Conflict = [](StringRef Flags) {
+    std::string L;
+    for (char C : StringRef("dfghiMnV"))
+      if (Flags.contains(C))
+        L += C;
+    StringRef Kinds = Flags.find_first_of("di") != StringRef::npos ? "V" : "";
+    unsigned N = !Kinds.empty();
+    for (char C : StringRef("ghMn"))
+      N += Flags.contains(C);
+    N += Kinds.empty() && Flags.contains('V');
+    return N > 1 ? L : "";
+  };
+  std::string Bad = Keys.empty() ? Conflict(Global) : "";
+  for (const Key &K : Keys)
+    if (Bad.empty())
+      Bad = Conflict(K.Flags);
+  if (Bad.empty() && (O.has('c') || O.has('C'))) {
+    if (O.has('o'))
+      Bad = O.has('c') ? "co" : "Co";
+    else if (O.has('c') && O.has('C'))
+      Bad = "cC";
+  }
+  if (!Bad.empty())
+    return S.fail("sort", "options '-" + Bad + "' are incompatible", 2);
   bool HasSep = O.has('t');
   char Sep = 0;
   if (HasSep) {
@@ -513,10 +579,11 @@ static int doSort(ShellState &S, const Strings &Args) {
       C = compareFloats(A, B);
     else if (Flags.contains('M'))
       C = compareMonths(A, B);
-    else if (Flags.contains('V'))
+    else if (Flags.find_first_of("dif") != StringRef::npos) {
+      std::string X = Filter(A, Flags), Y = Filter(B, Flags);
+      C = Flags.contains('V') ? compareVersions(X, Y) : StringRef(X).compare(Y);
+    } else if (Flags.contains('V'))
       C = compareVersions(A, B);
-    else if (Flags.find_first_of("dif") != StringRef::npos)
-      C = StringRef(Filter(A, Flags)).compare(Filter(B, Flags));
     else
       C = A.compare(B);
     return Flags.contains('r') ? -C : C;
@@ -662,6 +729,8 @@ static int doUniq(ShellState &S, const Strings &Args) {
                 {"skip-chars", 's'},
                 {"check-chars", 'w'}}))
     return 1;
+  if (O.has('D') && O.has('c'))
+    return S.fail("uniq", "options -D and -c cannot be used together");
   if (O.Rest.size() > 2)
     return S.fail("uniq", "extra operand '" + O.Rest[2] + "'");
   size_t Fields = 0, Skip = 0, Check = StringRef::npos;
@@ -710,7 +779,7 @@ static int doUniq(ShellState &S, const Strings &Args) {
     if (N && (O.has('i') ? Part(L).equals_insensitive(Part(Prev))
                          : Part(L) == Part(Prev))) {
       if (O.has('D')) {
-        if (N == 1)
+        if (N == 1 && !O.has('u'))
           W->put(Prev + Delim);
         W->put(L);
         W->put(Delim);

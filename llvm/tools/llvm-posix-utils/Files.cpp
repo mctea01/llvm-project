@@ -11,6 +11,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/Signals.h"
 #include <atomic>
 #include <functional>
 #include <set>
@@ -162,6 +163,15 @@ std::error_code moveEntry(const std::string &From, const std::string &To) {
     return std::error_code();
   return std::error_code(errno, std::generic_category());
 #endif
+}
+
+std::error_code replaceEntry(const std::string &New, const std::string &To) {
+  std::error_code EC = moveEntry(New, To);
+  // Nothing moves if both are names of one file already.
+  if (EC || fileExists(New))
+    removeTree(New);
+  sys::DontRemoveFileOnSignal(New);
+  return EC;
 }
 
 /// Links counts those that led here.
@@ -541,12 +551,21 @@ static std::error_code transfer(const FileRef &In, const FileRef &Out) {
   return N < 0 ? takeReadError() : std::error_code();
 }
 
+/// A name for what is to take the place of P.
 static std::string temporaryName(const std::string &P) {
   static std::atomic<unsigned> Number;
   std::string Dir = sys::path::parent_path(P).str();
   return joinPath(Dir, ".gmake-" +
                            std::to_string(sys::Process::getProcessId()) + "-" +
                            std::to_string(++Number));
+}
+
+/// True if both are one entry of a directory, by whatever way, and not two
+/// names of a file.
+static bool sameEntry(const std::string &P, const std::string &Q) {
+  std::string X, Y;
+  return !realPath(P, MissingParts::None, X) &&
+         !realPath(Q, MissingParts::None, Y) && X == Y;
 }
 
 FileRef openTemporary(const std::string &P, std::string &Name, std::string *Err,
@@ -560,6 +579,8 @@ FileRef openTemporary(const std::string &P, std::string &Name, std::string *Err,
     if (!F && !fileExists(Name))
       break;
   }
+  if (F)
+    sys::RemoveFileOnSignal(Name);
   return F;
 }
 
@@ -571,7 +592,8 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
   if (!In)
     return fail("cannot open " + quote(From) + " for reading: " + Err);
   fs::file_status Old;
-  bool Exists = !fs::status(B, Old);
+  // With Replace a link goes, and not what it leads to.
+  bool Exists = !(Replace && isLink(B)) && !fs::status(B, Old);
   bool Plain = St.type() == fs::file_type::regular_file;
   unsigned New =
       (NoMode || !Plain ? 0666 : unsigned(St.permissions()) & 0777) & ~S.Umask;
@@ -595,7 +617,7 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
     if (!Force || Device)
       return fail("cannot create regular file " + quote(To) + ": " + Err);
   }
-  if (!Exists && isLink(B) && !Replace && !Force)
+  if (!Exists && isLink(B) && !Replace)
     return fail("not writing through dangling symlink " + quote(To));
   // Another name, until all is there.
   std::string Tmp;
@@ -604,15 +626,15 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
     return fail("cannot create regular file " + quote(To) + ": " + Err);
   std::error_code EC = transfer(In, Out);
   Out.reset();
-  if (!EC) {
-    attributes(Tmp, St, New);
-    EC = moveEntry(Tmp, B);
-  }
   if (EC) {
     removeEntry(Tmp);
+    sys::DontRemoveFileOnSignal(Tmp);
     return Failed(EC);
   }
-  return true;
+  attributes(Tmp, St, New);
+  In.reset(); // To may be another name of it, which Windows then keeps
+  EC = replaceEntry(Tmp, B);
+  return EC ? Failed(EC) : true;
 }
 
 bool Copier::copyDirectory(const std::string &From, const std::string &To,
@@ -680,21 +702,23 @@ bool Copier::copy(const std::string &From, const std::string &To,
 
   fs::file_status Old;
   if (fileExists(B)) {
-    if (isRealDirectory(B) || (fs::is_directory(B) && !Link))
+    if (isRealDirectory(B) || (fs::is_directory(B) && !Link && !Replace))
       return fail("cannot overwrite directory " + quote(To) +
                   " with non-directory " + quote(From));
     bool OldLink = isLink(B);
     bool Known = !fs::status(B, Old, !(Link && OldLink));
-    if (Known && Old.getUniqueID() == St.getUniqueID() &&
-        !(Replace && !Link && OldLink))
+    if (NoClobber && !(How == Data && !Link && OldLink && !Known))
+      return true;
+    bool Same = Known && Old.getUniqueID() == St.getUniqueID();
+    if (Same && How == HardLinks)
+      return true; // that is what was asked for
+    if (Same && !(Replace && !Link && (OldLink || !sameEntry(A, B))))
       return fail(quote(From) + " and " + quote(To) + " are the same file");
     // A link must not replace the file it leads to.
     fs::file_status Behind;
     if (Link && !OldLink && Known && !fs::status(A, Behind) &&
         Behind.getUniqueID() == Old.getUniqueID())
       return fail(quote(From) + " and " + quote(To) + " are the same file");
-    if (NoClobber)
-      return true;
     if (Update && Known &&
         Old.getLastModificationTime() >= St.getLastModificationTime())
       return true;
@@ -1006,11 +1030,15 @@ int doMv(ShellState &S, const Strings &Args) {
                   Old.getUniqueID() == St.getUniqueID();
 #ifdef _WIN32
       // Only the case of the name changes: go through another name.
-      if (Same && cleanPath(PA) != cleanPath(PT)) {
+      if (std::string X = cleanPath(PA), Y = cleanPath(PT);
+          Same && X != Y && pathKey(X) == pathKey(Y)) {
         std::string Tmp = temporaryName(PT);
         std::error_code EC = moveEntry(PA, Tmp);
-        if (!EC)
+        if (!EC) {
           EC = moveEntry(Tmp, PT);
+          if (EC)
+            moveEntry(Tmp, PA);
+        }
         if (EC)
           CannotMove(EC.message());
         continue;
@@ -1144,11 +1172,11 @@ int doLn(ShellState &S, const Strings &Args) {
   }
   int RC = 0;
   std::set<std::string> Made;
-  // One entry of a directory, by whatever way; not two names of a file.
-  auto SameEntry = [](const std::string &P, const std::string &Q) {
-    std::string X, Y;
-    return !realPath(P, MissingParts::None, X) &&
-           !realPath(Q, MissingParts::None, Y) && X == Y;
+  // The names of one file.  A hard link is made to a symbolic link itself.
+  auto SameFile = [&](const std::string &P, const std::string &Q) {
+    fs::file_status X, Y;
+    return !fs::status(P, X, O.has('L')) && !fs::status(Q, Y, false) &&
+           X.getUniqueID() == Y.getUniqueID();
   };
   for (const std::string &A : O.Rest) {
     std::string T = Into ? joinPath(To, baseName(A)) : To;
@@ -1161,7 +1189,8 @@ int doLn(ShellState &S, const Strings &Args) {
     std::string Old = O.has('s') && !isAbsolute(A) && !O.has('r')
                           ? S.path(joinPath(sys::path::parent_path(T), A))
                           : S.path(A);
-    if (!O.has('s') && fs::is_directory(Old)) {
+    if (!O.has('s') &&
+        (O.has('L') ? fs::is_directory(Old) : isRealDirectory(Old))) {
       Fail(A + ": hard link not allowed for directory");
       continue;
     }
@@ -1171,12 +1200,11 @@ int doLn(ShellState &S, const Strings &Args) {
     if (fileExists(PT)) {
       // A symbolic link in place of what it leads to would lead to itself.  Its
       // source counts from where it is, but may be meant from here.
-      bool Same = !isLink(PT) &&
-                  (O.has('s') ? SameEntry(Old, PT) || SameEntry(S.path(A), PT)
-                              : fs::equivalent(Old, PT));
-      if (Same) {
+      bool Itself =
+          !isLink(PT) && (sameEntry(Old, PT) || sameEntry(S.path(A), PT));
+      if (Itself || (!O.has('s') && SameFile(Old, PT))) {
         // Two names of one file are what was asked for.
-        if (O.has('s') || !O.has('f') || SameEntry(Old, PT))
+        if (Itself || !O.has('f'))
           Fail(quote(A) + " and " + quote(T) + " are the same file");
         continue;
       }
@@ -1197,6 +1225,7 @@ int doLn(ShellState &S, const Strings &Args) {
         continue;
       }
       New = temporaryName(PT);
+      sys::RemoveFileOnSignal(New);
     }
     std::error_code EC;
     if (O.has('s')) {
@@ -1229,10 +1258,10 @@ int doLn(ShellState &S, const Strings &Args) {
       // Windows lets no directory replace anything.
       if (fs::is_directory(New) || fs::is_directory(PT))
         EC = removeEntry(PT);
-      if (!EC)
-        EC = moveEntry(New, PT);
       if (EC)
         removeTree(New);
+      else
+        EC = replaceEntry(New, PT);
     }
     if (EC)
       Fail(StringRef("failed to create ") + (O.has('s') ? "symbolic" : "hard") +

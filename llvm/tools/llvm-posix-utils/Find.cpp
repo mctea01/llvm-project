@@ -169,7 +169,7 @@ private:
 bool Find::primary(bool On) {
   if (I >= A.size())
     return error("expected an expression");
-  On &= !Parsing;
+  On &= !Parsing && !Quit;
   std::string P = A[I++];
   if (P == "(") {
     bool V = listExpr(On);
@@ -239,14 +239,15 @@ bool Find::primary(bool On) {
     return count(P, T, (St.getSize() + Unit - 1) / Unit);
   }
   if (P == "-mtime" || P == "-mmin") {
-    auto Age = std::chrono::duration_cast<std::chrono::seconds>(
-                   Now - St.getLastModificationTime())
-                   .count();
+    auto Age = Now - St.getLastModificationTime();
     std::string T = arg(P);
+    using namespace std::chrono;
     if (P == "-mtime")
-      return count(P, T, Age / 86400);
+      return count(P, T, duration_cast<seconds>(Age).count() / 86400);
     // A minute that has begun counts, but "-N" is about the age itself.
-    return count(P, T, (Age + (StringRef(T).starts_with("-") ? 0 : 59)) / 60);
+    return count(P, T,
+                 StringRef(T).starts_with("-") ? floor<minutes>(Age).count()
+                                               : ceil<minutes>(Age).count());
   }
   if (P == "-perm") {
     std::string T = arg(P);
@@ -303,7 +304,6 @@ bool Find::primary(bool On) {
     return true;
   }
   if (P == "-quit") {
-    HasAction = true;
     Quit |= On;
     return true;
   }
@@ -369,6 +369,14 @@ void Find::flushBatch(Batch &B) {
     RC = 1;
 }
 
+/// Where the last part of a path starts, which keeps one '/' at its end.
+static size_t baseStart(StringRef P) {
+  StringRef R = P.rtrim('/');
+  if (R.empty())
+    return P.size() - 1;
+  return R.rfind('/') + 1;
+}
+
 void Find::print(StringRef F) {
   std::string Out;
   for (size_t J = 0; J < F.size(); ++J) {
@@ -393,11 +401,15 @@ void Find::print(StringRef F) {
       Out += Path;
       break;
     case 'f':
-      Out += baseName(Path).empty() ? Path : baseName(Path);
+      Out += Path.substr(baseStart(Path));
       break;
     case 'h': {
-      size_t E = StringRef(Path).rtrim('/').rfind('/');
-      Out += E == StringRef::npos ? "." : Path.substr(0, E);
+      if (!StringRef(Path).contains('/'))
+        Out += '.';
+      else if (size_t B = baseStart(Path))
+        Out += Path.substr(0, B - 1);
+      else
+        Out += Path.substr(0, Path.size() - 1);
       break;
     }
     case 'P':
@@ -477,7 +489,7 @@ void Find::walk(const std::string &P, int D, std::vector<fs::UniqueID> &Above) {
     St = Mine;
     Link = MyLink;
     Depth = D;
-    if (eval() && !HasAction && !Bad) {
+    if (eval() && !HasAction && !Bad && !Quit) {
       W.put(P);
       W.put('\n');
     }
@@ -591,17 +603,19 @@ int doXargs(ShellState &S, const Strings &Args) {
   bool Insert = O.has('I');
   if (O.has('0') || O.has('d')) {
     std::string D;
-    if (O.has('0'))
-      D = std::string(1, '\0');
-    else
-      expandEscapes(O.value('d'), D, false);
+    for (const auto &F : O.Found) { // the last one counts
+      if (F.first == '0')
+        D = std::string(1, '\0');
+      else if (F.first == 'd')
+        expandEscapes(F.second, D = "", false);
+    }
     if (D.size() != 1)
       return S.fail("xargs", "the delimiter must be a single byte");
     StringRef T = In;
     T.consume_back(D);
     if (!In.empty())
       for (StringRef X : llvm::split(T, D))
-        Items.push_back({X.str(), true});
+        Items.push_back({X.split('\0').first.str(), true});
   } else {
     std::string Cur;
     bool Have = false, Done = false;
@@ -613,8 +627,6 @@ int doXargs(ShellState &S, const Strings &Args) {
         return;
       if (Have)
         Items.push_back({Cur, Line});
-      else if (Line && !Items.empty())
-        Items.back().second = true;
       Cur.clear();
       Have = false;
     };
@@ -622,7 +634,7 @@ int doXargs(ShellState &S, const Strings &Args) {
       char C = In[I];
       // With -I an item is a line, without the blanks in front.
       if (C == '\n' || (!Insert && isSpace(C))) {
-        // A blank at the end of a line continues it.
+        // A blank at the end of a line continues it, past empty ones as well.
         End(C == '\n' && (I == 0 || (In[I - 1] != ' ' && In[I - 1] != '\t')));
         continue;
       }
@@ -718,8 +730,8 @@ int doXargs(ShellState &S, const Strings &Args) {
       if (R == 255) {
         RC = 124;
         Stop = true;
-      } else if (R == 126 || R == 127 || R > 128) {
-        RC = R > 128 ? 125 : R;
+      } else if (R == 126 || R == 127 || Sub.Signaled) {
+        RC = Sub.Signaled ? 125 : R;
         Stop = true;
       } else if (!Stop) {
         RC = 123;

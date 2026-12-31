@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "llvm/Support/Signals.h"
 #include "Shell.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Process.h"
@@ -281,6 +282,7 @@ void watchInterruptions(std::function<void()> Wake) {
 }
 
 void dieOf(int Signal) {
+  sys::RunInterruptHandlers(); // removes temporary files
   // What an interrupted program returns to cmd.exe.
   ::TerminateProcess(::GetCurrentProcess(),
                      Signal == 2 ? STATUS_CONTROL_C_EXIT : 128 + Signal);
@@ -313,6 +315,7 @@ static void pressedAgain(int Signal) {
     Harder = SIGKILL;
     break;
   default:
+    sys::RunInterruptHandlers();
     ::signal(Signal, SIG_DFL);
     ::raise(Signal);
   }
@@ -362,6 +365,7 @@ void watchInterruptions(std::function<void()> Wake) {
 }
 
 void dieOf(int Signal) {
+  sys::RunInterruptHandlers(); // removes temporary files
   ::signal(Signal, SIG_DFL);
   sigset_t Set;
   ::sigemptyset(&Set);

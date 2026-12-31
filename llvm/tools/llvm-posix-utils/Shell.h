@@ -276,6 +276,8 @@ private:
   class Impl;
   std::unique_ptr<Impl> I;
 };
+/// The end of the character, quoted string or expansion that starts at I.
+size_t skipQuoted(StringRef S, size_t I);
 /// The end of the $(...), ${...}, $((...)) or `...` that starts at I.
 size_t skipExpansion(StringRef S, size_t I);
 /// The same within double quotes.

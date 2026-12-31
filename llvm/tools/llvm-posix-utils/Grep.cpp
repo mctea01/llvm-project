@@ -37,6 +37,7 @@ private:
   Strings Include, Exclude, ExcludeDir;
   size_t Max = ~size_t(0), Before = 0, After = 0;
   bool Names = false, AnyMatch = false, Printed = false;
+  char List = 0; // l or L
   int RC = 0;
 
   bool number(StringRef V, size_t &N) {
@@ -138,8 +139,11 @@ void Grep::collect(const std::string &F, bool Top) {
     for (sys::fs::directory_iterator I(P, EC), E; I != E && !EC;
          I.increment(EC))
       Kids.push_back(sys::path::filename(I->path()).str());
-    if (EC && !O.has('s'))
-      RC = S.fail("grep", F + ": " + EC.message(), 2);
+    if (EC) {
+      if (!O.has('s'))
+        S.fail("grep", F + ": " + EC.message());
+      RC = 2;
+    }
     llvm::sort(Kids);
     for (const std::string &K : Kids)
       collect(F == "." && O.Rest.empty() ? K : joinPath(F, K), false);
@@ -200,7 +204,7 @@ bool Grep::file(const std::string &F, FileRef In) {
   char Delim = O.has('z') ? '\0' : '\n';
   std::string Name = F == "-" ? "(standard input)" : F;
   LineReader R(std::move(In), &W, Delim);
-  bool Lines = !O.has('q') && !O.has('l') && !O.has('L') && !O.has('c');
+  bool Lines = !O.has('q') && !List && !O.has('c');
   struct Line {
     size_t N;
     uint64_t At;
@@ -251,7 +255,7 @@ bool Grep::file(const std::string &F, FileRef In) {
     AnyMatch = true;
     if (O.has('q'))
       return false;
-    if (O.has('l') || O.has('L'))
+    if (List)
       break;
     if (!Lines) {
       if (Count >= Max)
@@ -276,8 +280,8 @@ bool Grep::file(const std::string &F, FileRef In) {
     if (Count >= Max && !Rest)
       break;
   }
-  if (O.has('l') || O.has('L')) {
-    if (O.has('l') ? Count > 0 : !Count) {
+  if (List) {
+    if (!O.has('q') && (List == 'l') == (Count > 0)) {
       W.put(Name);
       W.put(O.has('Z') ? '\0' : '\n');
     }
@@ -292,6 +296,10 @@ bool Grep::file(const std::string &F, FileRef In) {
 int Grep::run() {
   for (const auto &F : O.Found) {
     switch (F.first) {
+    case 'l':
+    case 'L':
+      List = F.first;
+      break;
     case 'm':
       if (!number(F.second, Max))
         return 2;
@@ -438,6 +446,7 @@ struct Expr {
   const Strings &A;
   size_t I = 1;
   bool Bad = false;
+  unsigned Skip = 0; // the value of an operand that does not count
   bool Bytes = byteLocale(S);
 
   void fail(StringRef M) {
@@ -450,7 +459,7 @@ struct Expr {
   }
   long long number(StringRef V) {
     long long N = 0;
-    if (!isInt(V, N))
+    if (!isInt(V, N) && !Skip)
       fail("non-integer argument");
     return N;
   }
@@ -465,7 +474,10 @@ struct Expr {
     std::string L = andExpr();
     while (at("|")) {
       ++I;
+      bool Known = !isNull(L);
+      Skip += Known;
       std::string R = andExpr();
+      Skip -= Known;
       L = !isNull(L) ? L : !isNull(R) ? R : "0";
     }
     return L;
@@ -474,7 +486,10 @@ struct Expr {
     std::string L = compare();
     while (at("&")) {
       ++I;
+      bool Known = isNull(L);
+      Skip += Known;
       std::string R = compare();
+      Skip -= Known;
       L = !isNull(L) && !isNull(R) ? L : "0";
     }
     return L;
@@ -503,6 +518,8 @@ struct Expr {
       bool Plus = A[I++] == "+";
       std::string R = product();
       long long X = number(L), Y = number(R), Z;
+      if (Skip)
+        continue;
       if (Plus ? AddOverflow(X, Y, Z) : SubOverflow(X, Y, Z))
         fail("integer result too large");
       L = std::to_string(Z);
@@ -515,6 +532,8 @@ struct Expr {
       char O = A[I++][0];
       std::string R = matchExpr();
       long long X = number(L), Y = number(R), Z = 0;
+      if (Skip)
+        continue;
       if (O != '*' && Y == 0) {
         fail("division by zero");
         return "0";
@@ -531,6 +550,8 @@ struct Expr {
     return L;
   }
   std::string match(const std::string &V, const std::string &P) {
+    if (Skip)
+      return "";
     std::string Err;
     auto Q =
         PosixRegex::compile(P, Bytes ? unsigned(PosixRegex::Bytes) : 0u, &Err);

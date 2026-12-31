@@ -11,6 +11,7 @@
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/Path.h"
 #include <array>
+#include <set>
 
 #ifndef _WIN32
 #include <grp.h>
@@ -488,6 +489,9 @@ private:
     bool Hard;
   };
   void makeLink(const PendingLink &L);
+  /// False if a link leads from the directory of P to one that is not in Dir.
+  bool isBelow(StringRef P);
+  std::set<std::string> Below; // directories known to be there
   void finish(const std::string &P, const Member &M, bool Link);
   std::string describe(const Member &M);
 };
@@ -745,7 +749,23 @@ bool Tar::get(char *P, size_t N) {
   return true;
 }
 
+bool Tar::isBelow(StringRef P) {
+  std::string Up = sys::path::parent_path(P).str(), Top, Real;
+  if (P == Dir || Up == Dir || Below.count(Up))
+    return true;
+  if (realPath(Dir, MissingParts::Any, Top) ||
+      realPath(Up, MissingParts::Any, Real))
+    return false;
+  if (Real != Top && !StringRef(Top).ends_with("/"))
+    Top += "/";
+  if (Real != Top && !StringRef(Real).starts_with(Top))
+    return false;
+  Below.insert(Up);
+  return true;
+}
+
 void Tar::makeLink(const PendingLink &L) {
+  Below.clear();
   std::error_code EC;
   if (L.Hard)
     EC = fs::create_hard_link(L.To, L.Path);
@@ -1022,6 +1042,8 @@ int Tar::extract() {
         bool Leaves = To == ".." || StringRef(To).starts_with("../");
         if (Through) {
           fail(M.Name + ": Cannot open: Not a directory");
+        } else if (!Absolute && !isBelow(P)) {
+          fail(M.Name + ": Cannot open: a link leads out of the directory");
         } else if (M.Type == '5') {
           // It replaces a file, and also a link to a directory, through which
           // the members would go somewhere else.
@@ -1034,7 +1056,8 @@ int Tar::extract() {
             fail(M.Name + ": Cannot mkdir: " + EC.message());
           else
             Dirs.push_back({P, M});
-        } else if (M.Type == '1' && !Absolute && Leaves) {
+        } else if (M.Type == '1' && !Absolute &&
+                   (Leaves || !isBelow(joinPath(Dir, To)))) {
           fail(M.Name + ": Link leaves the directory");
         } else if (M.Type == '1' && fileExists(P) &&
                    joinPath(Dir, Absolute ? Link : To) == P) {
