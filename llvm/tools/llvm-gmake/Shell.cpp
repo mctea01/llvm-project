@@ -392,6 +392,7 @@ public:
   std::map<int, std::string> Traps; // 0: EXIT
   int TrapStatus = -1;              // in the EXIT trap
   unsigned Substitutions = 0, CurLine = 0;
+  int SubstStatus = 0;
   std::vector<std::unique_ptr<BackgroundJob>> Jobs;
   std::vector<llvm::thread> Helpers;
   bool ExpandError = false;
@@ -947,7 +948,8 @@ std::string Interp::commandOutput(StringRef Script) {
   while ((N = readFD(R->fd(), Buf, sizeof(Buf))) > 0)
     Out.append(Buf, N);
   T.join();
-  S.Status = RC;
+  // "$?" in the rest of the command is still that of the command before.
+  SubstStatus = RC;
   ++Substitutions;
 #ifdef _WIN32
   // Native programs end lines with CR LF.
@@ -1786,8 +1788,8 @@ int Interp::simple(const Node &N) {
       doExit(2);
     }
     // The status of the last command substitution, if there was one.
-    if (F != Exit && Ran == Substitutions)
-      S.Status = 0;
+    if (F != Exit)
+      S.Status = Ran == Substitutions ? 0 : SubstStatus;
     return S.Status;
   }
   S.Status = Before;
@@ -2095,13 +2097,14 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
       D = *H;
     }
     std::string New = cleanPath(S.path(D));
-    if (!D.empty() && !sys::fs::is_directory(New))
-      return S.fail(S.Arg0, "cd: can't cd to " + D, 2);
     if (Real) {
+      // Links first and ".." after that, unlike without -P.
       SmallString<128> R;
-      if (!sys::fs::real_path(New, R))
+      if (!sys::fs::real_path(joinPath(S.Cwd, D), R))
         New = cleanPath(R);
     }
+    if (!D.empty() && !sys::fs::is_directory(New))
+      return S.fail(S.Arg0, "cd: can't cd to " + D, 2);
     S.set("OLDPWD", S.Cwd);
     S.Cwd = New;
     S.set("PWD", New);

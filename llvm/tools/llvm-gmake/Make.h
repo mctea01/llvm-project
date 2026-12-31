@@ -346,7 +346,7 @@ private:
   void waitForJobs();
   /// Ends the program after an interruption.
   [[noreturn]] void endInterrupted();
-  void touch(Target &T);
+  bool touch(Target &T);
   void removeIntermediates(const Strings &Goals);
   bool implicitRule(Target &T, unsigned Depth);
   bool patternRule(Target &T, unsigned Depth, StringRef Name);

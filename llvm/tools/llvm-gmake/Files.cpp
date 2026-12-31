@@ -530,6 +530,20 @@ static std::string temporaryName(const std::string &P) {
                            std::to_string(++Number));
 }
 
+FileRef openTemporary(const std::string &P, std::string &Name, std::string *Err,
+                      unsigned Umask) {
+  // Whoever may write to the directory can guess the name: what is there
+  // already, as a link to another place, is left alone.
+  FileRef F;
+  for (unsigned I = 0; !F && I < 1000; ++I) {
+    Name = temporaryName(P);
+    F = openFile(Name, OpenMode::New, Err, Umask);
+    if (!F && !fileExists(Name))
+      break;
+  }
+  return F;
+}
+
 bool Copier::copyFile(const std::string &From, const std::string &To,
                       const fs::file_status &St) {
   std::string B = S.path(To), Err;
@@ -562,8 +576,8 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
   if (!Exists && isLink(B) && !Replace && !Force)
     return fail("not writing through dangling symlink " + quote(To));
   // Another name, until all is there.
-  std::string Tmp = temporaryName(B);
-  FileRef Out = openFile(Tmp, OpenMode::Write, &Err, 077);
+  std::string Tmp;
+  FileRef Out = openTemporary(B, Tmp, &Err, 077);
   if (!Out)
     return fail("cannot create regular file " + quote(To) + ": " + Err);
   std::error_code EC = transfer(In, Out);

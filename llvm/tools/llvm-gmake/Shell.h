@@ -58,7 +58,8 @@ private:
 };
 using FileRef = std::shared_ptr<File>;
 
-enum class OpenMode { Read, Write, Append, ReadWrite };
+/// New fails if the name exists, also as a link.
+enum class OpenMode { Read, Write, New, Append, ReadWrite };
 /// umask of this process.
 unsigned currentUmask();
 /// A new file gets the permissions that Umask leaves, which may be the one of a

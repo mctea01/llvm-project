@@ -7,10 +7,10 @@
 //===----------------------------------------------------------------------===//
 
 #include "Applets.h"
+#include "Files.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Process.h"
-#include <atomic>
 #include <map>
 #include <optional>
 
@@ -1016,8 +1016,6 @@ int Sed::lines() {
   return -1;
 }
 
-static std::atomic<unsigned> TempNumber;
-
 int Sed::run(const Strings &L) {
   if (!finish())
     return 1;
@@ -1044,10 +1042,8 @@ int Sed::run(const Strings &L) {
       continue;
     }
     // The file itself changes only once the new one is complete.
-    std::string Err, Tmp = P + ".sed-" +
-                           std::to_string(sys::Process::getProcessId()) + "-" +
-                           std::to_string(++TempNumber);
-    FileRef F = openFile(Tmp, OpenMode::Write, &Err, S.Umask);
+    std::string Err, Tmp;
+    FileRef F = openTemporary(P, Tmp, &Err, S.Umask);
     if (!F)
       return S.fail("sed", "couldn't open temporary file " + Tmp + ": " + Err,
                     4);

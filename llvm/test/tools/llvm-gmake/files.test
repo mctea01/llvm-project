@@ -92,5 +92,19 @@ done
 printf 'SHELL = /bin/bash\nall: ; @if [[ ab == a* ]]; then echo yes; fi\n' > m
 if [ -x /bin/bash ]; then llvm-gmake -f m; else echo yes; fi
 # CHECK-NEXT:yes
+# The new file is never written through a link somebody else put there.
+mkdir w; cd w; echo keep > victim; echo a > s; echo a > t
+for i in 1 2 3 4 5 6 7 8 9; do ln -s victim .gmake-$$-$i; done
+cp s d; sed -i s/a/b/ t; cat d t victim; ls -l d t | cut -c1-1; cd ..
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:keep
+# CHECK-NEXT:-
+# CHECK-NEXT:-
+# -P follows links before "..".
+mkdir -p real/sub; ln -s real/sub up; (cd up/..; [ "$PWD" = "$OLDPWD" ] && echo same)
+(cd -P up/..; basename "$PWD")
+# CHECK-NEXT:same
+# CHECK-NEXT:real
 echo end
 # CHECK-NEXT:end

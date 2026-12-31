@@ -47,6 +47,11 @@ make -f recurse.mk -n; make -f recurse.mk -t; make -f recurse.mk -q call; echo $
 # CHECK-NEXT:0
 old sub; touch newer; make -f recurse.mk -q call; echo $?
 # CHECK-NEXT:1
+make -f notouch.mk -t; echo $?; ls done
+# CHECK-NEXT:touch missing/out
+# CHECK-NEXT:llvm-gmake: cannot touch 'missing/out': {{.*}}
+# CHECK-NEXT:2
+# CHECK-NEXT:ls: cannot access 'done': {{.*}}
 
 # Errors: what runs comes to an end first.
 make -f error.mk -j2; echo $?
@@ -118,6 +123,10 @@ MAKEFLAGS += --no-print-directory
 top: call ; echo top
 call: ; @$(MAKE) -f recurse.mk sub
 sub: $(wildcard newer) ; echo sub
+
+#--- notouch.mk
+done: missing/out ; echo no
+missing/out: ; echo no
 
 #--- error.mk
 all: slow bad

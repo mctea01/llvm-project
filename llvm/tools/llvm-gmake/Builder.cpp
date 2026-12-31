@@ -1497,23 +1497,31 @@ int runRecipeLine(StringRef Text, const std::string &Shell,
   return RC;
 }
 
-/// What -t does instead of a recipe.
-void Make::touch(Target &T) {
+/// What -t does instead of a recipe; false where it fails.
+bool Make::touch(Target &T) {
   if (T.Phony)
-    return;
+    return true;
   say("touch " + T.Name + "\n");
   AnyCommands = true;
   if (Opts.DryRun)
-    return;
-  if (StringRef L, M; splitMember(T.Path, L, M)) {
-    if (!touchMember(joinPath(Cwd, L), M))
-      complain(Program + ": cannot touch '" + T.Name + "'\n");
-    return;
-  }
+    return true;
   std::string Err, P = joinPath(Cwd, T.Name);
-  if (!openFile(P, OpenMode::Append, &Err) ||
-      setFileTimes(P, FileTime(), FileTime()))
-    complain(Program + ": cannot touch '" + T.Name + "': " + Err + "\n");
+  bool Ok;
+  if (StringRef L, M; splitMember(T.Path, L, M)) {
+    Ok = touchMember(joinPath(Cwd, L), M);
+  } else if ((Ok = openFile(P, OpenMode::Append, &Err) != nullptr)) {
+    if (std::error_code EC = setFileTimes(P, FileTime(), FileTime())) {
+      Err = EC.message();
+      Ok = false;
+    }
+  }
+  if (!Ok) {
+    complain(Program + ": cannot touch '" + T.Name + "'" +
+             (Err.empty() ? "" : ": " + Err) + "\n");
+    T.Failed = true;
+    StopStarting |= !Opts.KeepGoing;
+  }
+  return Ok;
 }
 
 bool Make::oneJob() const {

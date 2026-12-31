@@ -30,6 +30,9 @@ std::error_code removeEntry(const std::string &P);
 std::error_code removeTree(const std::string &P);
 /// rename(): what is at To gives way unless it is a directory with files.
 /// std::errc::cross_device_link for another file system.
+/// A new file beside P, to be moved there once it is complete.
+FileRef openTemporary(const std::string &P, std::string &Name, std::string *Err,
+                      unsigned Umask);
 std::error_code moveEntry(const std::string &From, const std::string &To);
 /// The path without links.  Of what does not exist, Missing says how much may
 /// be missing: nothing, the last part or any part.

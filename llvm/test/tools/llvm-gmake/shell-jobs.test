@@ -36,6 +36,11 @@ trap 'echo usr' USR1; kill -USR1 $$; trap '' TERM; kill $$; trap - USR1 TERM; ec
 false | true; echo $?; set -o pipefail; false | true; echo $?; set +o pipefail
 # CHECK-NEXT:0
 # CHECK-NEXT:1
+false; echo "$(echo a)" $?; x=$(exit 3); echo $?; true; x=$(false) y=$?; echo $y; $(exit 4); echo $?
+# CHECK-NEXT:a 1
+# CHECK-NEXT:3
+# CHECK-NEXT:0
+# CHECK-NEXT:4
 set -C; echo 1 > c; echo 2 > c; echo 3 >| c; cat c; set +C
 # CHECK-NEXT:run.sh: cannot create c: File exists
 # CHECK-NEXT:3

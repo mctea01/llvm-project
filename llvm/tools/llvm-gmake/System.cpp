@@ -73,6 +73,10 @@ FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
     Access = GENERIC_WRITE;
     Create = CREATE_ALWAYS;
     break;
+  case OpenMode::New:
+    Access = GENERIC_WRITE;
+    Create = CREATE_NEW;
+    break;
   case OpenMode::Append:
     Access = FILE_APPEND_DATA | SYNCHRONIZE;
     Create = OPEN_ALWAYS;
@@ -211,6 +215,9 @@ FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
     break;
   case OpenMode::Write:
     Flags |= O_WRONLY | O_CREAT | O_TRUNC;
+    break;
+  case OpenMode::New:
+    Flags |= O_WRONLY | O_CREAT | O_EXCL;
     break;
   case OpenMode::Append:
     Flags |= O_WRONLY | O_CREAT | O_APPEND;
