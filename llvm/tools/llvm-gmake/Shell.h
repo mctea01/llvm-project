@@ -22,10 +22,15 @@
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/ErrorOr.h"
+#include "llvm/Support/thread.h"
+#include <atomic>
+#include <chrono>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <vector>
 
@@ -66,16 +71,75 @@ std::error_code makeDirectory(const std::string &Path, bool Parents,
 bool makePipe(FileRef &Read, FileRef &Write);
 /// Returns the bytes read, 0 at the end and -1 on an error.
 long readFD(int FD, char *Buf, size_t N);
-bool writeFD(int FD, StringRef S);
+/// A pipe that nobody reads any more gives std::errc::broken_pipe.
+bool writeFD(int FD, StringRef S, std::error_code *EC = nullptr);
+/// Gives back the last N bytes read, if FD is a file.
+void unreadFD(int FD, size_t N);
 FileRef stdFile(int N);
 
+/// What a process of a shell is: the shell itself, or a job in the background.
+/// All of them run on threads of this process, so they have numbers of their
+/// own, and what "kill" sends to one of those comes here.
+struct ShellProcess {
+  std::atomic<long long> Pid{0};
+  std::atomic<int> Signal{0};
+  std::atomic<unsigned> Trapped{0}; // one bit for each signal
+  std::atomic<long long> Child{0};  // a native program it waits for
+  std::atomic<bool> Native{false};  // Pid is the one of that program
+  std::atomic<bool> Done{false};
+  int Status = 0;
+
+  /// Gives it a number, unless it has one.
+  static void identify(const std::shared_ptr<ShellProcess> &P,
+                       long long Native = 0);
+};
+/// The first shell of this process has its number, unless that is reserved.
+void reserveProcessNumber();
+
+/// The number of a signal, by name or number; -1 for an unknown one.
+int signalNumber(StringRef Name);
+StringRef signalName(int N);
+/// kill(): also for the numbers of shells.
+std::error_code sendSignal(long long Pid, int Signal);
+
+/// From now on SIGINT, SIGTERM and SIGHUP end this process no more; Wake is
+/// called on another thread when one of them came.
+void watchInterruptions(std::function<void()> Wake);
+/// The signal that came, or 0.
+int interruption();
+/// Ends this process the way the signal would have.
+[[noreturn]] void dieOf(int Signal);
+/// Programs that are running.
+size_t childCount();
+void signalChildren(int Signal);
+/// Waits for the time or until Stop; false for the latter.  Every signal has
+/// it look again.
+bool waitUntil(std::chrono::steady_clock::time_point T,
+               llvm::function_ref<bool()> Stop);
+/// Has waitUntil() look again.
+void wakeWaiters();
+/// Jobs that this process has to wait for before it ends.
+/// Runs Fn on a thread that can go very deep.
+int runOnLargeStack(llvm::function_ref<int()> Fn);
+/// If this process is no more than a shell with a trap for it, that is all that
+/// an interruption does.
+bool takeInterruption();
+void noteBackground(const std::shared_ptr<ShellProcess> &P);
+void finishBackground();
+/// Keeps the list for signalChildren().
+void noteChild(long long Pid, bool Running);
+
 /// Runs a native program and waits for it.  FDs are its descriptors 0, 1 and
-/// 2 (null: closed).  Returns the exit status, 128+signal, or -1 with *Err
-/// when it cannot be started.
+/// 2 (null: closed); More has those a shell opened besides them, which only
+/// POSIX systems pass on.  Returns the exit status, 128+signal (and then sets
+/// *Signaled), or -1 with *Err when it cannot be started.
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
                const FileRef (&FDs)[3], std::string *Err,
-               unsigned Umask = currentUmask());
+               unsigned Umask = currentUmask(),
+               const std::map<int, FileRef> *More = nullptr,
+               const std::shared_ptr<ShellProcess> &Shell = nullptr,
+               bool *Signaled = nullptr);
 
 /// The character at I of a UTF-8 string; I moves behind it.  A byte that is
 /// no UTF-8 is a character of its own.
@@ -125,8 +189,9 @@ struct Redirect {
   int FD = -1;
   enum Kind { In, Out, Append, InOut, DupIn, DupOut, HereDoc } K = In;
   Word Target;
-  std::string Body;   // HereDoc
-  bool Expand = true; // HereDoc without a quoted delimiter
+  std::string Body;     // HereDoc
+  bool Expand = true;   // HereDoc without a quoted delimiter
+  bool Clobber = false; // ">|"
 };
 
 struct Node;
@@ -168,10 +233,27 @@ struct Node {
   unsigned Line = 0;
 };
 
-/// Parses a script.  Returns null and sets *Err on a syntax error.
-NodeRef parseShell(StringRef Text, std::string *Err);
+/// Parses a script line by line, as a shell reads it: what comes after "exit"
+/// need be no script, and an alias counts for the lines after it.
+class ShellParser {
+public:
+  /// Bash: the script is for bash, so what would mean something else here is
+  /// an error.
+  ShellParser(StringRef Text, bool Bash,
+              const std::map<std::string, std::string> *Aliases = nullptr);
+  ~ShellParser();
+  /// The commands of the next line; null at the end, or with *Err set after a
+  /// syntax error.
+  NodeRef next(std::string *Err);
+
+private:
+  class Impl;
+  std::unique_ptr<Impl> I;
+};
 /// The end of the $(...), ${...}, $((...)) or `...` that starts at I.
 size_t skipExpansion(StringRef S, size_t I);
+/// The same within double quotes.
+size_t skipQuotedExpansion(StringRef S, size_t I);
 bool isName(StringRef S);
 
 //===----------------------------------------------------------------------===//
@@ -187,6 +269,7 @@ struct ShellVar {
 
 class ShellState {
 public:
+  /// A new shell, with the descriptors of this process.
   ShellState();
 
   /// Runs a script and returns its exit status.
@@ -207,6 +290,16 @@ public:
   void err(StringRef S);
   /// Reports "name: message" on descriptor 2 and returns 1.
   int fail(StringRef Name, StringRef Message, int RC = 1);
+  /// Sleeps; 128 plus the signal that ended it, or 0.
+  int sleep(double Seconds);
+  /// The signal that ends this shell, or 0.
+  int deadly() const;
+  /// Sets an option by its letter or its name; false if there is none.
+  bool option(StringRef Name, bool On);
+  /// Takes the options of sh from I on.
+  bool parseOptions(const Strings &Args, size_t &I, bool &Command, bool &Stdin);
+  /// Has signals come to traps, also when this process is only a shell.
+  void needSignals();
 
   std::string Cwd;
   std::map<std::string, ShellVar> Vars;
@@ -215,12 +308,29 @@ public:
   Strings Positional;
   std::string Arg0 = "sh";
   int Status = 0;
+  /// The running command wrote to a pipe that nobody reads any more, or could
+  /// not write for another reason.
+  bool Broken = false;
+  std::error_code WriteError;
   /// Of this shell only: others run in the same process.
   unsigned Umask = currentUmask();
   /// What "local" replaced, for each function that is running.
   std::vector<std::map<std::string, std::optional<ShellVar>>> Locals;
   bool ErrExit = false, NoUnset = false, XTrace = false, NoGlob = false,
-       NoExec = false;
+       NoExec = false, PipeFail = false, AllExport = false, NoClobber = false;
+  /// The script is for bash, which is not there.
+  bool Bash = false;
+  std::map<std::string, std::string> Aliases;
+  /// "$$": also in subshells the one of the shell itself.
+  long long Pid = 0;
+  /// "$!"
+  long long LastJob = 0;
+  std::shared_ptr<ShellProcess> Process;
+  /// The last command was ended by a signal.
+  bool Signaled = false;
+  bool Interrupted = false; // its trap for an interruption of make has run
+  unsigned Ignored = 0;     // the signals with an empty trap
+  unsigned Depth = 0;       // of commands in each other
 
 private:
   friend class Interp;
@@ -230,7 +340,8 @@ private:
 /// descriptors 0 to 2, and returns its exit status.
 int runShellScript(StringRef Script, const std::string &Cwd, const Strings &Env,
                    const FileRef (&FDs)[3], const Strings &Args = {},
-                   StringRef Flags = "");
+                   const Strings &Options = {}, bool Bash = false,
+                   bool *Signaled = nullptr);
 
 /// fnmatch(): '*' and '?' match '/' unless PathName is set.  A backslash
 /// quotes the next character.
@@ -253,6 +364,8 @@ void registerTextApplets(llvm::StringMap<Applet> &M);
 bool parseMode(StringRef M, unsigned Old, bool Dir, unsigned &Mode,
                unsigned Umask);
 int evalTest(ShellState &S, const Strings &Args, StringRef Name);
+/// Opens a file for reading ("-": descriptor 0, null if that is closed).
+FileRef openInput(ShellState &S, StringRef Name, std::string *Err);
 /// Reads a whole file ("-": descriptor 0).
 bool slurp(ShellState &S, StringRef Name, std::string &Out, std::string *Err);
 int doAwk(ShellState &S, const Strings &Args);

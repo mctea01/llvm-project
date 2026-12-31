@@ -1,0 +1,911 @@
+//===- Find.cpp - find, xargs and ls --------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "Files.h"
+#include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/Path.h"
+#include <atomic>
+#include <functional>
+#include <mutex>
+
+#ifndef _WIN32
+#include <grp.h>
+#include <pwd.h>
+#include <sys/stat.h>
+#endif
+
+using namespace llvm;
+namespace fs = llvm::sys::fs;
+
+namespace gmake {
+
+static char typeLetter(const fs::file_status &St, bool Link) {
+  if (Link)
+    return 'l';
+  switch (St.type()) {
+  case fs::file_type::directory_file:
+    return 'd';
+  case fs::file_type::symlink_file:
+    return 'l';
+  case fs::file_type::block_file:
+    return 'b';
+  case fs::file_type::character_file:
+    return 'c';
+  case fs::file_type::fifo_file:
+    return 'p';
+  case fs::file_type::socket_file:
+    return 's';
+  default:
+    return 'f';
+  }
+}
+
+static std::string linkTarget(const std::string &P) {
+  SmallString<256> L;
+  if (fs::readlink(P, L))
+    return "";
+  return std::string(L);
+}
+
+//===----------------------------------------------------------------------===//
+// find
+//===----------------------------------------------------------------------===//
+
+namespace {
+class Find {
+public:
+  Find(ShellState &S, const Strings &A) : S(S), A(A), W(S) {}
+  int run();
+
+private:
+  ShellState &S;
+  const Strings &A;
+  Writer W;
+  size_t Start = 0, I = 0;
+  bool Parsing = true; // the first time: look for errors, do nothing
+  bool Bad = false, HasAction = false, DepthFirst = false, SameDevice = false;
+  enum { Never, Operands, Always } Follow = Never;
+  int MaxDepth = 1 << 30, MinDepth = 0;
+  int RC = 0;
+  bool Quit = false;
+  const std::chrono::system_clock::time_point Now =
+      std::chrono::system_clock::now();
+
+  // The file under test.
+  std::string Path, Root;
+  fs::file_status St;
+  bool Link = false, Prune = false;
+  int Depth = 0;
+
+  /// The commands of -exec ... +, by where they stand.
+  struct Batch {
+    Strings Command, Files;
+    size_t Length = 0;
+  };
+  std::map<size_t, Batch> Batches;
+
+  bool error(const Twine &M) {
+    if (!Bad)
+      S.fail("find", M.str());
+    Bad = true;
+    return false;
+  }
+  bool eval() {
+    I = Start;
+    bool V = I >= A.size() || orExpr(true);
+    if (Parsing && I < A.size())
+      return error("unexpected '" + A[I] + "'");
+    return V;
+  }
+  bool at(StringRef X, StringRef Y) {
+    return I < A.size() && (A[I] == X || A[I] == Y);
+  }
+  bool orExpr(bool On) {
+    bool V = andExpr(On);
+    while (at("-o", "-or") && !Bad) {
+      ++I;
+      bool R = andExpr(On && !V);
+      V = V || R;
+    }
+    return V;
+  }
+  bool andExpr(bool On) {
+    bool V = notExpr(On);
+    while (I < A.size() && !at("-o", "-or") && A[I] != ")" && !Bad) {
+      if (at("-a", "-and"))
+        ++I;
+      bool R = notExpr(On && V);
+      V = V && R;
+    }
+    return V;
+  }
+  bool notExpr(bool On) {
+    if (at("!", "-not")) {
+      ++I;
+      return !notExpr(On);
+    }
+    return primary(On);
+  }
+  std::string arg(StringRef P) {
+    if (I < A.size())
+      return A[I++];
+    error("missing argument to '" + P + "'");
+    return "";
+  }
+  /// +N, -N or N against V.
+  bool count(StringRef P, StringRef T, int64_t V) {
+    char Sign = T.empty() ? 0 : T[0];
+    if (Sign == '+' || Sign == '-')
+      T = T.drop_front();
+    int64_t N = 0;
+    if (T.getAsInteger(10, N))
+      return error("invalid argument '" + T + "' to '" + P + "'");
+    return Sign == '+' ? V > N : Sign == '-' ? V < N : V == N;
+  }
+  bool primary(bool On);
+  bool execute(bool On, StringRef P);
+  void flushBatch(Batch &B);
+  void print(StringRef Format);
+  void walk(const std::string &P, int D, std::vector<fs::UniqueID> &Above);
+};
+} // namespace
+
+bool Find::primary(bool On) {
+  if (I >= A.size())
+    return error("expected an expression");
+  On &= !Parsing;
+  std::string P = A[I++];
+  if (P == "(") {
+    bool V = orExpr(On);
+    if (I >= A.size() || A[I] != ")")
+      return error("missing ')'");
+    ++I;
+    return V;
+  }
+  StringRef Base = StringRef(Path).rtrim('/').rsplit('/').second;
+  if (Base.empty())
+    Base = Path;
+  if (P == "-name")
+    return globMatch(arg(P), Base);
+  if (P == "-iname")
+    return globMatch(StringRef(arg(P)).lower(), Base.lower());
+  if (P == "-path" || P == "-wholename")
+    return globMatch(arg(P), Path);
+  if (P == "-ipath" || P == "-iwholename")
+    return globMatch(StringRef(arg(P)).lower(), StringRef(Path).lower());
+  if (P == "-type") {
+    std::string T = arg(P);
+    bool V = false;
+    for (StringRef X : llvm::split(T, ',')) {
+      if (X.size() != 1 || !StringRef("bcdpfls").contains(X[0]))
+        return error("unknown argument to -type: " + X);
+      V |= X[0] == typeLetter(St, Link);
+    }
+    return V;
+  }
+  if (P == "-newer" || P == "-newermm" || P == "-mnewer") {
+    std::string R = arg(P);
+    fs::file_status RS;
+    if (std::error_code EC = fs::status(S.path(R), RS))
+      return error("'" + R + "': " + EC.message());
+    return St.getLastModificationTime() > RS.getLastModificationTime();
+  }
+  if (P == "-empty") {
+    if (St.type() == fs::file_type::directory_file && !Link) {
+      Strings Kids;
+      return On && !listDirectory(S.path(Path), Kids) && Kids.empty();
+    }
+    return St.type() == fs::file_type::regular_file && St.getSize() == 0;
+  }
+  if (P == "-size") {
+    std::string T = arg(P);
+    uint64_t Unit = 512;
+    if (!T.empty() && isAlpha(T.back())) {
+      Unit = StringSwitch<uint64_t>(StringRef(T).take_back(1))
+                 .Case("c", 1)
+                 .Case("w", 2)
+                 .Case("b", 512)
+                 .Case("k", 1024)
+                 .Case("M", 1024 * 1024)
+                 .Case("G", 1024 * 1024 * 1024)
+                 .Default(0);
+      T.pop_back();
+    }
+    if (!Unit)
+      return error("invalid argument to -size");
+    return count(P, T, (St.getSize() + Unit - 1) / Unit);
+  }
+  if (P == "-mtime" || P == "-mmin") {
+    auto Age = std::chrono::duration_cast<std::chrono::seconds>(
+                   Now - St.getLastModificationTime())
+                   .count();
+    return count(P, arg(P), P == "-mtime" ? Age / 86400 : (Age + 59) / 60);
+  }
+  if (P == "-perm") {
+    std::string T = arg(P);
+    char Sign = T.empty() ? 0 : T[0];
+    if (Sign == '-' || Sign == '/')
+      T.erase(0, 1);
+    unsigned Want, Have = St.permissions() & 07777;
+    if (!parseMode(T, 0, false, Want, 0))
+      return error("invalid mode '" + T + "'");
+    return Sign == '-'   ? (Have & Want) == Want
+           : Sign == '/' ? !Want || (Have & Want)
+                         : Have == Want;
+  }
+  if (P == "-links")
+    return count(P, arg(P), St.getLinkCount());
+  if (P == "-maxdepth" || P == "-mindepth") {
+    std::string T = arg(P);
+    int V = 0;
+    if (StringRef(T).getAsInteger(10, V) || V < 0)
+      return error("invalid argument '" + T + "' to '" + P + "'");
+    (P == "-maxdepth" ? MaxDepth : MinDepth) = V;
+    return true;
+  }
+  if (P == "-depth" || P == "-d")
+    return DepthFirst = true;
+  if (P == "-xdev" || P == "-mount")
+    return SameDevice = true;
+  if (P == "-follow") {
+    Follow = Always;
+    return true;
+  }
+  if (P == "-true" || P == "-noleaf")
+    return true;
+  if (P == "-false")
+    return false;
+  if (P == "-print" || P == "-print0") {
+    HasAction = true;
+    if (On) {
+      W.put(Path);
+      W.put(P == "-print" ? '\n' : '\0');
+    }
+    return true;
+  }
+  if (P == "-printf") {
+    HasAction = true;
+    std::string F = arg(P);
+    if (Parsing || On)
+      print(F);
+    return true;
+  }
+  if (P == "-prune") {
+    Prune |= On;
+    return true;
+  }
+  if (P == "-quit") {
+    HasAction = true;
+    Quit |= On;
+    return true;
+  }
+  if (P == "-delete") {
+    HasAction = DepthFirst = true;
+    if (!On || Path == ".")
+      return true;
+    std::error_code EC = removeEntry(S.path(Path));
+    if (EC)
+      RC = S.fail("find", "cannot delete '" + Path + "': " + EC.message());
+    return !EC;
+  }
+  if (P == "-exec" || P == "-execdir")
+    return execute(On, P);
+  return error("unsupported predicate '" + P + "'");
+}
+
+bool Find::execute(bool On, StringRef P) {
+  if (P == "-execdir")
+    return error("unsupported predicate '" + P + "'");
+  HasAction = true;
+  size_t Where = I;
+  Strings C;
+  while (I < A.size() && A[I] != ";" &&
+         !(A[I] == "+" && !C.empty() && C.back() == "{}"))
+    C.push_back(A[I++]);
+  if (I >= A.size() || C.empty())
+    return error("missing argument to '" + P + "'");
+  bool Many = A[I++] == "+";
+  if (!On)
+    return true;
+  W.flush();
+  if (Many) {
+    Batch &B = Batches[Where];
+    C.pop_back();
+    B.Command = std::move(C);
+    B.Files.push_back(Path);
+    B.Length += Path.size() + 1;
+    if (B.Length > 24000)
+      flushBatch(B);
+    return true;
+  }
+  for (std::string &X : C)
+    for (size_t J = 0; (J = X.find("{}", J)) != std::string::npos;
+         J += Path.size())
+      X.replace(J, 2, Path);
+  ShellState Sub = S;
+  return Sub.runCommand(C) == 0;
+}
+
+void Find::flushBatch(Batch &B) {
+  if (B.Files.empty())
+    return;
+  Strings C = B.Command;
+  C.insert(C.end(), B.Files.begin(), B.Files.end());
+  B.Files.clear();
+  B.Length = 0;
+  ShellState Sub = S;
+  if (Sub.runCommand(C))
+    RC = 1;
+}
+
+void Find::print(StringRef F) {
+  std::string Out;
+  for (size_t J = 0; J < F.size(); ++J) {
+    if (F[J] == '\\' && J + 1 < F.size()) {
+      size_t N = 2;
+      while (N < 4 && J + N < F.size() && isDigit(F[J + 1]) &&
+             isDigit(F[J + N]))
+        ++N;
+      expandEscapes(F.substr(J, N), Out, false);
+      J += N - 1;
+      continue;
+    }
+    if (F[J] != '%' || J + 1 >= F.size()) {
+      Out += F[J];
+      continue;
+    }
+    switch (F[++J]) {
+    case '%':
+      Out += '%';
+      break;
+    case 'p':
+      Out += Path;
+      break;
+    case 'f':
+      Out += baseName(Path).empty() ? Path : baseName(Path);
+      break;
+    case 'h': {
+      size_t E = StringRef(Path).rtrim('/').rfind('/');
+      Out += E == StringRef::npos ? "." : Path.substr(0, E);
+      break;
+    }
+    case 'P':
+      Out += StringRef(Path).drop_front(Root.size()).ltrim('/');
+      break;
+    case 'H':
+      Out += Root;
+      break;
+    case 's':
+      Out += std::to_string(St.getSize());
+      break;
+    case 'd':
+      Out += std::to_string(Depth);
+      break;
+    case 'm':
+      raw_string_ostream(Out) << format("%o", St.permissions() & 07777);
+      break;
+    case 'y':
+      Out += typeLetter(St, Link);
+      break;
+    case 'l':
+      Out += Link ? linkTarget(S.path(Path)) : "";
+      break;
+    case 'T': {
+      ZonedTime Z;
+      if (J + 1 >= F.size() ||
+          !zonedTime(St.getLastModificationTime(), S.get("TZ"), false, Z)) {
+        error("unsupported time in the format of -printf");
+        return;
+      }
+      if (F[++J] == '@') {
+        raw_string_ostream(Out) << static_cast<long long>(Z.Seconds) << '.'
+                                << format("%09u0", Z.Nanoseconds);
+      } else if (F[J] == 'S') {
+        Out += formatTime("%S.%N0", Z);
+      } else {
+        Out += formatTime(std::string("%") + F[J], Z);
+      }
+      break;
+    }
+    default:
+      error("unsupported directive '%" + Twine(F[J]) +
+            "' in the format of -printf");
+      return;
+    }
+  }
+  if (!Parsing)
+    W.put(Out);
+}
+
+void Find::walk(const std::string &P, int D, std::vector<fs::UniqueID> &Above) {
+  std::string Full = S.path(P);
+  bool Through = Follow == Always || (Follow == Operands && D == 0);
+  fs::file_status Mine;
+  bool MyLink = isLink(Full);
+  if (MyLink && Through && !fs::status(Full, Mine))
+    MyLink = false;
+  else if (std::error_code EC = fs::status(Full, Mine, false)) {
+    RC = S.fail("find", "'" + P + "': " + EC.message());
+    return;
+  }
+  bool Dir = Mine.type() == fs::file_type::directory_file && !MyLink;
+  fs::UniqueID Id = Mine.getUniqueID();
+  if (Dir && is_contained(Above, Id)) {
+    RC = S.fail("find", "File system loop detected; '" + P +
+                            "' is part of the same file system loop");
+    return;
+  }
+  auto Test = [&] {
+    Prune = false;
+    if (D < MinDepth || Quit)
+      return;
+    Path = P;
+    St = Mine;
+    Link = MyLink;
+    Depth = D;
+    if (eval() && !HasAction && !Bad) {
+      W.put(P);
+      W.put('\n');
+    }
+  };
+  if (!DepthFirst)
+    Test();
+  bool Skip =
+      (Prune && !DepthFirst) || (SameDevice && !Above.empty() &&
+                                 Id.getDevice() != Above.back().getDevice());
+  if (Dir && !Skip && D < MaxDepth && !Quit) {
+    Strings Kids;
+    if (std::error_code EC = listDirectory(Full, Kids))
+      RC = S.fail("find", "'" + P + "': " + EC.message());
+    Above.push_back(Id);
+    for (const std::string &K : Kids) {
+      if (Quit || Bad || !W.ok())
+        break;
+      // "find ./" keeps its one slash.
+      walk(StringRef(P).ends_with("/") ? P + K : P + "/" + K, D + 1, Above);
+    }
+    Above.pop_back();
+  }
+  if (DepthFirst)
+    Test();
+}
+
+int Find::run() {
+  Strings Roots;
+  size_t J = 1;
+  for (; J < A.size(); ++J) {
+    if (A[J] == "-L")
+      Follow = Always;
+    else if (A[J] == "-H")
+      Follow = Operands;
+    else if (A[J] == "-P")
+      Follow = Never;
+    else
+      break;
+  }
+  while (J < A.size() && (A[J].empty() || A[J][0] != '-') && A[J] != "(" &&
+         A[J] != "!")
+    Roots.push_back(A[J++]);
+  if (Roots.empty())
+    Roots.push_back(".");
+  Start = J;
+  Path = ".";
+  // Options and syntax come first, so that nothing is done before an error.
+  eval();
+  if (Bad)
+    return 1;
+  Parsing = false;
+  for (const std::string &R : Roots) {
+    std::vector<fs::UniqueID> Above;
+    Root = R;
+    if (!Quit && !Bad && W.ok())
+      walk(R, 0, Above);
+  }
+  for (auto &B : Batches)
+    flushBatch(B.second);
+  return Bad ? 1 : RC;
+}
+
+int doFind(ShellState &S, const Strings &Args) { return Find(S, Args).run(); }
+
+//===----------------------------------------------------------------------===//
+// xargs
+//===----------------------------------------------------------------------===//
+
+int doXargs(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "0rtxn:I:L:P:d:s:a:",
+               {{"null", '0'},
+                {"no-run-if-empty", 'r'},
+                {"verbose", 't'},
+                {"exit", 'x'},
+                {"max-args", 'n'},
+                {"replace", 'I'},
+                {"max-lines", 'L'},
+                {"max-procs", 'P'},
+                {"delimiter", 'd'},
+                {"max-chars", 's'},
+                {"arg-file", 'a'}},
+               false))
+    return 1;
+  size_t MaxArgs = ~size_t(0), MaxLines = 0, Procs = 1, MaxChars = 24000;
+  for (const auto &F : O.Found) {
+    size_t *N = F.first == 'n'   ? &MaxArgs
+                : F.first == 'L' ? &MaxLines
+                : F.first == 'P' ? &Procs
+                : F.first == 's' ? &MaxChars
+                                 : nullptr;
+    if (!N)
+      continue;
+    if (StringRef(F.second).getAsInteger(10, *N) || (!*N && F.first != 'P'))
+      return S.fail("xargs", "invalid number '" + F.second + "' for -" +
+                                 std::string(1, F.first));
+  }
+  if (Procs == 0 || Procs > 256)
+    Procs = 256;
+  std::string In, Err;
+  std::string Input = O.has('a') ? O.value('a').str() : "-";
+  if (!slurp(S, Input, In, &Err))
+    return S.fail("xargs", Input + ": " + Err);
+
+  // The items, and whether each one ends a line.
+  std::vector<std::pair<std::string, bool>> Items;
+  bool Insert = O.has('I');
+  if (O.has('0') || O.has('d')) {
+    std::string D;
+    if (O.has('0'))
+      D = std::string(1, '\0');
+    else
+      expandEscapes(O.value('d'), D, false);
+    if (D.size() != 1)
+      return S.fail("xargs", "the delimiter must be a single byte");
+    StringRef T = In;
+    T.consume_back(D);
+    if (!In.empty())
+      for (StringRef X : llvm::split(T, D))
+        Items.push_back({X.str(), true});
+  } else {
+    std::string Cur;
+    bool Have = false;
+    auto End = [&](bool Line) {
+      if (Have)
+        Items.push_back({Cur, Line});
+      else if (Line && !Items.empty())
+        Items.back().second = true;
+      Cur.clear();
+      Have = false;
+    };
+    for (size_t I = 0; I < In.size(); ++I) {
+      char C = In[I];
+      // With -I an item is a line, without the blanks in front.
+      if (C == '\n' || (!Insert && isSpace(C))) {
+        // A blank at the end of a line continues it.
+        End(C == '\n' && (I == 0 || (In[I - 1] != ' ' && In[I - 1] != '\t')));
+        continue;
+      }
+      if (Insert && !Have && isSpace(C))
+        continue;
+      Have = true;
+      if (C == '\\' && I + 1 < In.size()) {
+        Cur += In[++I];
+      } else if (C == '\'' || C == '"') {
+        size_t E = In.find_first_of(std::string(1, C) + "\n", I + 1);
+        if (E == std::string::npos || In[E] == '\n')
+          return S.fail("xargs", std::string("unmatched ") +
+                                     (C == '"' ? "double" : "single") +
+                                     " quote");
+        Cur += In.substr(I + 1, E - I - 1);
+        I = E;
+      } else {
+        Cur += C;
+      }
+    }
+    End(true);
+  }
+
+  Strings Cmd = O.Rest;
+  if (Cmd.empty())
+    Cmd.push_back("echo");
+  std::vector<Strings> Lines;
+  if (Insert) {
+    std::string Mark = O.value('I').str();
+    if (Mark.empty())
+      return S.fail("xargs", "-I needs a string to replace");
+    for (const auto &X : Items) {
+      Strings C = Cmd;
+      for (std::string &Word : C)
+        for (size_t J = 0; (J = Word.find(Mark, J)) != std::string::npos;
+             J += X.first.size())
+          Word.replace(J, Mark.size(), X.first);
+      Lines.push_back(std::move(C));
+    }
+  } else {
+    if (Items.empty() && !O.has('r'))
+      Lines.push_back(Cmd);
+    for (size_t I = 0; I < Items.size();) {
+      Strings C = Cmd;
+      size_t Len = 0, NLines = 0;
+      for (size_t K = 0; K < MaxArgs && I < Items.size() &&
+                         (!K || Len + Items[I].first.size() < MaxChars);
+           ++K) {
+        Len += Items[I].first.size() + 1;
+        C.push_back(Items[I].first);
+        if (Items[I++].second && ++NLines == MaxLines && MaxLines)
+          break;
+      }
+      Lines.push_back(std::move(C));
+    }
+  }
+
+  std::atomic<size_t> Next{0};
+  std::atomic<int> RC{0};
+  std::atomic<bool> Stop{false};
+  std::mutex Lock;
+  auto Work = [&] {
+    for (size_t I; !Stop && (I = Next++) < Lines.size();) {
+      ShellState Sub = S;
+      Sub.FDs[0] = openFile("/dev/null", OpenMode::Read, nullptr);
+      if (O.has('t')) {
+        std::lock_guard<std::mutex> G(Lock);
+        Sub.err(llvm::join(Lines[I], " ") + "\n");
+      }
+      int R = Sub.runCommand(Lines[I]);
+      if (!R)
+        continue;
+      if (R == 255) {
+        RC = 124;
+        Stop = true;
+      } else if (R == 126 || R == 127 || R > 128) {
+        RC = R > 128 ? 125 : R;
+        Stop = true;
+      } else if (!Stop) {
+        RC = 123;
+      }
+    }
+  };
+  std::vector<llvm::thread> Threads;
+  for (size_t I = 1; I < std::min(Procs, Lines.size()); ++I)
+    Threads.emplace_back(Work);
+  Work();
+  for (llvm::thread &T : Threads)
+    T.join();
+  return RC;
+}
+
+//===----------------------------------------------------------------------===//
+// ls
+//===----------------------------------------------------------------------===//
+
+namespace {
+class List {
+public:
+  List(ShellState &S, Options &O) : S(S), O(O), W(S) {}
+  int run();
+
+private:
+  ShellState &S;
+  Options &O;
+  Writer W;
+  int RC = 0;
+  struct Item {
+    std::string Name, Path;
+    fs::file_status St;
+    bool Link = false;
+  };
+
+  bool get(const std::string &Name, const std::string &Path, bool Operand,
+           Item &It);
+  void show(std::vector<Item> &Items, bool Total);
+  void directory(const std::string &D);
+  bool First = true, Many = false;
+};
+} // namespace
+
+bool List::get(const std::string &Name, const std::string &Path, bool Operand,
+               Item &It) {
+  It.Name = Name;
+  It.Path = Path;
+  It.Link = isLink(Path);
+  // An operand that is a link to a directory stands for the directory.
+  bool Through =
+      It.Link && (O.has('L') || (Operand && !O.has('l') && !O.has('d') &&
+                                 !O.has('F') && fs::is_directory(Path)));
+  if (Through && !fs::status(Path, It.St)) {
+    It.Link = false;
+    return true;
+  }
+  if (std::error_code EC = fs::status(Path, It.St, false)) {
+    RC = S.fail("ls", "cannot access '" + Name + "': " + EC.message(), 2);
+    return false;
+  }
+  return true;
+}
+
+void List::show(std::vector<Item> &Items, bool Total) {
+  llvm::sort(Items, [&](const Item &A, const Item &B) {
+    if (O.has('S') && A.St.getSize() != B.St.getSize())
+      return A.St.getSize() > B.St.getSize();
+    auto X = O.has('u') ? A.St.getLastAccessedTime()
+                        : A.St.getLastModificationTime();
+    auto Y = O.has('u') ? B.St.getLastAccessedTime()
+                        : B.St.getLastModificationTime();
+    if (O.has('t') && X != Y)
+      return X > Y;
+    return A.Name < B.Name;
+  });
+  if (O.has('r'))
+    std::reverse(Items.begin(), Items.end());
+  bool Long = O.has('l') || O.has('n') || O.has('o') || O.has('g');
+  std::vector<std::vector<std::string>> Rows;
+  uint64_t Blocks = 0;
+  auto Now = std::chrono::system_clock::now();
+  for (const Item &I : Items) {
+    std::vector<std::string> R;
+    char Type = typeLetter(I.St, I.Link);
+    unsigned M = I.St.permissions();
+    if (O.has('i'))
+      R.push_back(std::to_string(I.St.getUniqueID().getFile()));
+    if (Long) {
+      std::string P(1, Type == 'f' ? '-' : Type);
+      for (int B = 8; B >= 0; --B)
+        P += (M >> B) & 1 ? "xwr"[B % 3] : '-';
+      if (M & 04000)
+        P[3] = P[3] == 'x' ? 's' : 'S';
+      if (M & 02000)
+        P[6] = P[6] == 'x' ? 's' : 'S';
+      if (M & 01000)
+        P[9] = P[9] == 'x' ? 't' : 'T';
+      R.push_back(P);
+      R.push_back(std::to_string(I.St.getLinkCount()));
+      std::string User = std::to_string(I.St.getUser()),
+                  Group = std::to_string(I.St.getGroup());
+#ifdef _WIN32
+      User = S.get("USERNAME") ? *S.get("USERNAME") : "user";
+      Group = "None";
+      Blocks += (I.St.getSize() + 1023) / 1024;
+#else
+      if (!O.has('n')) {
+        if (const passwd *E = ::getpwuid(I.St.getUser()))
+          User = E->pw_name;
+        if (const group *E = ::getgrgid(I.St.getGroup()))
+          Group = E->gr_name;
+      }
+      struct ::stat Raw;
+      if (!::lstat(I.Path.c_str(), &Raw))
+        Blocks += Raw.st_blocks / 2;
+#endif
+      if (!O.has('g'))
+        R.push_back(User);
+      if (!O.has('o') && !O.has('G'))
+        R.push_back(Group);
+      R.push_back(std::to_string(I.St.getSize()));
+      auto T = O.has('u') ? I.St.getLastAccessedTime()
+                          : I.St.getLastModificationTime();
+      ZonedTime Z;
+      if (!zonedTime(T, S.get("TZ"), false, Z))
+        zonedTime(T, nullptr, true, Z);
+      // The time of day only for files of the last half year.
+      bool Recent = T <= Now && Now - T < std::chrono::hours(24 * 365 / 2);
+      R.push_back(formatTime(Recent ? "%b %e %H:%M" : "%b %e  %Y", Z));
+    }
+    std::string N = I.Name;
+    if (Long && I.Link)
+      N += " -> " + linkTarget(I.Path);
+    else if (O.has('F') && Type == 'l')
+      N += '@';
+    if ((O.has('F') || O.has('p')) && Type == 'd')
+      N += '/';
+    else if (O.has('F') && Type == 'f' && (M & 0111))
+      N += '*';
+    R.push_back(N);
+    Rows.push_back(std::move(R));
+  }
+  if (Long && Total)
+    W.put("total " + std::to_string(Blocks) + "\n");
+  // Columns: names of users to the left, numbers to the right.
+  std::vector<size_t> Width;
+  for (const auto &R : Rows) {
+    Width.resize(std::max(Width.size(), R.size()));
+    for (size_t C = 0; C + 1 < R.size(); ++C)
+      Width[C] = std::max(Width[C], R[C].size());
+  }
+  for (const auto &R : Rows) {
+    for (size_t C = 0; C + 1 < R.size(); ++C) {
+      std::string Fill(Width[C] - R[C].size(), ' ');
+      W.put(isDigit(R[C][0]) ? Fill + R[C] : R[C] + Fill);
+      W.put(' ');
+    }
+    W.put(R.back());
+    W.put('\n');
+  }
+}
+
+void List::directory(const std::string &D) {
+  if (Many) {
+    if (!First)
+      W.put('\n');
+    W.put(D + ":\n");
+  }
+  First = false;
+  std::string P = S.path(D);
+  Strings Kids;
+  if (std::error_code EC = listDirectory(P, Kids)) {
+    RC = S.fail("ls", "cannot open directory '" + D + "': " + EC.message(), 2);
+    return;
+  }
+  std::vector<Item> Items;
+  auto Add = [&](const std::string &N) {
+    Item It;
+    if (get(N, joinPath(P, N), false, It))
+      Items.push_back(It);
+  };
+  if (O.has('a')) {
+    Add(".");
+    Add("..");
+  }
+  for (const std::string &K : Kids)
+    if (K[0] != '.' || O.has('a') || O.has('A'))
+      Add(K);
+  show(Items, true);
+  if (O.has('R'))
+    for (const Item &It : Items)
+      if (typeLetter(It.St, It.Link) == 'd' && It.Name != "." &&
+          It.Name != "..")
+        directory(joinPath(D, It.Name));
+}
+
+int List::run() {
+  if (O.Rest.empty())
+    O.Rest.push_back(".");
+  std::vector<Item> Plain;
+  Strings Dirs;
+  for (const std::string &F : O.Rest) {
+    Item It;
+    if (!get(F, S.path(F), true, It))
+      continue;
+    if (typeLetter(It.St, It.Link) == 'd' && !O.has('d'))
+      Dirs.push_back(F);
+    else
+      Plain.push_back(It);
+  }
+  First = Plain.empty();
+  show(Plain, false);
+  Many = O.Rest.size() > 1 || O.has('R');
+  llvm::sort(Dirs);
+  if (O.has('r'))
+    std::reverse(Dirs.begin(), Dirs.end());
+  for (const std::string &D : Dirs)
+    directory(D);
+  return RC;
+}
+
+int doLs(ShellState &S, const Strings &Args) {
+  Strings A = Args;
+  for (std::string &X : A)
+    if (X == "--color=auto" || X == "--color=never" || X == "--color=no")
+      X = "-1";
+  Options O;
+  // The output has one name to a line, and names as they are.
+  if (!O.parse(S, A, "1aAdlLtrRFpiSnoguGNU",
+               {{"all", 'a'},
+                {"almost-all", 'A'},
+                {"directory", 'd'},
+                {"recursive", 'R'},
+                {"reverse", 'r'},
+                {"dereference", 'L'},
+                {"classify", 'F'},
+                {"inode", 'i'},
+                {"no-group", 'G'},
+                {"numeric-uid-gid", 'n'},
+                {"literal", 'N'}}))
+    return 2;
+  return List(S, O).run();
+}
+
+} // namespace gmake

@@ -1,0 +1,1603 @@
+//===- Files.cpp - rm, cp, mv, install and the like -----------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "Files.h"
+#include "llvm/Support/Format.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
+#include <atomic>
+#include <functional>
+#include <set>
+
+#ifdef _WIN32
+#include "llvm/Support/Windows/WindowsSupport.h"
+#include "llvm/Support/WindowsError.h"
+#else
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
+
+using namespace llvm;
+namespace fs = llvm::sys::fs;
+
+namespace gmake {
+
+//===----------------------------------------------------------------------===//
+// Helpers
+//===----------------------------------------------------------------------===//
+
+std::string baseName(StringRef P) {
+#ifdef _WIN32
+  P = P.rtrim("/\\");
+  size_t I = P.find_last_of("/\\:");
+#else
+  P = P.rtrim('/');
+  size_t I = P.rfind('/');
+#endif
+  return (I == StringRef::npos ? P : P.substr(I + 1)).str();
+}
+
+/// The path without separators at its end, which would follow a link.
+static std::string bare(const std::string &P) {
+  StringRef R = StringRef(P).rtrim('/');
+  if (R.empty() || R.ends_with(":"))
+    return P;
+  return R.str();
+}
+
+bool isLink(const std::string &P) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 128> W;
+  if (sys::windows::widenPath(bare(P), W))
+    return false;
+  DWORD A = ::GetFileAttributesW(W.data());
+  if (A == INVALID_FILE_ATTRIBUTES || !(A & FILE_ATTRIBUTE_REPARSE_POINT))
+    return false;
+  // Other reparse points, such as files in OneDrive, are no links.
+  WIN32_FIND_DATAW D;
+  HANDLE H = ::FindFirstFileW(W.data(), &D);
+  if (H == INVALID_HANDLE_VALUE)
+    return true;
+  ::FindClose(H);
+  return IsReparseTagNameSurrogate(D.dwReserved0);
+#else
+  fs::file_status St;
+  return !fs::status(bare(P), St, false) &&
+         St.type() == fs::file_type::symlink_file;
+#endif
+}
+
+bool fileExists(const std::string &P, bool Follow) {
+  fs::file_status St;
+  return !fs::status(P, St, Follow) || (!Follow && isLink(P));
+}
+
+bool isRealDirectory(const std::string &P) {
+  return fs::is_directory(P) && !isLink(P);
+}
+
+std::error_code listDirectory(const std::string &P, Strings &Names) {
+  std::error_code EC;
+  for (fs::directory_iterator D(P, EC, false), E; D != E && !EC;
+       D.increment(EC))
+    Names.push_back(sys::path::filename(D->path()).str());
+  llvm::sort(Names);
+  return EC;
+}
+
+std::error_code removeEntry(const std::string &P) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 128> W;
+  if (std::error_code EC = sys::windows::widenPath(bare(P), W))
+    return EC;
+  for (int Try = 0;; ++Try) {
+    DWORD A = ::GetFileAttributesW(W.data());
+    if (A == INVALID_FILE_ATTRIBUTES)
+      return mapWindowsError(::GetLastError());
+    // For a link to a directory, this removes the link.
+    if (A & FILE_ATTRIBUTE_DIRECTORY ? ::RemoveDirectoryW(W.data())
+                                     : ::DeleteFileW(W.data()))
+      return std::error_code();
+    DWORD E = ::GetLastError();
+    if (Try || !(A & FILE_ATTRIBUTE_READONLY) || E == ERROR_DIR_NOT_EMPTY)
+      return mapWindowsError(E);
+    // A read-only file cannot be deleted before it is made writable.
+    ::SetFileAttributesW(W.data(), A & ~FILE_ATTRIBUTE_READONLY);
+  }
+#else
+  if (::remove(bare(P).c_str()) == 0)
+    return std::error_code();
+  return std::error_code(errno, std::generic_category());
+#endif
+}
+
+std::error_code removeTree(const std::string &P) {
+  if (isRealDirectory(P)) {
+    Strings Kids;
+    if (std::error_code EC = listDirectory(P, Kids))
+      return EC;
+    for (const std::string &K : Kids)
+      if (std::error_code EC = removeTree(joinPath(P, K)))
+        return EC;
+  }
+  return removeEntry(P);
+}
+
+std::error_code moveEntry(const std::string &From, const std::string &To) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 128> A, B;
+  if (std::error_code EC = sys::windows::widenPath(bare(From), A))
+    return EC;
+  if (std::error_code EC = sys::windows::widenPath(bare(To), B))
+    return EC;
+  // An empty directory gives way to another one.
+  if (isRealDirectory(From) && isRealDirectory(To) &&
+      !fs::equivalent(From, To) && !::RemoveDirectoryW(B.data()))
+    return mapWindowsError(::GetLastError());
+  // Virus scanners and the like may have the file open for a moment.
+  for (int Try = 0;; ++Try) {
+    if (::MoveFileExW(A.data(), B.data(), MOVEFILE_REPLACE_EXISTING))
+      return std::error_code();
+    DWORD E = ::GetLastError();
+    if (E == ERROR_NOT_SAME_DEVICE)
+      return std::make_error_code(std::errc::cross_device_link);
+    if (Try == 10 || (E != ERROR_SHARING_VIOLATION && E != ERROR_ACCESS_DENIED))
+      return mapWindowsError(E);
+    DWORD Attr = ::GetFileAttributesW(B.data());
+    if (Attr != INVALID_FILE_ATTRIBUTES && (Attr & FILE_ATTRIBUTE_READONLY))
+      ::SetFileAttributesW(B.data(), Attr & ~FILE_ATTRIBUTE_READONLY);
+    ::Sleep(Try * 5);
+  }
+#else
+  if (::rename(bare(From).c_str(), bare(To).c_str()) == 0)
+    return std::error_code();
+  return std::error_code(errno, std::generic_category());
+#endif
+}
+
+std::error_code realPath(const std::string &P, MissingParts Missing,
+                         std::string &Out) {
+  SmallString<256> R;
+  if (!fs::real_path(P, R)) {
+    Out = cleanPath(R);
+    return std::error_code();
+  }
+  std::error_code None =
+      std::make_error_code(std::errc::no_such_file_or_directory);
+  std::string C = bare(P);
+#ifndef _WIN32
+  // A link to what does not exist.
+  if (SmallString<256> L; Missing != MissingParts::None && !fs::readlink(C, L))
+    return realPath(joinPath(sys::path::parent_path(C), L), Missing, Out);
+#endif
+  StringRef Up = sys::path::parent_path(C);
+  if (Missing == MissingParts::None || Up.empty() || Up == C)
+    return None;
+  if (std::error_code EC = realPath(
+          Up.str(),
+          Missing == MissingParts::Last ? MissingParts::None : Missing, Out))
+    return EC;
+  if (Missing == MissingParts::Last && !fs::is_directory(Out))
+    return std::make_error_code(std::errc::not_a_directory);
+  Out = cleanPath(joinPath(Out, sys::path::filename(C)));
+  return std::error_code();
+}
+
+#ifndef _WIN32
+static timespec toTimeSpec(sys::TimePoint<> T) {
+  using namespace std::chrono;
+  auto Sec = floor<seconds>(T);
+  timespec S = {};
+  S.tv_sec = sys::toTimeT(Sec);
+  S.tv_nsec = duration_cast<nanoseconds>(T - Sec).count();
+  return S;
+}
+#endif
+
+std::error_code setFileTimes(const std::string &P, FileTime A, FileTime M,
+                             bool Follow) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 128> W;
+  if (std::error_code EC = sys::windows::widenPath(P, W))
+    return EC;
+  HANDLE H = ::CreateFileW(
+      W.data(), FILE_WRITE_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING,
+      FILE_FLAG_BACKUP_SEMANTICS | (Follow ? 0 : FILE_FLAG_OPEN_REPARSE_POINT),
+      nullptr);
+  if (H == INVALID_HANDLE_VALUE)
+    return mapWindowsError(::GetLastError());
+  // The clock that the file system uses for new files.
+  FILETIME Now;
+  ::GetSystemTimeAsFileTime(&Now);
+  auto Make = [&](const FileTime &T) {
+    return T.K == FileTime::Given ? sys::toFILETIME(T.T) : Now;
+  };
+  FILETIME FA = Make(A), FM = Make(M);
+  std::error_code EC;
+  if (!::SetFileTime(H, nullptr, A.K == FileTime::Keep ? nullptr : &FA,
+                     M.K == FileTime::Keep ? nullptr : &FM))
+    EC = mapWindowsError(::GetLastError());
+  ::CloseHandle(H);
+  return EC;
+#else
+  // UTIME_NOW is the clock that the file system uses for new files.  The time
+  // of day can be ahead of it, and a file made next would then look older.
+  auto Make = [](const FileTime &T) {
+    timespec S = {};
+    if (T.K == FileTime::Given)
+      S = toTimeSpec(T.T);
+    else
+      S.tv_nsec = T.K == FileTime::Now ? UTIME_NOW : UTIME_OMIT;
+    return S;
+  };
+  timespec T[2] = {Make(A), Make(M)};
+  if (::utimensat(AT_FDCWD, P.c_str(), T, Follow ? 0 : AT_SYMLINK_NOFOLLOW))
+    return std::error_code(errno, std::generic_category());
+  return std::error_code();
+#endif
+}
+
+bool askUser(ShellState &S, StringRef Question) {
+  S.err(Question);
+  FileRef In = fdOf(S, 0);
+  std::string L;
+  char C;
+  while (In && readFD(In->fd(), &C, 1) == 1 && C != '\n')
+    L += C;
+  return !L.empty() && (L[0] == 'y' || L[0] == 'Y');
+}
+
+static std::string quote(StringRef P) { return "'" + P.str() + "'"; }
+
+static bool hasOperands(ShellState &S, const Options &O) {
+  if (O.Rest.empty())
+    S.fail(O.Name, "missing operand");
+  return !O.Rest.empty();
+}
+
+//===----------------------------------------------------------------------===//
+// rm, rmdir, mkdir
+//===----------------------------------------------------------------------===//
+
+/// "/", a drive, "." and "..": never removed.
+static bool isProtected(ShellState &S, StringRef P) {
+  StringRef R = P.rtrim('/'), B = R.rsplit('/').second;
+  if (R == "." || R == ".." || B == "." || B == "..")
+    return true;
+  std::string C = cleanPath(S.path(P));
+  return C.empty() || C == "/" ||
+         (C.size() <= 3 && C.size() > 1 && C[1] == ':');
+}
+
+namespace {
+struct Remover {
+  ShellState &S;
+  bool Recursive, Force, Ask, Verbose, EmptyDirs;
+  int RC = 0;
+
+  void fail(const std::string &F, const Twine &Why) {
+    RC = S.fail("rm", "cannot remove " + quote(F) + ": " + Why.str());
+  }
+  /// True if F is gone.
+  bool remove(const std::string &F) {
+    std::string P = S.path(F);
+    bool Dir = isRealDirectory(P);
+    if (Dir && Recursive) {
+      if (Ask && !askUser(S, "rm: descend into directory " + quote(F) + "? "))
+        return false;
+      Strings Kids;
+      if (std::error_code EC = listDirectory(P, Kids)) {
+        fail(F, EC.message());
+        return false;
+      }
+      bool All = true;
+      for (const std::string &K : Kids)
+        All &= remove(joinPath(F, K));
+      if (!All)
+        return false;
+    }
+    if (Ask &&
+        !askUser(S, std::string("rm: remove ") +
+                        (Dir ? "directory " : "file ") + quote(F) + "? "))
+      return false;
+    if (std::error_code EC = removeEntry(P)) {
+      if (Force && EC == std::errc::no_such_file_or_directory)
+        return true;
+      fail(F, EC.message());
+      return false;
+    }
+    if (Verbose)
+      S.out("removed " + std::string(Dir ? "directory " : "") + quote(F) +
+            "\n");
+    return true;
+  }
+};
+} // namespace
+
+int doRm(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "rRfivd\1",
+               {{"recursive", 'r'},
+                {"force", 'f'},
+                {"verbose", 'v'},
+                {"dir", 'd'},
+                {"preserve-root", '\1'}}))
+    return 1;
+  bool Force = false, Ask = false;
+  for (const auto &F : O.Found)
+    if (F.first == 'f' || F.first == 'i') {
+      Force = F.first == 'f';
+      Ask = !Force;
+    }
+  if (O.Rest.empty())
+    return Force ? 0 : S.fail("rm", "missing operand");
+  Remover R{S, O.has('r') || O.has('R'), Force, Ask, O.has('v'), O.has('d')};
+  for (const std::string &F : O.Rest) {
+    std::string P = S.path(F);
+    if (F.empty()) {
+      if (!Force)
+        R.fail(F, "No such file or directory");
+    } else if (isProtected(S, F)) {
+      R.RC = S.fail("rm", "refusing to remove " + quote(F));
+    } else if (!fileExists(P)) {
+      if (!Force)
+        R.fail(F, "No such file or directory");
+    } else if (F.back() == '/' && !isRealDirectory(P)) {
+      // "link/" names what is in the directory, which nobody asked to remove.
+      R.fail(F, "Not a directory");
+    } else if (isRealDirectory(P) && !R.Recursive && !R.EmptyDirs) {
+      R.fail(F, "Is a directory");
+    } else {
+      R.remove(F);
+    }
+  }
+  return R.RC;
+}
+
+int doRmdir(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "pv\1",
+               {{"ignore-fail-on-non-empty", '\1'},
+                {"parents", 'p'},
+                {"verbose", 'v'}}))
+    return 1;
+  if (!hasOperands(S, O))
+    return 1;
+  int RC = 0;
+  for (std::string D : O.Rest) {
+    while (true) {
+      std::string P = S.path(D);
+      if (O.has('v'))
+        S.out("rmdir: removing directory, " + quote(D) + "\n");
+      std::error_code EC =
+          !fileExists(P)
+              ? std::make_error_code(std::errc::no_such_file_or_directory)
+          : !isRealDirectory(P)
+              ? std::make_error_code(std::errc::not_a_directory)
+              : removeEntry(P);
+      if (EC) {
+        Strings Kids;
+        if (!O.has('\1') || listDirectory(P, Kids) || Kids.empty())
+          RC = S.fail("rmdir",
+                      "failed to remove " + quote(D) + ": " + EC.message());
+        break;
+      }
+      D = sys::path::parent_path(StringRef(D).rtrim('/')).str();
+      if (!O.has('p') || D.empty() || D == "/" || D == ".")
+        break;
+    }
+  }
+  return RC;
+}
+
+int doMkdir(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "pm:v",
+               {{"parents", 'p'}, {"mode", 'm'}, {"verbose", 'v'}}))
+    return 1;
+  if (!hasOperands(S, O))
+    return 1;
+  unsigned Mode = 0;
+  if (O.has('m') && !parseMode(O.value('m'), 0777, true, Mode, S.Umask))
+    return S.fail("mkdir", "invalid mode " + quote(O.value('m')));
+  int RC = 0;
+  for (const std::string &D : O.Rest) {
+    std::string P = S.path(D);
+    bool Old = fs::is_directory(P);
+    Strings New;
+    if (O.has('v') && O.has('p'))
+      for (StringRef U = D; !U.empty() && !fs::exists(S.path(U));
+           U = sys::path::parent_path(U))
+        New.push_back(U.str());
+    if (std::error_code EC = makeDirectory(P, O.has('p'), S.Umask)) {
+      RC = S.fail("mkdir",
+                  "cannot create directory " + quote(D) + ": " + EC.message());
+      continue;
+    }
+    if (O.has('m') && !Old)
+      if (std::error_code EC =
+              fs::setPermissions(P, static_cast<fs::perms>(Mode)))
+        RC = S.fail("mkdir", "cannot change permissions of " + quote(D) + ": " +
+                                 EC.message());
+    if (O.has('v') && !Old && New.empty())
+      New.push_back(D);
+    for (const std::string &U : llvm::reverse(New))
+      S.out("mkdir: created directory " + quote(U) + "\n");
+  }
+  return RC;
+}
+
+//===----------------------------------------------------------------------===//
+// Copying
+//===----------------------------------------------------------------------===//
+
+namespace {
+struct Copier {
+  ShellState &S;
+  StringRef Name;
+  bool Recursive = false;
+  bool KeepMode = false, KeepTimes = false, KeepOwner = false,
+       KeepLinks = false; // hard links
+  bool NoMode = false;    // new files as if they came from nowhere
+  bool Force = false, NoClobber = false, Update = false, Verbose = false,
+       Ask = false;
+  bool Replace = false; // a new file takes the place of the old one
+  enum { Always, Operands, Never } Follow = Always;
+  enum { Data, HardLinks, SymLinks } How = Data;
+  int Mode = -1; // what install -m says
+
+  // Where a file with more than one name went.
+  std::map<fs::UniqueID, std::string> Links = {};
+  // The directories above the one that is copied.
+  std::vector<fs::UniqueID> Above = {};
+
+  bool fail(const Twine &M) {
+    S.fail(Name, M.str());
+    return false;
+  }
+  bool copy(const std::string &From, const std::string &To, bool Operand);
+  bool copyDirectory(const std::string &From, const std::string &To,
+                     const fs::file_status &St);
+  bool copyFile(const std::string &From, const std::string &To,
+                const fs::file_status &St);
+  void attributes(const std::string &P, const fs::file_status &St,
+                  unsigned Default);
+  void report(StringRef From, StringRef To) {
+    if (Verbose)
+      S.out(quote(From) + " -> " + quote(To) + "\n");
+  }
+};
+} // namespace
+
+/// True if P is the directory Dir or something below it.
+static bool isInside(const std::string &P, fs::UniqueID Dir) {
+  std::string R;
+  if (realPath(P, MissingParts::Any, R))
+    return false;
+  for (StringRef Q = R; !Q.empty(); Q = sys::path::parent_path(Q)) {
+    fs::file_status St;
+    if (!fs::status(Q, St) && St.getUniqueID() == Dir)
+      return true;
+  }
+  return false;
+}
+
+void Copier::attributes(const std::string &P, const fs::file_status &St,
+                        unsigned Default) {
+#ifndef _WIN32
+  if (KeepOwner && ::lchown(P.c_str(), St.getUser(), St.getGroup()))
+    (void)0; // only root may give a file away
+#endif
+  if (KeepTimes)
+    if (std::error_code EC = setFileTimes(P, St.getLastAccessedTime(),
+                                          St.getLastModificationTime()))
+      fail("preserving times for " + quote(P) + ": " + EC.message());
+  unsigned M = Mode >= 0  ? Mode
+               : KeepMode ? unsigned(St.permissions()) & 07777
+                          : Default;
+  if (std::error_code EC = fs::setPermissions(P, static_cast<fs::perms>(M)))
+    fail("setting permissions for " + quote(P) + ": " + EC.message());
+}
+
+/// Copies what is in a file.
+static std::error_code transfer(const FileRef &In, const FileRef &Out) {
+  std::vector<char> Buf(1 << 17);
+  long N;
+  while ((N = readFD(In->fd(), Buf.data(), Buf.size())) > 0) {
+    std::error_code EC;
+    if (!writeFD(Out->fd(), StringRef(Buf.data(), N), &EC))
+      return EC;
+  }
+  return N < 0 ? std::make_error_code(std::errc::io_error) : std::error_code();
+}
+
+static std::string temporaryName(const std::string &P) {
+  static std::atomic<unsigned> Number;
+  std::string Dir = sys::path::parent_path(P).str();
+  return joinPath(Dir, ".gmake-" +
+                           std::to_string(sys::Process::getProcessId()) + "-" +
+                           std::to_string(++Number));
+}
+
+bool Copier::copyFile(const std::string &From, const std::string &To,
+                      const fs::file_status &St) {
+  std::string B = S.path(To), Err;
+  // The source first: without it the target must stay as it is.
+  FileRef In = S.open(From, OpenMode::Read, &Err);
+  if (!In)
+    return fail("cannot open " + quote(From) + " for reading: " + Err);
+  fs::file_status Old;
+  bool Exists = !fs::status(B, Old);
+  bool Plain = St.type() == fs::file_type::regular_file;
+  unsigned New =
+      (NoMode || !Plain ? 0666 : unsigned(St.permissions()) & 0777) & ~S.Umask;
+  auto Failed = [&](std::error_code EC) {
+    return fail("error writing " + quote(To) + ": " + EC.message());
+  };
+  bool Device = Exists && Old.type() != fs::file_type::regular_file;
+  if (Device || (Exists && !Replace)) {
+    // The file that is there keeps its permissions.
+    if (FileRef Out = S.open(To, OpenMode::Write, &Err)) {
+      if (std::error_code EC = transfer(In, Out))
+        return Failed(EC);
+      Out.reset();
+      if (!Device && (KeepMode || KeepTimes || KeepOwner))
+        attributes(B, St, Old.permissions());
+      return true;
+    }
+    if (!Force || Device)
+      return fail("cannot create regular file " + quote(To) + ": " + Err);
+  }
+  if (!Exists && isLink(B) && !Replace && !Force)
+    return fail("not writing through dangling symlink " + quote(To));
+  // Another name, until all is there.
+  std::string Tmp = temporaryName(B);
+  FileRef Out = openFile(Tmp, OpenMode::Write, &Err, 077);
+  if (!Out)
+    return fail("cannot create regular file " + quote(To) + ": " + Err);
+  std::error_code EC = transfer(In, Out);
+  Out.reset();
+  if (!EC) {
+    attributes(Tmp, St, New);
+    EC = moveEntry(Tmp, B);
+  }
+  if (EC) {
+    removeEntry(Tmp);
+    return Failed(EC);
+  }
+  return true;
+}
+
+bool Copier::copyDirectory(const std::string &From, const std::string &To,
+                           const fs::file_status &St) {
+  std::string A = S.path(From), B = S.path(To);
+  if (!Recursive)
+    return fail("-r not specified; omitting directory " + quote(From));
+  if (is_contained(Above, St.getUniqueID()))
+    return fail("cannot copy cyclic symbolic link " + quote(From));
+  if (Above.empty() && isInside(B, St.getUniqueID()))
+    return fail("cannot copy a directory, " + quote(From) + ", into itself, " +
+                quote(To));
+  bool Exists = fileExists(B, true);
+  if (Exists && !fs::is_directory(B))
+    return fail("cannot overwrite non-directory " + quote(To) +
+                " with directory " + quote(From));
+  if (!Exists) {
+    // Until all is copied, the owner must be able to write there.
+    if (std::error_code EC = makeDirectory(B, false, 077))
+      return fail("cannot create directory " + quote(To) + ": " + EC.message());
+    report(From, To);
+  }
+  Strings Kids;
+  if (std::error_code EC = listDirectory(A, Kids))
+    return fail("cannot access " + quote(From) + ": " + EC.message());
+  bool Ok = true;
+  Above.push_back(St.getUniqueID());
+  for (const std::string &K : Kids)
+    Ok &= copy(joinPath(From, K), joinPath(To, K), false);
+  Above.pop_back();
+  if (!Exists || KeepMode || KeepTimes || KeepOwner) {
+    fs::file_status Now;
+    fs::status(B, Now);
+    attributes(B, St,
+               Exists ? unsigned(Now.permissions())
+                      : (NoMode ? 0777 : unsigned(St.permissions()) & 0777) &
+                            ~S.Umask);
+  }
+  return Ok;
+}
+
+bool Copier::copy(const std::string &From, const std::string &To,
+                  bool Operand) {
+  std::string A = S.path(From), B = S.path(To);
+  bool Through = Follow == Always || (Follow == Operands && Operand);
+  bool Link = !Through && isLink(A);
+  fs::file_status St;
+  if (std::error_code EC = From == "/dev/stdin" && fdOf(S, 0)
+                               ? fs::status(fdOf(S, 0)->fd(), St)
+                               : fs::status(A, St, !Link))
+    return fail("cannot stat " + quote(From) + ": " + EC.message());
+  if (St.type() == fs::file_type::directory_file && !Link)
+    return copyDirectory(From, To, St);
+
+  fs::file_status Old;
+  if (fileExists(B)) {
+    if (isRealDirectory(B) || (fs::is_directory(B) && !Link))
+      return fail("cannot overwrite directory " + quote(To) +
+                  " with non-directory " + quote(From));
+    bool OldLink = isLink(B);
+    bool Known = !fs::status(B, Old, !(Link && OldLink));
+    if (Known && Old.getUniqueID() == St.getUniqueID() &&
+        !(Replace && !Link && OldLink))
+      return fail(quote(From) + " and " + quote(To) + " are the same file");
+    if (NoClobber)
+      return true;
+    if (Update && Known &&
+        Old.getLastModificationTime() >= St.getLastModificationTime())
+      return true;
+    if (Ask && !askUser(S, Name.str() + ": overwrite " + quote(To) + "? "))
+      return true;
+    if (Link || How != Data) {
+      if (How != Data && !Force)
+        return fail("cannot create link " + quote(To) + ": File exists");
+      if (std::error_code EC = removeEntry(B))
+        return fail("cannot remove " + quote(To) + ": " + EC.message());
+    }
+  }
+
+  std::error_code EC;
+  if (How == HardLinks) {
+    EC = fs::create_hard_link(A, B);
+  } else if (How == SymLinks) {
+#ifdef _WIN32
+    return fail("symbolic links are not supported on this system");
+#else
+    EC = fs::create_link(From, B);
+#endif
+  } else if (Link) {
+#ifndef _WIN32
+    SmallString<256> L;
+    EC = fs::readlink(A, L);
+    if (!EC)
+      EC = fs::create_link(L, B);
+    if (!EC && KeepTimes)
+      setFileTimes(B, St.getLastAccessedTime(), St.getLastModificationTime(),
+                   false);
+#else
+    // What it leads to; making links needs a privilege.
+    bool Ok = fs::is_directory(A)
+                  ? !fs::status(A, St) && copyDirectory(From, To, St)
+                  : copyFile(From, To, St);
+    if (Ok)
+      report(From, To);
+    return Ok;
+#endif
+  } else {
+    if (!Through && St.type() != fs::file_type::regular_file)
+      return fail("cannot copy special file " + quote(From));
+    if (KeepLinks && St.getLinkCount() > 1) {
+      std::string &First = Links[St.getUniqueID()];
+      if (!First.empty()) {
+        if (fileExists(B))
+          removeEntry(B);
+        if (!fs::create_hard_link(First, B)) {
+          report(From, To);
+          return true;
+        }
+      }
+      First = B;
+    }
+    if (!copyFile(From, To, St))
+      return false;
+  }
+  if (EC)
+    return fail("cannot create link " + quote(To) + ": " + EC.message());
+  report(From, To);
+  return true;
+}
+
+/// Splits operands into sources and the target, a directory if -t says so.
+static bool targets(ShellState &S, Options &O, std::string &To, bool &IntoDir) {
+  if (O.has('t')) {
+    To = O.value('t').str();
+    IntoDir = true;
+    if (O.has('T')) {
+      S.fail(O.Name, "cannot combine --target-directory and "
+                     "--no-target-directory");
+      return false;
+    }
+    if (O.Rest.empty()) {
+      S.fail(O.Name, "missing file operand");
+      return false;
+    }
+    if (!fs::is_directory(S.path(To))) {
+      S.fail(O.Name, "target directory " + quote(To) + ": Not a directory");
+      return false;
+    }
+    return true;
+  }
+  if (O.Rest.size() < 2) {
+    S.fail(O.Name, O.Rest.empty() ? "missing file operand"
+                                  : "missing destination file operand after " +
+                                        quote(O.Rest[0]));
+    return false;
+  }
+  To = O.Rest.back();
+  O.Rest.pop_back();
+  IntoDir = !O.has('T') && fs::is_directory(S.path(To));
+  if (O.Rest.size() > 1 && !IntoDir) {
+    S.fail(O.Name, O.has('T') ? "extra operand " + quote(To)
+                              : "target " + quote(To) + ": Not a directory");
+    return false;
+  }
+  if (!IntoDir && StringRef(To).ends_with("/") &&
+      !fs::is_directory(S.path(O.Rest[0]))) {
+    S.fail(O.Name,
+           "cannot create regular file " + quote(To) + ": Not a directory");
+    return false;
+  }
+  return true;
+}
+
+/// Sets what --preserve or --no-preserve lists.
+static bool keepAttributes(Copier &C, StringRef List, bool On) {
+  SmallVector<StringRef, 4> L;
+  List.split(L, ',');
+  for (StringRef X : L) {
+    bool All = X == "all";
+    if (!All && X != "mode" && X != "timestamps" && X != "ownership" &&
+        X != "links") {
+      C.fail("unsupported attribute '" + X + "'");
+      return false;
+    }
+    if (All || X == "mode") {
+      C.KeepMode = On;
+      C.NoMode = !On;
+    }
+    if (All || X == "timestamps")
+      C.KeepTimes = On;
+    if (All || X == "ownership")
+      C.KeepOwner = On;
+    if (All || X == "links")
+      C.KeepLinks = On;
+  }
+  return true;
+}
+
+int doCp(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "rRpfadLHPvuniTt:ls\1:\2:\3\4\5\6:\7:",
+               {{"recursive", 'r'},
+                {"force", 'f'},
+                {"archive", 'a'},
+                {"verbose", 'v'},
+                {"update", 'u'},
+                {"no-clobber", 'n'},
+                {"interactive", 'i'},
+                {"dereference", 'L'},
+                {"no-dereference", 'P'},
+                {"no-target-directory", 'T'},
+                {"target-directory", 't'},
+                {"link", 'l'},
+                {"symbolic-link", 's'},
+                {"preserve", '\1'},
+                {"no-preserve", '\2'},
+                {"parents", '\3'},
+                {"remove-destination", '\4'},
+                {"strip-trailing-slashes", '\5'},
+                {"reflink", '\6'},
+                {"sparse", '\7'}}))
+    return 1;
+  Copier C{S, "cp"};
+  C.Recursive = O.has('r') || O.has('R') || O.has('a');
+  C.Follow = C.Recursive ? Copier::Never : Copier::Always;
+  C.Replace = O.has('\4');
+  C.Verbose = O.has('v');
+  C.Update = O.has('u');
+  C.How = O.has('l')   ? Copier::HardLinks
+          : O.has('s') ? Copier::SymLinks
+                       : Copier::Data;
+  for (const auto &F : O.Found) {
+    switch (F.first) {
+    case 'a':
+      C.KeepLinks = true;
+      [[fallthrough]];
+    case 'p':
+      C.KeepMode = C.KeepTimes = C.KeepOwner = true;
+      if (F.first == 'a')
+        C.Follow = Copier::Never;
+      break;
+    case 'd':
+      C.KeepLinks = true;
+      [[fallthrough]];
+    case 'P':
+      C.Follow = Copier::Never;
+      break;
+    case 'L':
+      C.Follow = Copier::Always;
+      break;
+    case 'H':
+      C.Follow = Copier::Operands;
+      break;
+    case 'f':
+      C.Force = true;
+      break;
+    case 'n':
+    case 'i':
+      C.NoClobber = F.first == 'n';
+      C.Ask = F.first == 'i';
+      break;
+    case '\1':
+    case '\2':
+      if (!keepAttributes(C, F.second, F.first == '\1'))
+        return 1;
+      break;
+    case '\6':
+    case '\7':
+      // They only save space.
+      if (F.second != "auto" && F.second != "never")
+        return S.fail("cp", "unsupported value '" + F.second + "'");
+      break;
+    }
+  }
+  std::string To;
+  bool Into;
+  if (!targets(S, O, To, Into))
+    return 1;
+  if (O.has('\3') && !Into)
+    return S.fail("cp", "with --parents, the destination must be a directory");
+  bool Ok = true;
+  std::set<std::string> Made;
+  for (std::string A : O.Rest) {
+    if (O.has('\5'))
+      A = bare(A);
+    std::string T = To;
+    if (O.has('\3')) {
+      T = joinPath(To, StringRef(cleanPath(A)).ltrim('/'));
+      if (std::error_code EC =
+              makeDirectory(S.path(sys::path::parent_path(T)), true, S.Umask)) {
+        Ok = C.fail("cannot create directory for " + quote(T) + ": " +
+                    EC.message());
+        continue;
+      }
+    } else if (Into) {
+      std::string B = baseName(A);
+      T = B == "." || B == ".." || B.empty() ? To : joinPath(To, B);
+      // Two sources of the same name: the second would hide the first.
+      if (!fs::is_directory(S.path(A)) && !Made.insert(T).second) {
+        Ok = C.fail("will not overwrite just-created " + quote(T) + " with " +
+                    quote(A));
+        continue;
+      }
+    }
+    Ok &= C.copy(A, T, true);
+  }
+  return !Ok;
+}
+
+int doMv(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "finuvTt:",
+               {{"force", 'f'},
+                {"interactive", 'i'},
+                {"no-clobber", 'n'},
+                {"update", 'u'},
+                {"verbose", 'v'},
+                {"no-target-directory", 'T'},
+                {"target-directory", 't'}}))
+    return 1;
+  char Last = 0;
+  for (const auto &F : O.Found)
+    if (StringRef("fin").contains(F.first))
+      Last = F.first;
+  std::string To;
+  bool Into;
+  if (!targets(S, O, To, Into))
+    return 1;
+#ifdef _WIN32
+  // "mv Dir dir" changes the case where names have none.
+  if (Into && !O.has('t') && O.Rest.size() == 1 &&
+      fs::equivalent(S.path(O.Rest[0]), S.path(To)))
+    Into = false;
+#endif
+  int RC = 0;
+  std::set<std::string> Made;
+  for (const std::string &A : O.Rest) {
+    std::string T = Into ? joinPath(To, baseName(A)) : To;
+    std::string PA = S.path(A), PT = S.path(T);
+    auto Fail = [&](const Twine &M) { RC = S.fail("mv", M.str()); };
+    auto CannotMove = [&](const Twine &Why) {
+      Fail("cannot move " + quote(A) + " to " + quote(T) + ": " + Why);
+    };
+    fs::file_status St, Old;
+    if (fs::status(PA, St, !isLink(PA))) {
+      Fail("cannot stat " + quote(A) + ": No such file or directory");
+      continue;
+    }
+    std::string B = baseName(A);
+    if (B == "." || B == "..") {
+      CannotMove("Device or resource busy");
+      continue;
+    }
+    bool Dir = isRealDirectory(PA), Exists = fileExists(PT);
+    if (Exists) {
+      bool Same = !fs::status(PT, Old, !isLink(PT)) &&
+                  Old.getUniqueID() == St.getUniqueID();
+#ifdef _WIN32
+      // Only the case of the name changes: go through another name.
+      if (Same && cleanPath(PA) != cleanPath(PT)) {
+        std::string Tmp = temporaryName(PT);
+        std::error_code EC = moveEntry(PA, Tmp);
+        if (!EC)
+          EC = moveEntry(Tmp, PT);
+        if (EC)
+          CannotMove(EC.message());
+        continue;
+      }
+#endif
+      if (Same) {
+        Fail(quote(A) + " and " + quote(T) + " are the same file");
+        continue;
+      }
+      if (Into && !Made.insert(T).second) {
+        Fail("will not overwrite just-created " + quote(T) + " with " +
+             quote(A));
+        continue;
+      }
+      if (Last == 'n')
+        continue;
+      if (O.has('u') &&
+          Old.getLastModificationTime() >= St.getLastModificationTime())
+        continue;
+      bool OldDir = isRealDirectory(PT);
+      if (Dir && !OldDir) {
+        Fail("cannot overwrite non-directory " + quote(T) + " with directory " +
+             quote(A));
+        continue;
+      }
+      if (!Dir && OldDir) {
+        Fail("cannot overwrite directory " + quote(T) + " with non-directory " +
+             quote(A));
+        continue;
+      }
+      if (Last == 'i' && !askUser(S, "mv: overwrite " + quote(T) + "? "))
+        continue;
+    } else if (Into) {
+      Made.insert(T);
+    }
+    if (Dir && isInside(PT, St.getUniqueID())) {
+      Fail("cannot move " + quote(A) + " to a subdirectory of itself, " +
+           quote(T));
+      continue;
+    }
+    std::error_code EC = moveEntry(PA, PT);
+    if (EC == std::errc::cross_device_link) {
+      // Only then copy, and never into a directory that has files.
+      if (Exists)
+        EC = removeEntry(PT);
+      else
+        EC = std::error_code();
+      if (!EC) {
+        Copier C{S, "mv"};
+        C.Recursive = C.KeepMode = C.KeepTimes = C.KeepOwner = C.KeepLinks =
+            true;
+        C.Follow = Copier::Never;
+        if (!C.copy(A, T, true)) {
+          RC = 1; // the source stays
+          continue;
+        }
+        EC = removeTree(PA);
+        if (EC) {
+          Fail("cannot remove " + quote(A) + ": " + EC.message());
+          continue;
+        }
+      }
+    }
+    if (EC)
+      CannotMove(EC.message());
+    else if (O.has('v'))
+      S.out("renamed " + quote(A) + " -> " + quote(T) + "\n");
+  }
+  return RC;
+}
+
+std::string relativePath(StringRef To, StringRef Dir) {
+  SmallVector<StringRef, 16> X, Y;
+  Dir.split(X, '/', -1, false);
+  To.split(Y, '/', -1, false);
+  size_t N = 0;
+  while (N < X.size() && N < Y.size() && X[N] == Y[N])
+    ++N;
+  std::string R;
+  for (size_t I = N; I < X.size(); ++I)
+    R += R.empty() ? ".." : "/..";
+  for (size_t I = N; I < Y.size(); ++I)
+    R += (R.empty() ? "" : "/") + Y[I].str();
+  return R.empty() ? "." : R;
+}
+
+#ifndef _WIN32
+/// What a link at T must hold to lead to A.
+static std::string relativeTo(ShellState &S, const std::string &A,
+                              const std::string &T) {
+  std::string From, To;
+  std::string Dir = sys::path::parent_path(S.path(T)).str();
+  if (realPath(Dir, MissingParts::Any, From) ||
+      realPath(S.path(A), MissingParts::Any, To))
+    return A;
+  return relativePath(To, From);
+}
+#endif
+
+int doLn(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "sfnhivTrt:LP",
+               {{"symbolic", 's'},
+                {"force", 'f'},
+                {"interactive", 'i'},
+                {"verbose", 'v'},
+                {"no-dereference", 'n'},
+                {"relative", 'r'},
+                {"logical", 'L'},
+                {"physical", 'P'},
+                {"target-directory", 't'},
+                {"no-target-directory", 'T'}}))
+    return 1;
+  if (O.has('r') && !O.has('s'))
+    return S.fail("ln", "cannot do --relative without --symbolic");
+  if (O.Rest.size() == 1 && !O.has('t'))
+    O.Rest.push_back(".");
+  std::string To;
+  bool Into;
+  if (!O.has('t') && O.Rest.size() == 2 && (O.has('n') || O.has('h')) &&
+      isLink(S.path(O.Rest[1]))) {
+    To = O.Rest[1];
+    O.Rest.pop_back();
+    Into = false;
+  } else if (!targets(S, O, To, Into)) {
+    return 1;
+  }
+  int RC = 0;
+  for (const std::string &A : O.Rest) {
+    std::string T = Into ? joinPath(To, baseName(A)) : To;
+    std::string PT = S.path(T);
+    auto Fail = [&](const Twine &M) { RC = S.fail("ln", M.str()); };
+    std::string Old = O.has('s') && !isAbsolute(A) && !O.has('r')
+                          ? S.path(joinPath(sys::path::parent_path(T), A))
+                          : S.path(A);
+    if (!O.has('s') && fs::is_directory(Old)) {
+      Fail(A + ": hard link not allowed for directory");
+      continue;
+    }
+    if (fileExists(PT)) {
+      if (!isLink(PT) && fs::equivalent(Old, PT)) {
+        // Two names of one file are what was asked for.
+        std::string X, Y;
+        if (O.has('s') || !O.has('f') ||
+            (!realPath(Old, MissingParts::None, X) &&
+             !realPath(PT, MissingParts::None, Y) && X == Y)) {
+          Fail(quote(A) + " and " + quote(T) + " are the same file");
+        }
+        continue;
+      }
+      if (isRealDirectory(PT)) {
+        Fail(T + ": cannot overwrite directory");
+        continue;
+      }
+      bool Yes = O.has('f');
+      if (!Yes && O.has('i')) {
+        if (!askUser(S, "ln: replace " + quote(T) + "? "))
+          continue;
+        Yes = true;
+      }
+      if (!Yes) {
+        Fail(StringRef("failed to create ") +
+             (O.has('s') ? "symbolic" : "hard") + " link " + quote(T) +
+             ": File exists");
+        continue;
+      }
+      // The old one must not go if there is nothing to take its place.
+      if (!O.has('s') && !fileExists(Old)) {
+        Fail("failed to access " + quote(A) + ": No such file or directory");
+        continue;
+      }
+      if (std::error_code EC = removeEntry(PT)) {
+        Fail("cannot remove " + quote(T) + ": " + EC.message());
+        continue;
+      }
+    }
+    std::error_code EC;
+    if (O.has('s')) {
+#ifdef _WIN32
+      // Symbolic links need a privilege on Windows: copy, as MSYS2 does.
+      if (!fileExists(Old, true)) {
+        Fail("failed to create symbolic link " + quote(T) + ": " + quote(A) +
+             " does not exist, and links are copies on this system");
+        continue;
+      }
+      Copier C{S, "ln"};
+      C.Recursive = C.KeepMode = C.KeepTimes = true;
+      if (!C.copy(Old, T, true)) {
+        RC = 1;
+        continue;
+      }
+#else
+      EC = fs::create_link(O.has('r') ? relativeTo(S, A, T) : A, PT);
+#endif
+    } else {
+      std::string From = Old;
+      if (O.has('L'))
+        if (std::string R; !realPath(Old, MissingParts::None, R))
+          From = R;
+      EC = fs::create_hard_link(From, PT);
+    }
+    if (EC)
+      Fail(StringRef("failed to create ") + (O.has('s') ? "symbolic" : "hard") +
+           " link " + quote(T) + ": " + EC.message());
+    else if (O.has('v'))
+      S.out(quote(T) + (O.has('s') ? " -> " : " => ") + quote(A) + "\n");
+  }
+  return RC;
+}
+
+//===----------------------------------------------------------------------===//
+// install
+//===----------------------------------------------------------------------===//
+
+/// Gives P to the owner and the group that -o and -g name.
+static bool setOwner(ShellState &S, const Options &O, const std::string &P) {
+#ifndef _WIN32
+  uid_t U = -1;
+  gid_t G = -1;
+  if (O.has('o')) {
+    std::string N = O.value('o').str();
+    if (const passwd *E = ::getpwnam(N.c_str()))
+      U = E->pw_uid;
+    else if (StringRef(N).getAsInteger(10, U)) {
+      S.fail(O.Name, "invalid user '" + N + "'");
+      return false;
+    }
+  }
+  if (O.has('g')) {
+    std::string N = O.value('g').str();
+    if (const group *E = ::getgrnam(N.c_str()))
+      G = E->gr_gid;
+    else if (StringRef(N).getAsInteger(10, G)) {
+      S.fail(O.Name, "invalid group '" + N + "'");
+      return false;
+    }
+  }
+  if ((O.has('o') || O.has('g')) && ::chown(P.c_str(), U, G)) {
+    S.fail(O.Name,
+           "cannot change ownership of " + quote(P) + ": " +
+               std::error_code(errno, std::generic_category()).message());
+    return false;
+  }
+#endif
+  // Windows has no owners of this kind.
+  return true;
+}
+
+static bool sameContents(const std::string &A, const std::string &B) {
+  auto X = MemoryBuffer::getFile(A, false, false),
+       Y = MemoryBuffer::getFile(B, false, false);
+  return X && Y && (*X)->getBuffer() == (*Y)->getBuffer();
+}
+
+int doInstall(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "cdDpsvCTm:o:g:t:\1:",
+               {{"directory", 'd'},
+                {"mode", 'm'},
+                {"owner", 'o'},
+                {"group", 'g'},
+                {"strip", 's'},
+                {"strip-program", '\1'},
+                {"compare", 'C'},
+                {"verbose", 'v'},
+                {"preserve-timestamps", 'p'},
+                {"target-directory", 't'},
+                {"no-target-directory", 'T'}}))
+    return 1;
+  unsigned Mode = 0755;
+  if (O.has('m') && !parseMode(O.value('m'), 0, O.has('d'), Mode, 0))
+    return S.fail("install", "invalid mode " + quote(O.value('m')));
+  int RC = 0;
+  if (O.has('d')) {
+    if (!hasOperands(S, O))
+      return 1;
+    for (const std::string &D : O.Rest) {
+      std::string P = S.path(D);
+      bool Old = fs::is_directory(P);
+      std::error_code EC = makeDirectory(P, true, S.Umask);
+      if (!EC)
+        EC = fs::setPermissions(P, static_cast<fs::perms>(Mode));
+      if (EC)
+        RC = S.fail("install", "cannot create directory " + quote(D) + ": " +
+                                   EC.message());
+      else if (!setOwner(S, O, P))
+        RC = 1;
+      else if (O.has('v') && !Old)
+        S.out("install: creating directory " + quote(D) + "\n");
+    }
+    return RC;
+  }
+  if (O.has('D') && !O.Rest.empty()) {
+    std::string T = O.has('t') ? O.value('t').str()
+                               : sys::path::parent_path(O.Rest.back()).str();
+    if (!T.empty())
+      if (std::error_code EC = makeDirectory(S.path(T), true, S.Umask))
+        return S.fail("install", "cannot create directory " + quote(T) + ": " +
+                                     EC.message());
+  }
+  std::string To;
+  bool Into;
+  if (!targets(S, O, To, Into))
+    return 1;
+  for (const std::string &A : O.Rest) {
+    std::string T = Into ? joinPath(To, baseName(A)) : To;
+    std::string From = A;
+#ifdef _WIN32
+    // "tool" stands for "tool.exe", as it does for MSYS2's install.
+    if (!fileExists(S.path(A), true) && fileExists(S.path(A) + ".exe", true)) {
+      From += ".exe";
+      if (!StringRef(T).ends_with(".exe"))
+        T += ".exe";
+    }
+#endif
+    std::string PA = S.path(From), PT = S.path(T);
+    if (fs::is_directory(PA)) {
+      RC = S.fail("install", "omitting directory " + quote(A));
+      continue;
+    }
+    fs::file_status Old;
+    if (O.has('C') && !O.has('s') && !isLink(PT) && !fs::status(PT, Old) &&
+        (unsigned(Old.permissions()) & 07777) == Mode && sameContents(PA, PT))
+      continue;
+    Copier C{S, "install"};
+    C.KeepTimes = O.has('p');
+    C.Replace = C.Force = true;
+    C.Verbose = O.has('v');
+    C.Mode = Mode;
+    if (!C.copy(From, T, true)) {
+      RC = 1;
+      continue;
+    }
+    if (O.has('s')) {
+      const std::string *Env = S.get("STRIPPROG");
+      std::string Strip = O.has('\1') ? O.value('\1').str()
+                          : Env       ? *Env
+                                      : "strip";
+      ShellState Sub = S;
+      if (int R = Sub.runCommand({Strip, T})) {
+        removeEntry(PT);
+        RC = S.fail("install", "strip failed for " + quote(T), R);
+        continue;
+      }
+      fs::setPermissions(PT, static_cast<fs::perms>(Mode));
+      fs::file_status St;
+      if (O.has('p') && !fs::status(PA, St))
+        setFileTimes(PT, St.getLastAccessedTime(),
+                     St.getLastModificationTime());
+    }
+    if (!setOwner(S, O, PT))
+      RC = 1;
+  }
+  return RC;
+}
+
+//===----------------------------------------------------------------------===//
+// touch, chmod, chown
+//===----------------------------------------------------------------------===//
+
+/// [[CC]YY]MMDDhhmm[.SS]
+static bool parseStamp(ShellState &S, StringRef V, sys::TimePoint<> &T) {
+  auto [D, Sec] = V.split('.');
+  if (V.count('.') > 1 || (V.contains('.') && Sec.size() != 2) ||
+      !all_of(D, isDigit) || !all_of(Sec, isDigit) ||
+      (D.size() != 8 && D.size() != 10 && D.size() != 12))
+    return false;
+  const std::string *Zone = S.get("TZ");
+  ZonedTime Now;
+  if (!zonedTime(std::chrono::time_point_cast<std::chrono::nanoseconds>(
+                     std::chrono::system_clock::now()),
+                 Zone, false, Now))
+    return false;
+  StringRef Rest = D;
+  auto Two = [&] {
+    int X = 0;
+    Rest.take_front(2).getAsInteger(10, X);
+    Rest = Rest.drop_front(2);
+    return X;
+  };
+  std::tm TM = {};
+  TM.tm_year = Now.TM.tm_year;
+  if (Rest.size() == 12) {
+    int C = Two();
+    TM.tm_year = C * 100 + Two() - 1900;
+  } else if (Rest.size() == 10) {
+    int Y = Two();
+    TM.tm_year = Y < 69 ? Y + 100 : Y;
+  }
+  TM.tm_mon = Two() - 1;
+  TM.tm_mday = Two();
+  TM.tm_hour = Two();
+  TM.tm_min = Two();
+  Sec.getAsInteger(10, TM.tm_sec);
+  if (TM.tm_mon < 0 || TM.tm_mon > 11 || TM.tm_mday < 1 || TM.tm_mday > 31 ||
+      TM.tm_hour > 23 || TM.tm_min > 59 || TM.tm_sec > 60)
+    return false;
+  TM.tm_isdst = -1;
+  std::time_t R;
+  if (!timeOf(TM, Zone, R))
+    return false;
+  // The 31st of a short month.
+  if (!zonedTime(sys::toTimePoint(R), Zone, false, Now) ||
+      Now.TM.tm_mday != TM.tm_mday)
+    return false;
+  T = sys::toTimePoint(R);
+  return true;
+}
+
+int doTouch(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "acmfhr:t:d:",
+               {{"no-create", 'c'},
+                {"reference", 'r'},
+                {"no-dereference", 'h'},
+                {"date", 'd'}}))
+    return 1;
+  if (O.Rest.empty())
+    return S.fail("touch", "missing file operand");
+  if (int(O.has('t')) + O.has('r') + O.has('d') > 1)
+    return S.fail("touch", "cannot specify times from more than one source");
+  FileTime A, M;
+  if (O.has('r')) {
+    fs::file_status St;
+    if (std::error_code EC = fs::status(S.path(O.value('r')), St, !O.has('h')))
+      return S.fail("touch", "failed to get attributes of " +
+                                 quote(O.value('r')) + ": " + EC.message());
+    A = St.getLastAccessedTime();
+    M = St.getLastModificationTime();
+  }
+  sys::TimePoint<> T;
+  if (O.has('t')) {
+    if (!parseStamp(S, O.value('t'), T))
+      return S.fail("touch", "invalid date format " + quote(O.value('t')));
+    A = M = T;
+  }
+  if (O.has('d')) {
+    std::string Err;
+    if (!parseDate(O.value('d'), S.get("TZ"), T, &Err))
+      return S.fail("touch", Err);
+    A = M = T;
+  }
+  if (O.has('a') && !O.has('m'))
+    M = FileTime::Keep;
+  if (O.has('m') && !O.has('a'))
+    A = FileTime::Keep;
+  int RC = 0;
+  for (const std::string &F : O.Rest) {
+    std::string P = S.path(F);
+    auto Fail = [&](const Twine &Why) {
+      RC = S.fail("touch", "cannot touch " + quote(F) + ": " + Why.str());
+    };
+    if (F.empty()) {
+      Fail("No such file or directory");
+      continue;
+    }
+    if (!fileExists(P, !O.has('h'))) {
+      if (O.has('c'))
+        continue;
+      if (O.has('h')) {
+        Fail("No such file or directory");
+        continue;
+      }
+      std::string Err;
+      if (!openFile(P, OpenMode::Append, &Err, S.Umask)) {
+        Fail(Err);
+        continue;
+      }
+    }
+    if (std::error_code EC = setFileTimes(P, A, M, !O.has('h')))
+      Fail(EC.message());
+  }
+  return RC;
+}
+
+bool parseMode(StringRef M, unsigned Old, bool Dir, unsigned &Mode,
+               unsigned Umask) {
+  if (!M.empty() && M.find_first_not_of("01234567") == StringRef::npos) {
+    if (M.getAsInteger(8, Mode) || Mode > 07777)
+      return false;
+    // The set-ID bits of a directory go only when they are named.
+    if (Dir && M.size() < 5)
+      Mode |= Old & 06000;
+    return true;
+  }
+  Mode = Old & 07777;
+  SmallVector<StringRef, 4> Clauses;
+  M.split(Clauses, ',');
+  for (StringRef C : Clauses) {
+    unsigned Who = 0;
+    while (!C.empty() && StringRef("ugoa").contains(C[0])) {
+      Who |= C[0] == 'u'   ? 04700
+             : C[0] == 'g' ? 02070
+             : C[0] == 'o' ? 01007
+                           : 07777;
+      C = C.drop_front();
+    }
+    unsigned Mask = Who ? Who : 07777 & ~Umask;
+    if (C.empty())
+      return false;
+    while (!C.empty()) {
+      char Op = C[0];
+      if (Op != '+' && Op != '-' && Op != '=')
+        return false;
+      C = C.drop_front();
+      unsigned Bits = 0;
+      if (!C.empty() && StringRef("ugo").contains(C[0])) {
+        // The permissions of another class.
+        unsigned B = Mode >> (C[0] == 'u' ? 6 : C[0] == 'g' ? 3 : 0) & 7;
+        Bits = B * 0111;
+        C = C.drop_front();
+      } else if (!C.empty() && isDigit(C[0])) {
+        return false;
+      }
+      while (!C.empty() && StringRef("rwxXst").contains(C[0])) {
+        Bits |= C[0] == 'r'                             ? 0444
+                : C[0] == 'w'                           ? 0222
+                : C[0] == 'x'                           ? 0111
+                : C[0] == 's'                           ? 06000
+                : C[0] == 't'                           ? 01000
+                : C[0] == 'X' && (Dir || (Mode & 0111)) ? 0111
+                                                        : 0;
+        C = C.drop_front();
+      }
+      Bits &= Mask;
+      if (Op == '+') {
+        Mode |= Bits;
+      } else if (Op == '-') {
+        Mode &= ~Bits;
+      } else {
+        unsigned Clear = Who ? Who : 07777;
+        // "=" leaves the set-ID bits of a directory alone.
+        if (Dir)
+          Clear &= ~06000u;
+        Mode = (Mode & ~Clear) | Bits;
+      }
+    }
+  }
+  return true;
+}
+
+int doChmod(ShellState &S, const Strings &Args) {
+  bool Rec = false, Quiet = false, Verbose = false, Changes = false;
+  std::string M;
+  bool Have = false, Done = false;
+  Strings Files;
+  for (size_t I = 1; I < Args.size(); ++I) {
+    StringRef A = Args[I];
+    if (Done || A.size() < 2 || A[0] != '-') {
+      if (!Have) {
+        M = A.str();
+        Have = true;
+      } else {
+        Files.push_back(A.str());
+      }
+      continue;
+    }
+    if (A == "--") {
+      Done = true;
+    } else if (A == "-R" || A == "--recursive") {
+      Rec = true;
+    } else if (A == "-f" || A == "--silent" || A == "--quiet") {
+      Quiet = true;
+    } else if (A == "-v" || A == "--verbose") {
+      Verbose = true;
+    } else if (A == "-c" || A == "--changes") {
+      Changes = true;
+    } else if (A.consume_front("--reference=")) {
+      fs::file_status St;
+      if (std::error_code EC = fs::status(S.path(A), St))
+        return S.fail("chmod", "failed to get attributes of " + quote(A) +
+                                   ": " + EC.message());
+      M.clear();
+      for (unsigned V = St.permissions() & 07777, K = 0; K < 5; ++K, V >>= 3)
+        M.insert(M.begin(), char('0' + (V & 7)));
+      Have = true;
+    } else if (!Have &&
+               A.find_first_not_of("rwxXstugoa,=+-") == StringRef::npos) {
+      M = A.str(); // a mode such as -w
+      Have = true;
+    } else if (A.size() > 2 && A[1] != '-' &&
+               A.find_first_not_of("Rfvc", 1) == StringRef::npos) {
+      Rec |= A.contains('R');
+      Quiet |= A.contains('f');
+      Verbose |= A.contains('v');
+      Changes |= A.contains('c');
+    } else {
+      return S.fail("chmod", "unsupported option " + quote(A));
+    }
+  }
+  if (Files.empty())
+    return S.fail("chmod", "missing operand");
+  unsigned Mode;
+  if (!parseMode(M, 0, false, Mode, 0))
+    return S.fail("chmod", "invalid mode: " + quote(M));
+  int RC = 0;
+  std::function<void(const std::string &, bool)> Do = [&](const std::string &F,
+                                                          bool Operand) {
+    std::string P = S.path(F);
+    // A link that -R meets may lead out of the directory.
+    if (!Operand && isLink(P))
+      return;
+    fs::file_status St;
+    if (std::error_code EC = fs::status(P, St)) {
+      RC = 1;
+      if (!Quiet)
+        S.fail("chmod", "cannot access " + quote(F) + ": " + EC.message());
+      return;
+    }
+    bool Dir = St.type() == fs::file_type::directory_file;
+    unsigned Old = St.permissions() & 07777;
+    parseMode(M, Old, Dir, Mode, S.Umask);
+    if (std::error_code EC =
+            fs::setPermissions(P, static_cast<fs::perms>(Mode))) {
+      RC = 1;
+      if (!Quiet)
+        S.fail("chmod",
+               "changing permissions of " + quote(F) + ": " + EC.message());
+    } else if (Verbose || (Changes && Mode != Old)) {
+      std::string T;
+      raw_string_ostream OS(T);
+      OS << "mode of " << quote(F)
+         << (Mode == Old ? " retained as " : " changed from ")
+         << format("%04o", Old);
+      if (Mode != Old)
+        OS << " to " << format("%04o", Mode);
+      S.out(T + "\n");
+    }
+    if (!Rec || !Dir)
+      return;
+    Strings Kids;
+    if (std::error_code EC = listDirectory(P, Kids)) {
+      RC = 1;
+      if (!Quiet)
+        S.fail("chmod",
+               "cannot read directory " + quote(F) + ": " + EC.message());
+    }
+    for (const std::string &K : Kids)
+      Do(joinPath(F, K), false);
+  };
+  for (const std::string &F : Files)
+    Do(F, true);
+  return RC;
+}
+
+int doChown(ShellState &S, const Strings &Args) {
+#ifdef _WIN32
+  return 0; // no POSIX owners
+#else
+  const std::string *Path = S.get("PATH");
+  std::string P = findProgram(Args[0], Path ? *Path : "", S.Cwd);
+  if (P.empty())
+    return S.fail(Args[0], "not found", 127);
+  FileRef FDs[3] = {fdOf(S, 0), fdOf(S, 1), fdOf(S, 2)};
+  std::string Err;
+  return runProcess(P, Args, S.envStrings(), S.Cwd, FDs, &Err, S.Umask, &S.FDs);
+#endif
+}
+
+} // namespace gmake

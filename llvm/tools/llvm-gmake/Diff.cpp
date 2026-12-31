@@ -1,0 +1,556 @@
+//===- Diff.cpp - diff and cmp --------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+
+#include "Applets.h"
+#include "llvm/Support/Chrono.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/FormatVariadic.h"
+#include "llvm/Support/Path.h"
+#include <set>
+
+using namespace llvm;
+
+namespace gmake {
+
+namespace {
+/// Lines [A, AEnd) of the first file became [B, BEnd) of the second one.
+struct Change {
+  size_t A, AEnd, B, BEnd;
+};
+
+class Diff {
+public:
+  Diff(ShellState &S, Options &O, const Strings &Args) : S(S), O(O), W(S) {
+    size_t Next = 0;
+    for (const std::string &A : ArrayRef(Args).drop_front()) {
+      if (Next < O.Rest.size() && A == O.Rest[Next])
+        ++Next;
+      else
+        Given += " " + A;
+    }
+  }
+  int run();
+
+private:
+  ShellState &S;
+  Options &O;
+  Writer W;
+  size_t Context = 3;
+  bool Unified = false;
+  Strings Labels, Skip;
+  std::string Given; // the options, for the line that -r prints
+
+  int fail(const Twine &M) { return S.fail("diff", M.str(), 2); }
+  std::string normalize(StringRef L) const;
+  std::vector<Change> compare(ArrayRef<StringRef> A, ArrayRef<StringRef> B);
+  int files(const std::string &A, const std::string &B, bool Inside);
+  int directories(const std::string &A, const std::string &B);
+  void header(StringRef Mark, const std::string &F, size_t N);
+};
+} // namespace
+
+/// The line as -b, -w and -i see it.
+std::string Diff::normalize(StringRef L) const {
+  std::string R;
+  if (O.has('w')) {
+    for (char C : L)
+      if (!isSpace(C))
+        R += C;
+  } else if (O.has('b') || O.has('Z')) {
+    L = L.rtrim();
+    if (!O.has('b'))
+      R = L.str();
+    else
+      for (size_t I = 0; I < L.size(); ++I) {
+        if (!isSpace(L[I]))
+          R += L[I];
+        else if (R.empty() || R.back() != ' ')
+          R += ' ';
+      }
+  } else {
+    if (O.has('\5'))
+      L.consume_back("\r");
+    R = L.str();
+  }
+  return O.has('i') ? StringRef(R).lower() : R;
+}
+
+/// Myers' algorithm in linear space.
+std::vector<Change> Diff::compare(ArrayRef<StringRef> A,
+                                  ArrayRef<StringRef> B) {
+  // Equal lines have equal numbers.
+  StringMap<unsigned> Ids;
+  auto Number = [&](ArrayRef<StringRef> L) {
+    std::vector<unsigned> R;
+    for (StringRef X : L)
+      R.push_back(
+          Ids.try_emplace(normalize(X), static_cast<unsigned>(Ids.size()))
+              .first->second);
+    return R;
+  };
+  std::vector<unsigned> X = Number(A), Y = Number(B);
+  std::vector<bool> Gone(X.size()), New(Y.size());
+  std::vector<int64_t> Fwd(X.size() + Y.size() + 3), Back(Fwd.size());
+
+  struct Box {
+    int64_t A, AEnd, B, BEnd;
+  };
+  std::vector<Box> Work{
+      {0, static_cast<int64_t>(X.size()), 0, static_cast<int64_t>(Y.size())}};
+  while (!Work.empty()) {
+    Box Q = Work.back();
+    Work.pop_back();
+    while (Q.A < Q.AEnd && Q.B < Q.BEnd && X[Q.A] == Y[Q.B])
+      ++Q.A, ++Q.B;
+    while (Q.A < Q.AEnd && Q.B < Q.BEnd && X[Q.AEnd - 1] == Y[Q.BEnd - 1])
+      --Q.AEnd, --Q.BEnd;
+    if (Q.A == Q.AEnd || Q.B == Q.BEnd) {
+      for (int64_t I = Q.A; I < Q.AEnd; ++I)
+        Gone[I] = true;
+      for (int64_t I = Q.B; I < Q.BEnd; ++I)
+        New[I] = true;
+      continue;
+    }
+    int64_t N = Q.AEnd - Q.A, M = Q.BEnd - Q.B, Delta = N - M;
+    int64_t Size = N + M + 2, Mid = (N + M + 1) / 2;
+    auto At = [&](std::vector<int64_t> &V, int64_t K) -> int64_t & {
+      return V[(K % Size + Size) % Size];
+    };
+    At(Fwd, 1) = 0;
+    At(Back, 1) = 0;
+    int64_t MX = 0, MY = 0;
+    bool Found = false;
+    for (int64_t D = 0; D <= Mid && !Found; ++D) {
+      for (int64_t K = -D + 2 * std::max<int64_t>(0, D - M);
+           K <= D - 2 * std::max<int64_t>(0, D - N) && !Found; K += 2) {
+        int64_t I = K == -D || (K != D && At(Fwd, K - 1) < At(Fwd, K + 1))
+                        ? At(Fwd, K + 1)
+                        : At(Fwd, K - 1) + 1;
+        int64_t J = I - K;
+        while (I < N && J < M && X[Q.A + I] == Y[Q.B + J])
+          ++I, ++J;
+        At(Fwd, K) = I;
+        int64_t Z = Delta - K;
+        if (Delta % 2 && Z >= -(D - 1) && Z <= D - 1 && I + At(Back, Z) >= N) {
+          MX = I, MY = J;
+          Found = true;
+        }
+      }
+      for (int64_t K = -D + 2 * std::max<int64_t>(0, D - M);
+           K <= D - 2 * std::max<int64_t>(0, D - N) && !Found; K += 2) {
+        int64_t I = K == -D || (K != D && At(Back, K - 1) < At(Back, K + 1))
+                        ? At(Back, K + 1)
+                        : At(Back, K - 1) + 1;
+        int64_t J = I - K;
+        while (I < N && J < M && X[Q.AEnd - 1 - I] == Y[Q.BEnd - 1 - J])
+          ++I, ++J;
+        At(Back, K) = I;
+        int64_t Z = Delta - K;
+        if (Delta % 2 == 0 && Z >= -D && Z <= D && I + At(Fwd, Z) >= N) {
+          MX = N - I, MY = M - J;
+          Found = true;
+        }
+      }
+    }
+    if ((MX == 0 && MY == 0) || (MX == N && MY == M)) {
+      // Nothing in common.
+      for (int64_t I = Q.A; I < Q.AEnd; ++I)
+        Gone[I] = true;
+      for (int64_t I = Q.B; I < Q.BEnd; ++I)
+        New[I] = true;
+      continue;
+    }
+    Work.push_back({Q.A + MX, Q.AEnd, Q.B + MY, Q.BEnd});
+    Work.push_back({Q.A, Q.A + MX, Q.B, Q.B + MY});
+  }
+
+  // Move each change down as far as it goes, which joins those that touch.
+  auto Slide = [](std::vector<bool> &V, const std::vector<unsigned> &L) {
+    for (size_t I = 0; I < V.size();) {
+      if (!V[I]) {
+        ++I;
+        continue;
+      }
+      size_t B = I, E = I;
+      while (E < V.size() && V[E])
+        ++E;
+      while (E < V.size() && L[B] == L[E]) {
+        V[B++] = false;
+        V[E++] = true;
+        while (E < V.size() && V[E])
+          ++E;
+      }
+      I = E;
+    }
+  };
+  Slide(Gone, X);
+  Slide(New, Y);
+
+  std::vector<Change> R;
+  for (size_t I = 0, J = 0; I < X.size() || J < Y.size();) {
+    if ((I < X.size() && Gone[I]) || (J < Y.size() && New[J])) {
+      Change C{I, I, J, J};
+      while (I < X.size() && Gone[I])
+        ++I;
+      while (J < Y.size() && New[J])
+        ++J;
+      C.AEnd = I;
+      C.BEnd = J;
+      // -B: only blank lines.
+      auto Blank = [](StringRef L) { return L.trim("\r").empty(); };
+      if (!O.has('B') || !all_of(A.slice(C.A, C.AEnd - C.A), Blank) ||
+          !all_of(B.slice(C.B, C.BEnd - C.B), Blank))
+        R.push_back(C);
+    } else {
+      ++I;
+      ++J;
+    }
+  }
+  return R;
+}
+
+void Diff::header(StringRef Mark, const std::string &F, size_t N) {
+  W.put(Mark);
+  if (N < Labels.size()) {
+    W.put(" " + Labels[N] + "\n");
+    return;
+  }
+  sys::fs::file_status St;
+  sys::TimePoint<> T;
+  if (F == "-")
+    T = std::chrono::time_point_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now());
+  else if (!sys::fs::status(S.path(F), St))
+    T = St.getLastModificationTime();
+  std::string Time;
+  raw_string_ostream OS(Time);
+  OS << formatv("{0:%Y-%m-%d %H:%M:%S.%N %z}", T);
+  W.put(" " + F + "\t" + Time + "\n");
+}
+
+static SmallVector<StringRef, 0> lines(StringRef T, bool &Open) {
+  SmallVector<StringRef, 0> L;
+  Open = !T.empty() && T.back() != '\n';
+  if (T.empty())
+    return L;
+  T.split(L, '\n');
+  if (!Open)
+    L.pop_back();
+  return L;
+}
+
+int Diff::files(const std::string &A, const std::string &B, bool Inside) {
+  std::string T[2], Err;
+  const std::string *F[2] = {&A, &B};
+  for (int I = 0; I < 2; ++I) {
+    if (O.has('N') && *F[I] != "-" && !sys::fs::exists(S.path(*F[I])))
+      continue;
+    if (!slurp(S, *F[I], T[I], &Err))
+      return fail(*F[I] + ": " + Err);
+  }
+  auto Same = [&] {
+    if (O.has('s'))
+      W.put("Files " + A + " and " + B + " are identical\n");
+    return 0;
+  };
+  if (T[0] == T[1])
+    return Same();
+  bool Binary =
+      !O.has('a') && (StringRef(T[0]).take_front(8192).contains('\0') ||
+                      StringRef(T[1]).take_front(8192).contains('\0'));
+  bool Loose = O.has('b') || O.has('w') || O.has('i') || O.has('B') ||
+               O.has('Z') || O.has('\5');
+  if (Binary || (O.has('q') && !Loose)) {
+    W.put((Binary && !O.has('q') ? "Binary files " : "Files ") + A + " and " +
+          B + " differ\n");
+    return 1;
+  }
+  bool Open[2];
+  SmallVector<StringRef, 0> X = lines(T[0], Open[0]), Y = lines(T[1], Open[1]);
+  // A missing newline at the end is a difference of the last line.
+  std::string Last[2];
+  if (!Loose)
+    for (int I = 0; I < 2; ++I)
+      if (Open[I]) {
+        auto &L = I ? Y : X;
+        Last[I] = L.back().str() + "\n";
+        L.back() = Last[I];
+      }
+  std::vector<Change> C = compare(X, Y);
+  if (C.empty())
+    return Same();
+  if (O.has('q')) {
+    W.put("Files " + A + " and " + B + " differ\n");
+    return 1;
+  }
+  if (Inside)
+    W.put("diff" + Given + " " + A + " " + B + "\n");
+  auto Put = [&](StringRef Mark, int I, size_t N) {
+    auto &L = I ? Y : X;
+    W.put(Mark);
+    StringRef Text = L[N];
+    if (Open[I] && N + 1 == L.size()) {
+      Text.consume_back("\n");
+      W.put(Text);
+      W.put("\n\\ No newline at end of file\n");
+    } else {
+      W.put(Text);
+      W.put("\n");
+    }
+  };
+  if (!Unified) {
+    auto Range = [](size_t From, size_t To) {
+      std::string R = std::to_string(From == To ? From : From + 1);
+      return To > From + 1 ? R + "," + std::to_string(To) : R;
+    };
+    for (const Change &H : C) {
+      char K = H.A == H.AEnd ? 'a' : H.B == H.BEnd ? 'd' : 'c';
+      W.put(Range(H.A, H.AEnd) + K + Range(H.B, H.BEnd) + "\n");
+      for (size_t I = H.A; I < H.AEnd; ++I)
+        Put("< ", 0, I);
+      if (K == 'c')
+        W.put("---\n");
+      for (size_t I = H.B; I < H.BEnd; ++I)
+        Put("> ", 1, I);
+    }
+    return 1;
+  }
+  header("---", A, 0);
+  header("+++", B, 1);
+  for (size_t I = 0; I < C.size();) {
+    size_t J = I + 1;
+    while (J < C.size() && C[J].A - C[J - 1].AEnd <= 2 * Context)
+      ++J;
+    size_t Lead = std::min(Context, C[I].A);
+    size_t From = C[I].A - Lead, FromB = C[I].B - Lead;
+    size_t To = std::min(C[J - 1].AEnd + Context, X.size());
+    size_t ToB = C[J - 1].BEnd + (To - C[J - 1].AEnd);
+    auto Range = [](size_t B, size_t E) {
+      std::string R = std::to_string(B == E ? B : B + 1);
+      return E - B == 1 ? R : R + "," + std::to_string(E - B);
+    };
+    W.put("@@ -" + Range(From, To) + " +" + Range(FromB, ToB) + " @@\n");
+    size_t P = From;
+    for (; I < J; ++I) {
+      for (; P < C[I].A; ++P)
+        Put(" ", 0, P);
+      for (; P < C[I].AEnd; ++P)
+        Put("-", 0, P);
+      for (size_t K = C[I].B; K < C[I].BEnd; ++K)
+        Put("+", 1, K);
+    }
+    for (; P < To; ++P)
+      Put(" ", 0, P);
+  }
+  return 1;
+}
+
+int Diff::directories(const std::string &A, const std::string &B) {
+  std::set<std::string> Names[2];
+  for (int I = 0; I < 2; ++I) {
+    const std::string &D = I ? B : A;
+    std::error_code EC;
+    if (O.has('N') && !sys::fs::exists(S.path(D)))
+      continue;
+    for (sys::fs::directory_iterator It(S.path(D), EC), E; It != E && !EC;
+         It.increment(EC)) {
+      std::string N = sys::path::filename(It->path()).str();
+      if (none_of(Skip, [&](auto &P) { return globMatch(P, N); }))
+        Names[I].insert(N);
+    }
+    if (EC)
+      return fail(D + ": " + EC.message());
+  }
+  std::set<std::string> All = Names[0];
+  All.insert(Names[1].begin(), Names[1].end());
+  int RC = 0;
+  for (const std::string &N : All) {
+    bool InA = Names[0].count(N), InB = Names[1].count(N);
+    std::string X = joinPath(A, N), Y = joinPath(B, N);
+    bool DirA = sys::fs::is_directory(S.path(X)),
+         DirB = sys::fs::is_directory(S.path(Y));
+    if ((InA && InB) || O.has('N')) {
+      if ((DirA || !InA) && (DirB || !InB)) {
+        if (O.has('r'))
+          RC = std::max(RC, directories(X, Y));
+        else if (InA && InB)
+          W.put("Common subdirectories: " + X + " and " + Y + "\n");
+      } else if (DirA != DirB) {
+        W.put("File " + X + " is a " +
+              (DirA ? "directory while file " : "regular file while file ") +
+              Y + " is a " + (DirB ? "directory\n" : "regular file\n"));
+        RC = std::max(RC, 1);
+      } else {
+        RC = std::max(RC, files(X, Y, true));
+      }
+      continue;
+    }
+    W.put("Only in " + (InA ? A : B) + ": " + N + "\n");
+    RC = std::max(RC, 1);
+  }
+  return RC;
+}
+
+int Diff::run() {
+  for (const auto &F : O.Found) {
+    switch (F.first) {
+    case 'u':
+      Unified = true;
+      break;
+    case 'U':
+      Unified = true;
+      if (StringRef(F.second).getAsInteger(10, Context))
+        return fail("invalid context length '" + F.second + "'");
+      break;
+    case 'L':
+      Labels.push_back(F.second);
+      break;
+    case 'x':
+      Skip.push_back(F.second);
+      break;
+    }
+  }
+  if (O.Rest.size() != 2)
+    return fail(O.Rest.size() < 2 ? "missing operand"
+                                  : "extra operand '" + O.Rest[2] + "'");
+  std::string A = O.Rest[0], B = O.Rest[1];
+  bool DirA = A != "-" && sys::fs::is_directory(S.path(A)),
+       DirB = B != "-" && sys::fs::is_directory(S.path(B));
+  if (DirA && DirB)
+    return directories(A, B);
+  // A file and a directory: the file of that name in it.
+  if (DirA)
+    A = joinPath(A, sys::path::filename(B));
+  else if (DirB)
+    B = joinPath(B, sys::path::filename(A));
+  return files(A, B, false);
+}
+
+int doDiff(ShellState &S, const Strings &Args) {
+  Strings A;
+  for (const std::string &X : Args) {
+    StringRef V = X;
+    if (V == "--unified")
+      A.push_back("-u");
+    else if (V.consume_front("--unified="))
+      A.push_back("-U" + V.str());
+    else if (V != "--normal")
+      A.push_back(X);
+  }
+  Options O;
+  if (!O.parse(S, A, "uU:qrNabBwisL:x:Z\5",
+               {{"brief", 'q'},
+                {"recursive", 'r'},
+                {"new-file", 'N'},
+                {"text", 'a'},
+                {"ignore-space-change", 'b'},
+                {"ignore-all-space", 'w'},
+                {"ignore-blank-lines", 'B'},
+                {"ignore-case", 'i'},
+                {"ignore-trailing-space", 'Z'},
+                {"strip-trailing-cr", '\5'},
+                {"report-identical-files", 's'},
+                {"label", 'L'},
+                {"exclude", 'x'}}))
+    return 2;
+  Diff D(S, O, Args);
+  return D.run();
+}
+
+//===----------------------------------------------------------------------===//
+// cmp
+//===----------------------------------------------------------------------===//
+
+int doCmp(ShellState &S, const Strings &Args) {
+  Options O;
+  if (!O.parse(S, Args, "slbn:i:",
+               {{"silent", 's'},
+                {"quiet", 's'},
+                {"verbose", 'l'},
+                {"bytes", 'n'},
+                {"ignore-initial", 'i'}}))
+    return 2;
+  if (O.has('b'))
+    return S.fail("cmp", "unsupported option -- 'b'", 2);
+  if (O.Rest.empty() || O.Rest.size() > 4)
+    return S.fail("cmp", O.Rest.empty() ? "missing operand" : "extra operand",
+                  2);
+  if (O.Rest.size() == 1)
+    O.Rest.push_back("-");
+  size_t Skip[2] = {0, 0}, Max = StringRef::npos;
+  auto Number = [&](StringRef V, size_t &N) {
+    if (!V.getAsInteger(0, N))
+      return true;
+    S.fail("cmp", "invalid number '" + V.str() + "'", 2);
+    return false;
+  };
+  if (O.has('i')) {
+    auto [A, B] = O.value('i').split(':');
+    if (!Number(A, Skip[0]) || !Number(B.empty() ? A : B, Skip[1]))
+      return 2;
+  }
+  for (size_t I = 2; I < O.Rest.size(); ++I)
+    if (!Number(O.Rest[I], Skip[I - 2]))
+      return 2;
+  if (O.has('n') && !Number(O.value('n'), Max))
+    return 2;
+  std::string T[2], Err;
+  StringRef V[2];
+  for (int I = 0; I < 2; ++I) {
+    if (!slurp(S, O.Rest[I], T[I], &Err)) {
+      if (!O.has('s'))
+        S.fail("cmp", O.Rest[I] + ": " + Err);
+      return 2;
+    }
+    V[I] = StringRef(T[I]).substr(Skip[I]).take_front(Max);
+  }
+  if (V[0] == V[1])
+    return 0;
+  if (O.has('s'))
+    return 1;
+  size_t Common = std::min(V[0].size(), V[1].size());
+  size_t P =
+      std::mismatch(V[0].begin(), V[0].begin() + Common, V[1].begin()).first -
+      V[0].begin();
+  if (O.has('l')) {
+    Writer W(S);
+    size_t Width = std::to_string(std::max(V[0].size(), V[1].size())).size();
+    for (; P < Common; ++P)
+      if (V[0][P] != V[1][P]) {
+        char Buf[64];
+        snprintf(Buf, sizeof(Buf), "%*zu %3o %3o\n", static_cast<int>(Width),
+                 P + 1, static_cast<unsigned char>(V[0][P]),
+                 static_cast<unsigned char>(V[1][P]));
+        W.put(Buf);
+      }
+  }
+  if (P < Common) {
+    S.out(O.Rest[0] + " " + O.Rest[1] + " differ: char " +
+          std::to_string(P + 1) + ", line " +
+          std::to_string(V[0].take_front(P).count('\n') + 1) + "\n");
+    return 1;
+  }
+  if (V[0].size() != V[1].size()) {
+    std::string M = "EOF on " + O.Rest[V[0].size() < V[1].size() ? 0 : 1];
+    if (!Common)
+      M += " which is empty";
+    else {
+      M += " after byte " + std::to_string(Common);
+      if (!O.has('l')) {
+        bool Whole = V[0][Common - 1] == '\n';
+        size_t N = V[0].take_front(Common).count('\n');
+        M += Whole ? ", line " + std::to_string(N)
+                   : ", in line " + std::to_string(N + 1);
+      }
+    }
+    S.fail("cmp", M);
+  }
+  return 1;
+}
+
+} // namespace gmake

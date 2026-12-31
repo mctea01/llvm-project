@@ -20,9 +20,11 @@
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/InitLLVM.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Process.h"
 #include "llvm/Support/raw_ostream.h"
 #ifndef _WIN32
 #include <csignal>
+#include <unistd.h>
 #endif
 
 using namespace llvm;
@@ -38,6 +40,9 @@ static const char Usage[] =
     "  -C DIR, --directory=DIR    change to DIR first\n"
     "  -j [N], --jobs[=N]         run N recipes at once\n"
     "  -k, --keep-going           go on after an error\n"
+    "  -l [N], --load-average[=N] start no more recipes at a load above N\n"
+    "  -L, --check-symlink-times  use the times of links as well\n"
+    "  -O [TYPE], --output-sync[=none|line|target|recurse]\n"
     "  -n, --dry-run              print the recipes without running them\n"
     "  -s, --silent               do not print the recipes\n"
     "  -B, --always-make          take every target as out of date\n"
@@ -50,6 +55,9 @@ static const char Usage[] =
     "  -r, --no-builtin-rules\n"
     "  -R, --no-builtin-variables\n"
     "  -t, --touch\n"
+    "  -d, --debug[=a,b,i,j,m,n,p,v,w], --trace\n"
+    "  --shuffle[=reverse|none|random|SEED]\n"
+    "  --eval=TEXT                read TEXT as a makefile first\n"
     "  -w, --print-directory, --no-print-directory\n"
     "  -W FILE, --what-if=FILE\n"
     "  --warn-undefined-variables\n"
@@ -94,14 +102,37 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       {"jobserver-auth", "\4:"},
       {"jobserver-fds", "\4:"},
       {"output-sync", "O?"},
+      {"sync-mutex", "\7:"},
+      {"jobserver-style", "\10:"},
+      {"check-symlink-times", "L"},
       {"load-average", "l?"},
       {"max-load", "l?"},
       {"debug", "D?"},
       {"trace", "\5"},
       {"eval", "\6:"},
-      {"shuffle", "b"},
+      {"shuffle", "\11?"},
       {"help", "h"},
       {"version", "v"},
+  };
+  auto Kinds = [&](StringRef V) {
+    SmallVector<StringRef, 4> L;
+    V.split(L, ',', -1, false);
+    for (StringRef K : L) {
+      static const StringMap<const char *> Names = {
+          {"a", "bvijmpw"}, {"all", "bvijmpw"}, {"b", "b"},  {"basic", "b"},
+          {"v", "bv"},      {"verbose", "bv"},  {"i", "bi"}, {"implicit", "bi"},
+          {"j", "j"},       {"jobs", "j"},      {"m", "bm"}, {"makefile", "bm"},
+          {"p", "p"},       {"print", "p"},     {"w", "w"},  {"why", "w"},
+          {"n", ""},        {"none", ""}};
+      auto It = Names.find(K.lower());
+      if (It == Names.end())
+        return false;
+      if (K[0] == 'n')
+        O.DebugKinds = 0;
+      for (char C : StringRef(It->second))
+        O.DebugKinds |= 1u << (C - 'a');
+    }
+    return true;
   };
   auto Apply = [&](char C, StringRef V) {
     switch (C) {
@@ -112,6 +143,10 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       Dirs.push_back(V.str());
       break;
     case 'j':
+      if (FromEnv && O.JobsFixed)
+        break;
+      O.JobsFixed = !FromEnv;
+      O.JobsForced |= !FromEnv && !O.JobserverAuth.empty();
       O.JobsGiven = true;
       O.Jobs = 0;
       if (!V.empty() && (V.getAsInteger(10, O.Jobs) || O.Jobs == 0)) {
@@ -147,7 +182,9 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       O.IgnoreErrors = true;
       break;
     case 'I':
-      if (!is_contained(O.IncludeDirs, V))
+      if (V == "-")
+        O.IncludeDirs.clear();
+      else if (!is_contained(O.IncludeDirs, V))
         O.IncludeDirs.push_back(V.str());
       break;
     case 'o':
@@ -191,17 +228,79 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       O.Evals.push_back(V.str());
       break;
     case 'd':
-      if (V.empty() && !StringRef(O.Debug).contains('d'))
-        O.Debug = "d";
+      O.Debug = "d";
+      Kinds("a");
       break;
     case 'D':
-      O.Sync = (" --debug=" + V).str();
+      if (!Kinds(V.empty() ? "b" : V)) {
+        errs() << "llvm-gmake: *** unknown debug level specification '" << V
+               << "'.  Stop.\n";
+        return false;
+      }
+      O.LongDebug = (" --debug=" + V).str();
       break;
+    case 5:
+      O.Trace = true;
+      Kinds("p,w");
+      break;
+    case 'L':
+      O.SymlinkTimes = true;
+      break;
+    case 8:
+#ifdef _WIN32
+      if (V != "sem") {
+#else
+      O.JobserverPipe = V == "pipe";
+      if (V != "fifo" && V != "pipe") {
+#endif
+        errs() << "llvm-gmake: *** unknown jobserver auth style '" << V
+               << "'.  Stop.\n";
+        return false;
+      }
+      break;
+    case 9: {
+      uint32_t Seed;
+      if (V == "none" || V == "identity") {
+        O.Shuffle.clear();
+      } else if (V.empty() || V == "random") {
+        O.Shuffle = std::to_string(static_cast<uint32_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count() ^
+            sys::Process::getProcessId()));
+      } else if (V == "reverse" || !V.getAsInteger(10, Seed)) {
+        O.Shuffle = V.str();
+      } else {
+        errs() << "llvm-gmake: *** invalid shuffle mode: '" << V
+               << "'.  Stop.\n";
+        return false;
+      }
+      break;
+    }
     case 'O':
-      O.Sync = (" -O" + V).str();
+      O.SyncGiven = true;
+      if (V == "none")
+        O.Sync = MakeOptions::SyncNone;
+      else if (V == "line")
+        O.Sync = MakeOptions::SyncLine;
+      else if (V.empty() || V == "target")
+        O.Sync = MakeOptions::SyncTarget;
+      else if (V == "recurse")
+        O.Sync = MakeOptions::SyncRecurse;
+      else {
+        errs() << "llvm-gmake: *** unknown output-sync type '" << V
+               << "'.  Stop.\n";
+        return false;
+      }
+      break;
+    case 7:
+      setSyncMutex(V);
       break;
     case 'l':
-      O.Load = V.empty() ? "" : (" -l" + V).str();
+      O.Load = -1;
+      if (!V.empty() && V.getAsDouble(O.Load)) {
+        errs() << "llvm-gmake: *** the '-l' option requires a number, not '"
+               << V << "'.  Stop.\n";
+        return false;
+      }
       break;
     case 'h':
       outs() << Usage;
@@ -214,11 +313,14 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
     }
     return true;
   };
+  bool Plain = false; // after "--"
   for (size_t I = 0; I < Args.size(); ++I) {
     StringRef A = Args[I];
-    if (A == "--")
+    if (A == "--" && !Plain) {
+      Plain = true;
       continue;
-    if (A.consume_front("--")) {
+    }
+    if (!Plain && A.consume_front("--")) {
       auto [N, V] = A.split('=');
       bool Eq = A.contains('='), Hit = false;
       for (const auto &L : Long) {
@@ -244,7 +346,7 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
       }
       continue;
     }
-    if (A.size() > 1 && A[0] == '-') {
+    if (!Plain && A.size() > 1 && A[0] == '-') {
       for (size_t J = 1; J < A.size(); ++J) {
         char C = A[J];
         StringRef V;
@@ -266,9 +368,11 @@ static bool parseArgs(const Strings &Args, MakeOptions &O, Strings &Dirs,
           });
           J += V.size();
           if (V.empty() && Rest.empty() && C != 'O' && I + 1 < Args.size() &&
-              !Args[I + 1].empty() && llvm::all_of(Args[I + 1], isDigit))
+              !Args[I + 1].empty() && llvm::all_of(Args[I + 1], [&](char X) {
+                return isDigit(X) || (C == 'l' && X == '.');
+              }))
             V = Args[++I];
-        } else if (!StringRef("kSnsBeipqrRtwhvdmb").contains(C)) {
+        } else if (!StringRef("kSnsBeipqrRtwhvdmbL").contains(C)) {
           errs() << "llvm-gmake: invalid option -- '" << C << "'\n";
           return false;
         }
@@ -326,14 +430,70 @@ static Strings splitFlags(StringRef V) {
 void Make::applyMakeFlags() {
   Strings Dirs;
   parseArgs(splitFlags(Globals["MAKEFLAGS"].Value), Opts, Dirs, true);
+  setGlobal(".INCLUDE_DIRS", llvm::join(Opts.IncludeDirs, " "),
+            Origin::Default);
+  if (!Opts.NoVars)
+    return;
+  for (const std::string &N : BuiltinVars)
+    if (auto It = Globals.find(N);
+        It != Globals.end() && It->second.From == Origin::Default)
+      Globals.erase(It);
+  BuiltinVars.clear();
 }
 
 } // namespace gmake
 
 using namespace gmake;
 
-int main(int Argc, char **Argv) {
-  InitLLVM X(Argc, Argv);
+/// To D as the system sees it: "link/.." is beside what link leads to.
+static std::error_code changeDirectory(const std::string &D) {
+#ifdef _WIN32
+  return sys::fs::set_current_path(cleanPath(D));
+#else
+  return ::chdir(D.c_str()) ? std::error_code(errno, std::generic_category())
+                            : std::error_code();
+#endif
+}
+
+static int makeMain(const Strings &Args) {
+  MakeOptions O;
+  Strings Dirs;
+  unsigned Level = 0;
+  for (const std::string &E : environment()) {
+    StringRef V = E;
+    if (V.consume_front("GNUMAKEFLAGS=") || V.consume_front("MAKEFLAGS=")) {
+      if (!parseArgs(splitFlags(V), O, Dirs, true))
+        return 2;
+    } else if (V.consume_front("MAKELEVEL=")) {
+      V.getAsInteger(10, Level);
+    }
+  }
+  if (!parseArgs(Args, O, Dirs, false))
+    return 2;
+  for (const std::string &D : Dirs)
+    if (std::error_code EC = changeDirectory(D)) {
+      errs() << "llvm-gmake: *** " << D << ": " << EC.message() << ".  Stop.\n";
+      return 2;
+    }
+  if (O.PrintDir < 0)
+    O.PrintDir = (!Dirs.empty() || Level) && !O.Silent ? 1 : -1;
+  for (int Restarts = 0;; ++Restarts) {
+    MakeOptions Now = O;
+    Now.Restarts = Restarts;
+    int RC;
+    {
+      Make M(Now);
+      if (!M.read())
+        return 2;
+      if (M.remakeMakefiles() && Restarts < 100)
+        continue;
+      RC = M.build();
+    }
+    return RC;
+  }
+}
+
+static int run(int Argc, char **Argv) {
 #ifndef _WIN32
   // A closed pipe is an ordinary write error for the built-in utilities.
   std::signal(SIGPIPE, SIG_IGN);
@@ -358,11 +518,9 @@ int main(int Argc, char **Argv) {
 #ifdef _WIN32
   Name = StringRef(Name).lower();
 #endif
-  if (Name == "bash" || Name == "dash")
-    Name = "sh";
   if (Applet A = findApplet(Name)) {
     Args.insert(Args.begin(), Name);
-    if (Name == "sh")
+    if (Name == "sh" || Name == "bash" || Name == "dash")
       return shellMain(Args);
     ShellState S;
     SmallString<256> P;
@@ -372,39 +530,22 @@ int main(int Argc, char **Argv) {
     return A(S, Args);
   }
 
-  MakeOptions O;
-  Strings Dirs;
-  unsigned Level = 0;
-  for (const std::string &E : environment()) {
-    StringRef V = E;
-    if (V.consume_front("GNUMAKEFLAGS=") || V.consume_front("MAKEFLAGS=")) {
-      if (!parseArgs(splitFlags(V), O, Dirs, true))
-        return 2;
-    } else if (V.consume_front("MAKELEVEL=")) {
-      V.getAsInteger(10, Level);
-    }
-  }
-  if (!parseArgs(Args, O, Dirs, false))
-    return 2;
-  for (const std::string &D : Dirs)
-    if (std::error_code EC = sys::fs::set_current_path(cleanPath(D))) {
-      errs() << "llvm-gmake: *** " << D << ": " << EC.message() << ".  Stop.\n";
-      return 2;
-    }
-  if (O.PrintDir < 0)
-    O.PrintDir = (!Dirs.empty() || Level) && !O.Silent ? 1 : -1;
-  for (int Restarts = 0;; ++Restarts) {
-    MakeOptions Now = O;
-    Now.Restarts = Restarts;
-    int RC;
-    {
-      Make M(Now);
-      if (!M.read())
-        return 2;
-      if (M.remakeMakefiles() && Restarts < 100)
-        continue;
-      RC = M.build();
-    }
-    return RC;
-  }
+  reserveProcessNumber();
+  watchInterruptions([] {
+#ifndef _WIN32
+    // Only an interruption from the terminal reaches the others by itself.
+    if (interruption() == SIGTERM)
+      signalChildren(SIGTERM);
+#endif
+  });
+  return runOnLargeStack([&] { return makeMain(Args); });
+}
+
+int main(int Argc, char **Argv) {
+  InitLLVM X(Argc, Argv);
+  int RC = run(Argc, Argv);
+  finishBackground();
+  if (int N = interruption())
+    dieOf(N);
+  return RC;
 }

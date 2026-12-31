@@ -14,6 +14,7 @@
 #include "Shell.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/SaveAndRestore.h"
 
 using namespace llvm;
 
@@ -26,6 +27,7 @@ bool isName(StringRef S) {
 }
 
 static size_t skipDouble(StringRef S, size_t I);
+static size_t skipExpansion(StringRef S, size_t I, bool InDouble);
 
 /// The position after the quoted string or expansion at I (unterminated: npos).
 static size_t skipQuoted(StringRef S, size_t I) {
@@ -50,7 +52,7 @@ static size_t skipDouble(StringRef S, size_t I) {
     if (S[I] == '"')
       return I + 1;
     if (S[I] == '\\' || S[I] == '`' || S[I] == '$') {
-      I = skipQuoted(S, I);
+      I = S[I] == '$' ? skipExpansion(S, I, true) : skipQuoted(S, I);
       if (I == StringRef::npos)
         return I;
     } else {
@@ -107,6 +109,15 @@ static size_t skipCommand(StringRef S, size_t I) {
 }
 
 size_t skipExpansion(StringRef S, size_t I) {
+  return skipExpansion(S, I, false);
+}
+size_t skipQuotedExpansion(StringRef S, size_t I) {
+  return skipExpansion(S, I, true);
+}
+
+/// InDouble: within double quotes or a here-document, where an apostrophe is
+/// an ordinary character.
+static size_t skipExpansion(StringRef S, size_t I, bool InDouble) {
   if (S[I] == '`') {
     for (++I; I < S.size(); ++I) {
       if (S[I] == '\\')
@@ -141,9 +152,26 @@ size_t skipExpansion(StringRef S, size_t I) {
     return skipCommand(S, I + 2);
   }
   if (C == '{') {
-    for (I += 2; I < S.size();) {
+    I += 2;
+    // The pattern of ${x%'a'} has quotes of its own in any case.
+    size_t E = I;
+    while (E < S.size() && (isAlnum(S[E]) || S[E] == '_'))
+      ++E;
+    if (E > I && E < S.size() && (S[E] == '%' || S[E] == '#'))
+      InDouble = false;
+    while (I < S.size()) {
       if (S[I] == '}')
         return I + 1;
+      if (S[I] == '\'' && InDouble) {
+        ++I;
+        continue;
+      }
+      if (S[I] == '$') {
+        I = skipExpansion(S, I, InDouble);
+        if (I == StringRef::npos)
+          return I;
+        continue;
+      }
       if (S[I] == '\'' || S[I] == '"' || S[I] == '\\' || S[I] == '`' ||
           S[I] == '$') {
         I = skipQuoted(S, I);
@@ -174,19 +202,50 @@ struct Token {
   int IONumber = -1;
 };
 
-class Parser {
-public:
-  Parser(StringRef S) : S(S) { next(); }
-
-  NodeRef parse(std::string *Err) {
-    NodeRef N = list(/*Top=*/true);
-    if (Error.empty() && T.K != Token::End)
-      unexpected();
-    if (!Error.empty()) {
-      *Err = Error;
-      return nullptr;
+/// A word like {a,b} or {1..3}, which bash expands.
+bool hasBraces(StringRef W) {
+  unsigned Depth = 0;
+  bool Separator = false;
+  for (size_t I = 0; I < W.size();) {
+    if (W[I] == '\\' || W[I] == '\'' || W[I] == '"' || W[I] == '`' ||
+        W[I] == '$') {
+      size_t E = skipQuoted(W, I);
+      if (E == StringRef::npos)
+        return false;
+      I = E;
+      continue;
     }
-    return N;
+    if (W[I] == '{')
+      ++Depth;
+    else if (W[I] == '}' && Depth && --Depth == 0 && Separator)
+      return true;
+    else if (Depth && (W[I] == ',' || W.substr(I).starts_with("..")))
+      Separator = true;
+    ++I;
+  }
+  return false;
+}
+} // namespace
+
+class ShellParser::Impl {
+public:
+  Impl(StringRef S, bool Bash,
+       const std::map<std::string, std::string> *Aliases)
+      : S(S), Bash(Bash), Aliases(Aliases) {}
+
+  NodeRef next(std::string *Err) {
+    next();
+    newlines();
+    if (T.K == Token::End && Error.empty())
+      return nullptr;
+    auto L = std::make_shared<Node>(Node::List);
+    L->Line = Line;
+    while (Error.empty() && T.K != Token::Newline && T.K != Token::End)
+      item(*L);
+    if (Error.empty())
+      return L;
+    *Err = Error;
+    return nullptr;
   }
 
 private:
@@ -195,12 +254,47 @@ private:
   unsigned Line = 1;
   Token T;
   std::string Error;
+  bool Bash;
   struct Pending {
-    Redirect *R;
+    Node *N;
+    size_t Index;
     std::string Delimiter;
     bool Strip;
   };
   std::vector<Pending> HereDocs;
+
+  // Aliases that are being expanded, with how much text follows them.
+  const std::map<std::string, std::string> *Aliases;
+  std::vector<std::pair<std::string, size_t>> Expanding;
+  std::vector<std::unique_ptr<std::string>> Texts;
+
+  /// Puts the text of an alias in the place of the word; true if it is one.
+  /// *Next says if the word after it may be one as well.
+  bool alias(bool *Next = nullptr) {
+    if (!Aliases || Aliases->empty() || T.K != Token::WordTok)
+      return false;
+    auto It = Aliases->find(T.Text);
+    if (It == Aliases->end())
+      return false;
+    size_t Rest = S.size() - I;
+    llvm::erase_if(Expanding, [&](const auto &E) { return Rest < E.second; });
+    for (const auto &E : Expanding)
+      if (E.first == T.Text)
+        return false;
+    Expanding.push_back({T.Text, Rest});
+    if (Next)
+      *Next = !It->second.empty() && isSpace(It->second.back());
+    Texts.push_back(
+        std::make_unique<std::string>(It->second + S.substr(I).str()));
+    S = *Texts.back();
+    I = 0;
+    next();
+    return true;
+  }
+  void unsupported(const Twine &What) {
+    fail("syntax error: the built-in shell has no " + What +
+         "; it needs a real bash");
+  }
 
   void fail(const Twine &M) {
     if (Error.empty())
@@ -235,7 +329,7 @@ private:
         Body += '\n';
       }
       (void)Done;
-      P.R->Body = std::move(Body);
+      P.N->Redirs[P.Index].Body = std::move(Body);
     }
     HereDocs.clear();
   }
@@ -265,6 +359,10 @@ private:
         readHereDocs();
       return;
     }
+    if (S.substr(I).starts_with("<<<"))
+      return unsupported("here-strings (<<<)");
+    if (Bash && S.substr(I).starts_with("&>"))
+      return unsupported("'&>'");
     for (const char *O : {"<<-", "&&", "||", ";;", ";&", "<<", ">>", "<&", ">&",
                           "<>", ">|", ";", "&", "|", "(", ")", "<", ">"})
       if (S.substr(I).starts_with(O)) {
@@ -273,7 +371,6 @@ private:
         I += T.Text.size();
         return;
       }
-    size_t Start = I;
     std::string Raw;
     while (I < S.size()) {
       char C = S[I];
@@ -303,7 +400,20 @@ private:
       T.IONumber = N;
       return;
     }
-    (void)Start;
+    if (Bash) {
+      StringRef W = Raw;
+      if (W.contains("$'") || W.contains("$\"")) {
+        // Only where it starts a quote.
+        for (size_t K = 0; K < W.size();) {
+          if (W[K] == '$' && K + 1 < W.size() &&
+              (W[K + 1] == '\'' || W[K + 1] == '"'))
+            return unsupported("$'...' and $\"...\"");
+          K = skipQuoted(W, K);
+        }
+      }
+      if (hasBraces(W))
+        return unsupported("brace expansion (" + Raw + ")");
+    }
     T.K = Token::WordTok;
     T.Text = std::move(Raw);
   }
@@ -333,24 +443,34 @@ private:
         .Default(false);
   }
 
-  NodeRef list(bool Top = false) {
+  /// One command with what ends it.
+  void item(Node &L) {
+    L.Kids.push_back(andOr());
+    bool BG = false;
+    if (isOp("&")) {
+      BG = true;
+      next();
+    } else if (isOp(";")) {
+      next();
+    } else if (T.K != Token::Newline && (T.K != Token::End && !InList)) {
+      unexpected();
+    } else if (T.K != Token::Newline && !atListEnd()) {
+      unexpected();
+    }
+    L.Background.push_back(BG);
+  }
+  unsigned InList = 0, Level = 0;
+
+  NodeRef list() {
     auto L = std::make_shared<Node>(Node::List);
     L->Line = Line;
+    ++InList;
     newlines();
     while (Error.empty() && !atListEnd()) {
-      L->Kids.push_back(andOr());
-      bool BG = false;
-      if (isOp("&")) {
-        BG = true;
-        next();
-      } else if (isOp(";")) {
-        next();
-      } else if (T.K != Token::Newline && !atListEnd()) {
-        unexpected();
-      }
-      L->Background.push_back(BG);
+      item(*L);
       newlines();
     }
+    --InList;
     return L;
   }
 
@@ -409,6 +529,7 @@ private:
       return false;
     Redirect R;
     R.K = static_cast<Redirect::Kind>(Kind);
+    R.Clobber = T.Text == ">|";
     bool Strip = T.Text == "<<-";
     R.FD = T.IONumber >= 0 ? T.IONumber
            : (R.K == Redirect::Out || R.K == Redirect::Append ||
@@ -439,11 +560,9 @@ private:
         D += C;
       }
     }
-    // The body is read at the next newline, which next() may reach already:
-    // reserve first so that the pointer stays valid.
-    N.Redirs.reserve(64);
+    // The body is read at the next newline, which next() may reach already.
     N.Redirs.push_back(R);
-    HereDocs.push_back({&N.Redirs.back(), D, Strip});
+    HereDocs.push_back({&N, N.Redirs.size() - 1, D, Strip});
     next();
     return true;
   }
@@ -454,6 +573,20 @@ private:
   }
 
   NodeRef command() {
+    SaveAndRestore<unsigned> Down(Level, Level + 1);
+    if (Level > 2000) {
+      fail("commands are nested too deeply");
+      return std::make_shared<Node>(Node::Simple);
+    }
+    bool More = false;
+    while (Error.empty() && alias(&More))
+      ;
+    CheckNext = More;
+    if (Bash && isOp("(") && S.substr(I).starts_with("("))
+      unsupported("'(('");
+    if (Bash && (isWord("[[") || isWord("function") || isWord("select") ||
+                 isWord("coproc")))
+      unsupported("'" + T.Text + "'");
     if (T.K == Token::Op && T.Text == "(") {
       next();
       auto N = std::make_shared<Node>(Node::Subshell);
@@ -471,8 +604,14 @@ private:
         return N;
       }
     }
+    if (atListEnd()) {
+      unexpected();
+      return std::make_shared<Node>(Node::Simple);
+    }
     return simple();
   }
+
+  bool CheckNext = false;
 
   NodeRef doGroup() {
     newlines();
@@ -631,6 +770,25 @@ private:
           continue;
         }
       }
+      if (CheckNext && !N->Words.empty()) {
+        CheckNext = false;
+        while (Error.empty() && alias(&CheckNext))
+          ;
+        if (T.K != Token::WordTok)
+          continue;
+      }
+      if (Bash && N->Words.empty()) {
+        // name+=value, name[index]=value
+        StringRef W = T.Text;
+        StringRef Rest =
+            W.drop_while([](char C) { return isAlnum(C) || C == '_'; });
+        if (isName(W.drop_back(Rest.size())) &&
+            (Rest.starts_with("+=") ||
+             (Rest.starts_with("[") && Rest.contains("]=")))) {
+          unsupported("arrays and '+='");
+          break;
+        }
+      }
       N->Words.push_back({T.Text});
       next();
     }
@@ -640,10 +798,10 @@ private:
   }
 };
 
-} // namespace
-
-NodeRef parseShell(StringRef Text, std::string *Err) {
-  return Parser(Text).parse(Err);
-}
+ShellParser::ShellParser(StringRef Text, bool Bash,
+                         const std::map<std::string, std::string> *Aliases)
+    : I(std::make_unique<Impl>(Text, Bash, Aliases)) {}
+ShellParser::~ShellParser() = default;
+NodeRef ShellParser::next(std::string *Err) { return I->next(Err); }
 
 } // namespace gmake

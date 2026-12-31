@@ -7,14 +7,20 @@
 //===----------------------------------------------------------------------===//
 
 #include "Shell.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include <functional>
 #include <optional>
+#ifndef _WIN32
+#include <pwd.h>
+#include <unistd.h>
+#endif
 
 using namespace llvm;
 
@@ -200,9 +206,63 @@ Strings globPaths(StringRef Pattern, const std::string &Cwd) {
 // ShellState
 //===----------------------------------------------------------------------===//
 
-ShellState::ShellState() {
+ShellState::ShellState() : Process(std::make_shared<ShellProcess>()) {
   for (int I = 0; I < 3; ++I)
     FDs[I] = stdFile(I);
+  ShellProcess::identify(Process);
+  Pid = Process->Pid;
+}
+
+int ShellState::deadly() const {
+  if (int N = interruption(); N && !Interrupted && !(Ignored >> N & 1))
+    return N;
+  int N = Process->Signal.load(std::memory_order_relaxed);
+  return N && !(N < 32 && N != 9 && (Process->Trapped >> N & 1)) ? N : 0;
+}
+
+int ShellState::sleep(double Seconds) {
+  // A year is as good as for ever.
+  auto Time = std::chrono::duration<double>(std::min(Seconds, 3.2e7));
+  waitUntil(
+      std::chrono::steady_clock::now() +
+          std::chrono::duration_cast<std::chrono::steady_clock::duration>(Time),
+      [&] { return deadly() != 0; });
+  int N = deadly();
+  return N ? 128 + N : 0;
+}
+
+namespace {
+struct ShellOption {
+  char Letter;
+  const char *Name;
+  bool ShellState::*Flag; // null: no effect in this shell
+};
+} // namespace
+
+static const ShellOption ShellOptions[] = {
+    {'e', "errexit", &ShellState::ErrExit},
+    {'u', "nounset", &ShellState::NoUnset},
+    {'x', "xtrace", &ShellState::XTrace},
+    {'f', "noglob", &ShellState::NoGlob},
+    {'n', "noexec", &ShellState::NoExec},
+    {'a', "allexport", &ShellState::AllExport},
+    {'C', "noclobber", &ShellState::NoClobber},
+    {0, "pipefail", &ShellState::PipeFail},
+    // These are for speed or for a terminal, or say what is so anyway.
+    {'h', "hashall", nullptr},
+    {0, "posix", nullptr},
+    {0, "nolog", nullptr},
+};
+
+bool ShellState::option(StringRef Name, bool On) {
+  for (const ShellOption &O : ShellOptions)
+    if (Name == O.Name ||
+        (Name.size() == 1 && O.Letter && Name[0] == O.Letter)) {
+      if (O.Flag)
+        this->*O.Flag = On;
+      return true;
+    }
+  return false;
 }
 
 const std::string *ShellState::get(StringRef Name) const {
@@ -220,6 +280,8 @@ void ShellState::set(StringRef Name, StringRef Value, int Export) {
   V.Set = true;
   if (Export >= 0)
     V.Exported = Export;
+  else if (AllExport)
+    V.Exported = true;
 }
 
 FileRef ShellState::open(StringRef P, OpenMode M, std::string *Err) const {
@@ -259,14 +321,25 @@ void ShellState::importEnvironment(const Strings &Env) {
     if (StringRef(N).equals_insensitive("path"))
       N = "PATH";
 #endif
-    set(N, StringRef(E).substr(Eq + 1), 1);
+    if (N != "IFS" && N != "PPID") // POSIX: these are its own
+      set(N, StringRef(E).substr(Eq + 1), 1);
   }
 }
 
 void ShellState::out(StringRef S) {
   auto It = FDs.find(1);
+  std::error_code EC;
   if (It != FDs.end() && It->second)
-    writeFD(It->second->fd(), S);
+    writeFD(It->second->fd(), S, &EC);
+  else if (!S.empty())
+    EC = std::make_error_code(std::errc::bad_file_descriptor);
+  if (EC == std::errc::broken_pipe)
+    Broken = true;
+  else if (EC)
+    WriteError = EC;
+  // Whoever ended this shell wants no more of it.
+  if (deadly())
+    Broken = true;
 }
 
 void ShellState::err(StringRef S) {
@@ -284,11 +357,27 @@ int ShellState::fail(StringRef Name, StringRef Message, int RC) {
 // Interpreter
 //===----------------------------------------------------------------------===//
 
+namespace {
+/// A command in the background.
+struct BackgroundJob {
+  std::shared_ptr<ShellProcess> Process = std::make_shared<ShellProcess>();
+};
+} // namespace
+
 /// The state kept while a shell runs, beside its ShellState.
 class Interp {
 public:
-  explicit Interp(ShellState &S) : S(S) {}
-  ~Interp() { waitJobs(); }
+  /// Owner: what is sent to the process of the shell is for this one, and not
+  /// for one that it waits for.
+  Interp(ShellState &S, bool Owner) : S(S), Owner(Owner) {
+    // What is ignored stays so in all that a shell starts.
+    for (int N = 1; N < 32; ++N)
+      if (S.Ignored >> N & 1)
+        Traps[N];
+    if (Owner)
+      S.Process->Trapped = S.Ignored;
+  }
+  ~Interp() { endHelpers(); }
 
   int runText(StringRef Text);
   int runTop(StringRef Text);
@@ -296,21 +385,29 @@ public:
   int command(const Strings &Args, bool SkipFunctions = false);
 
   ShellState &S;
+  bool Owner;
   enum Flow { None, Break, Continue, Return, Exit } F = None;
   unsigned FlowCount = 0;
   unsigned Loops = 0, FunctionDepth = 0, NoErrExit = 0;
-  std::string ExitTrap;
-  int TrapStatus = -1; // in the EXIT trap
+  std::map<int, std::string> Traps; // 0: EXIT
+  int TrapStatus = -1;              // in the EXIT trap
   unsigned Substitutions = 0, CurLine = 0;
-  std::vector<std::thread> Jobs;
-  std::string Pid = std::to_string(sys::Process::getProcessId());
+  std::vector<std::unique_ptr<BackgroundJob>> Jobs;
+  std::vector<llvm::thread> Helpers;
   bool ExpandError = false;
 
-  void waitJobs() {
-    for (std::thread &T : Jobs)
+  /// Waits for what writes here-documents.
+  void endHelpers() {
+    for (llvm::thread &T : Helpers)
       T.join();
-    Jobs.clear();
+    Helpers.clear();
   }
+  void checkSignals();
+  void setTrap(int Signal, const std::string *Action);
+  int runExitTrap(int RC);
+  int background(const NodeRef &N);
+  int wait(const Strings &Args);
+  int kill(const Strings &Args);
   void doExit(int RC) {
     S.Status = RC;
     F = Exit;
@@ -351,7 +448,7 @@ public:
   /// All fields of the words of a command, with pathname expansion.
   Strings expandWords(const std::vector<Word> &Ws);
   /// One string, without field splitting.
-  std::string expandOne(StringRef Raw);
+  std::string expandOne(StringRef Raw, bool Assign = false);
   std::string expandPattern(StringRef Raw);
   std::string expandHereDoc(StringRef Body);
 
@@ -361,7 +458,7 @@ public:
   int pipeline(const Node &N);
   int subshell(const std::function<int(Interp &)> &Fn);
   int external(const Strings &Args);
-  int script(const std::string &Path, const Strings &Args);
+  int script(const std::string &Path, const Strings &Args, bool Bash);
   int builtin(const Strings &Args, bool *Handled);
   int checkErrExit(int RC) {
     if (RC && S.ErrExit && !NoErrExit && F == None)
@@ -417,13 +514,22 @@ bool Interp::parameter(StringRef Name, std::string &V) {
     V = std::to_string(S.Positional.size());
     return true;
   }
+  if (Name == "PPID" && !S.Vars.count("PPID")) {
+    long long Own = sys::Process::getProcessId();
+#ifndef _WIN32
+    if (S.Pid == Own)
+      Own = ::getppid();
+#endif
+    V = std::to_string(Own);
+    return true;
+  }
   if (Name == "$") {
-    V = Pid;
+    V = std::to_string(S.Pid);
     return true;
   }
   if (Name == "!") {
-    V = Pid;
-    return true;
+    V = S.LastJob ? std::to_string(S.LastJob) : "";
+    return S.LastJob != 0;
   }
   if (Name == "-") {
     V = "";
@@ -435,6 +541,10 @@ bool Interp::parameter(StringRef Name, std::string &V) {
       V += 'u';
     if (S.XTrace)
       V += 'x';
+    if (S.AllExport)
+      V += 'a';
+    if (S.NoClobber)
+      V += 'C';
     return true;
   }
   if (Name == "@" || Name == "*") {
@@ -644,7 +754,7 @@ void Interp::expandInto(Out &O, StringRef Raw, bool InDouble, bool Split) {
       continue;
     }
     if (C == '$' || C == '`') {
-      size_t E = skipExpansion(Raw, I);
+      size_t E = Double ? skipQuotedExpansion(Raw, I) : skipExpansion(Raw, I);
       if (E == StringRef::npos)
         E = Raw.size();
       // "$@" without arguments is no field at all.
@@ -678,6 +788,67 @@ static std::string patternOf(const std::string &T, const std::string &Q) {
   return P;
 }
 
+/// The home of ~Name; empty if there is none.
+static std::string homeOf(ShellState &S, StringRef Name) {
+  if (Name.empty()) {
+    const std::string *H = S.get("HOME");
+    return H ? *H : "";
+  }
+#ifndef _WIN32
+  if (const passwd *P = ::getpwnam(Name.str().c_str()))
+    return P->pw_dir;
+#endif
+  return "";
+}
+
+/// Puts homes in place of the tildes that stand for them, quoted: the one that
+/// Raw begins with, and in assignments those after a ':' as well.
+static std::string expandTildes(ShellState &S, StringRef Raw, bool Assign) {
+  std::string R;
+  bool At = true;
+  for (size_t I = 0; I < Raw.size();) {
+    if (At && Raw[I] == '~') {
+      size_t E = I + 1;
+      while (E < Raw.size() && (isAlnum(Raw[E]) || Raw[E] == '_' ||
+                                Raw[E] == '-' || Raw[E] == '.'))
+        ++E;
+      std::string H;
+      if (E == Raw.size() || Raw[E] == '/' || (Assign && Raw[E] == ':'))
+        H = homeOf(S, Raw.slice(I + 1, E));
+      if (!H.empty()) {
+        R += "'";
+        for (char C : H)
+          R += C == '\'' ? std::string("'\\''") : std::string(1, C);
+        R += "'";
+        I = E;
+        At = false;
+        continue;
+      }
+    }
+    if (!Assign)
+      return R + Raw.substr(I).str();
+    At = Raw[I] == ':';
+    size_t E = I + 1;
+    if (Raw[I] == '\\')
+      E = I + 2;
+    else if (Raw[I] == '\'')
+      E = Raw.find('\'', I + 1) + 1;
+    else if (Raw[I] == '$' || Raw[I] == '`')
+      E = skipExpansion(Raw, I);
+    else if (Raw[I] == '"')
+      while (E < Raw.size() && Raw[E - 1 + (E == I + 1)] != '"')
+        E = Raw[E] == '\\' ? E + 2
+            : Raw[E] == '$' || Raw[E] == '`'
+                ? std::max(skipQuotedExpansion(Raw, E), E + 1)
+                : E + 1;
+    if (E == 0 || E > Raw.size())
+      E = Raw.size();
+    R += Raw.slice(I, E);
+    I = E;
+  }
+  return R;
+}
+
 Strings Interp::expandWords(const std::vector<Word> &Ws) {
   Strings Result;
   for (const Word &W : Ws) {
@@ -687,14 +858,10 @@ Strings Interp::expandWords(const std::vector<Word> &Ws) {
       continue;
     }
     Out O;
-    StringRef Raw = W.Raw;
-    std::string Tilde;
-    if (Raw[0] == '~' && (Raw.size() == 1 || Raw[1] == '/'))
-      if (const std::string *H = S.get("HOME")) {
-        add(O, *H, true);
-        Raw = Raw.drop_front();
-      }
-    expandInto(O, Raw, false, true);
+    if (W.Raw[0] == '~')
+      expandInto(O, expandTildes(S, W.Raw, false), false, true);
+    else
+      expandInto(O, W.Raw, false, true);
     if (O.Started)
       endField(O);
     for (Field &Fd : O.Fields) {
@@ -718,16 +885,14 @@ Strings Interp::expandWords(const std::vector<Word> &Ws) {
   return Result;
 }
 
-std::string Interp::expandOne(StringRef Raw) {
+std::string Interp::expandOne(StringRef Raw, bool Assign) {
   if (Raw.find_first_of("\\\"'$`~") == StringRef::npos)
     return Raw.str();
   Out O;
-  if (Raw[0] == '~' && (Raw.size() == 1 || Raw[1] == '/'))
-    if (const std::string *H = S.get("HOME")) {
-      add(O, *H, true);
-      Raw = Raw.drop_front();
-    }
-  expandInto(O, Raw, false, false);
+  if (Raw.contains('~'))
+    expandInto(O, expandTildes(S, Raw, Assign), false, false);
+  else
+    expandInto(O, Raw, false, false);
   return std::move(O.Cur.Text);
 }
 
@@ -747,7 +912,7 @@ std::string Interp::expandHereDoc(StringRef Body) {
         add(O, Body.substr(I + 1, 1), true);
       I += 2;
     } else if (C == '$' || C == '`') {
-      size_t E = skipExpansion(Body, I);
+      size_t E = skipQuotedExpansion(Body, I);
       if (E == StringRef::npos)
         E = Body.size();
       expandDollar(O, Body.slice(I, E), true, false);
@@ -770,10 +935,10 @@ std::string Interp::commandOutput(StringRef Script) {
   ShellState Sub = S;
   Sub.FDs[1] = W;
   W.reset();
-  std::thread T([&] {
+  llvm::thread T([&] {
     ShellState Local = std::move(Sub);
     Sub.FDs.clear();
-    Interp I(Local);
+    Interp I(Local, false);
     RC = I.runTop(Text);
   });
   std::string Out;
@@ -802,7 +967,8 @@ std::string Interp::commandOutput(StringRef Script) {
 namespace {
 class Arith {
 public:
-  Arith(ShellState &S, StringRef T) : S(S), T(T) {}
+  Arith(ShellState &S, StringRef T, unsigned Level = 0)
+      : S(S), T(T), Level(Level) {}
   long long eval(bool *Ok) {
     long long V = comma();
     skip();
@@ -815,7 +981,8 @@ private:
   StringRef T;
   size_t I = 0;
   bool Bad = false;
-  unsigned Off = 0; // in a branch that is not evaluated
+  unsigned Off = 0;   // in a branch that is not evaluated
+  unsigned Level = 0; // of variables that hold expressions
 
   void skip() {
     while (I < T.size() && isSpace(T[I]))
@@ -840,12 +1007,30 @@ private:
     const std::string *P = S.get(N);
     if (!P || StringRef(*P).trim().empty())
       return 0;
+    // x=x
+    if (Level > 100) {
+      Bad = true;
+      return 0;
+    }
     bool Ok;
-    long long V = Arith(S, *P).eval(&Ok);
+    long long V = Arith(S, std::string(*P), Level + 1).eval(&Ok);
     Bad |= !Ok;
     return V;
   }
+  /// False, with Bad set, where parentheses or operators go too deep.
+  bool deeper() {
+    if (++Nest < 5000)
+      return true;
+    Bad = true;
+    I = T.size();
+    return false;
+  }
+  unsigned Nest = 0;
+
   long long assign() {
+    llvm::scope_exit Up([&] { --Nest; });
+    if (!deeper())
+      return 0;
     skip();
     size_t Save = I;
     if (I < T.size() && (isAlpha(T[I]) || T[I] == '_')) {
@@ -877,6 +1062,9 @@ private:
       Bad |= !Off;
       return 0;
     }
+    // The one quotient that does not fit.
+    if ((O == "/" || O == "%") && R == -1)
+      return O == "/" ? static_cast<long long>(0ULL - L) : 0;
     auto U = [](long long X) { return (unsigned long long)X; };
     return O == "+"    ? (long long)(U(L) + U(R))
            : O == "-"  ? (long long)(U(L) - U(R))
@@ -995,6 +1183,9 @@ private:
     return L;
   }
   long long unary() {
+    llvm::scope_exit Up([&] { --Nest; });
+    if (!deeper())
+      return 0;
     if (eat("!", "="))
       return !unary();
     if (eat("~"))
@@ -1067,7 +1258,7 @@ bool Interp::redirect(const std::vector<Redirect> &Rs,
         writeFD(Wr->fd(), Body);
       } else {
         // Larger than a pipe may hold: write it while the command reads.
-        Jobs.emplace_back(
+        Helpers.emplace_back(
             [Body = std::move(Body), Wr] { writeFD(Wr->fd(), Body); });
       }
       S.FDs[R.FD] = Rd;
@@ -1095,6 +1286,11 @@ bool Interp::redirect(const std::vector<Redirect> &Rs,
                  : R.K == Redirect::Out    ? OpenMode::Write
                  : R.K == Redirect::Append ? OpenMode::Append
                                            : OpenMode::ReadWrite;
+    if (S.NoClobber && M == OpenMode::Write && !R.Clobber &&
+        sys::fs::is_regular_file(S.path(T))) {
+      S.err(S.Arg0 + ": cannot create " + T + ": File exists\n");
+      return false;
+    }
     FileRef Fl = S.open(T, M, &Err);
     if (!Fl) {
       S.err(S.Arg0 + ": cannot " + (M == OpenMode::Read ? "open " : "create ") +
@@ -1115,18 +1311,211 @@ static void restoreFDs(ShellState &S, std::map<int, FileRef> &Saved) {
   }
 }
 
+static bool isReserved(StringRef W) {
+  return is_contained({"!", "{", "}", "case", "do", "done", "elif", "else",
+                       "esac", "fi", "for", "if", "in", "then", "until",
+                       "while"},
+                      W);
+}
+
+static bool isBuiltin(StringRef Name) {
+  return is_contained(
+      {":",        ".",      "[",     "alias",   "break",  "cd",     "command",
+       "continue", "echo",   "eval",  "exec",    "exit",   "export", "false",
+       "getopts",  "hash",   "kill",  "local",   "printf", "pwd",    "read",
+       "readonly", "return", "set",   "shift",   "test",   "times",  "trap",
+       "true",     "type",   "umask", "unalias", "unset",  "wait"},
+      Name);
+}
+
 int Interp::subshell(const std::function<int(Interp &)> &Fn) {
   ShellState Sub = S;
-  Interp I(Sub);
+  Interp I(Sub, false);
   I.NoErrExit = NoErrExit;
-  int RC = Fn(I);
-  if (!I.ExitTrap.empty()) {
-    std::string T = std::move(I.ExitTrap);
-    I.F = None;
-    I.TrapStatus = RC;
-    I.runText(T);
+  int RC = I.runExitTrap(Fn(I));
+  I.endHelpers();
+  S.Signaled = Sub.Signaled;
+  return RC;
+}
+
+int Interp::runExitTrap(int RC) {
+  auto It = Traps.find(0);
+  if (It == Traps.end())
+    return RC;
+  std::string T = std::move(It->second);
+  Traps.erase(It);
+  F = None;
+  TrapStatus = S.Status = RC;
+  runText(T);
+  return F == Exit ? S.Status : RC;
+}
+
+void Interp::setTrap(int Signal, const std::string *Action) {
+  if (Action)
+    Traps[Signal] = *Action;
+  else
+    Traps.erase(Signal);
+  if (Signal && Action && Action->empty())
+    S.Ignored |= 1u << Signal;
+  else
+    S.Ignored &= ~(1u << Signal);
+  if (!Owner || !Signal)
+    return;
+  if (Action)
+    S.Process->Trapped |= 1u << Signal;
+  else
+    S.Process->Trapped &= ~(1u << Signal);
+}
+
+/// Looks for a signal between two commands, and does what is to be done then.
+void Interp::checkSignals() {
+  int All = S.Interrupted ? 0 : interruption();
+  int N = All ? All : S.Process->Signal.load(std::memory_order_relaxed);
+  if (!N || F == Exit)
+    return;
+  auto It = Traps.find(N);
+  if (It != Traps.end() && N != 9) {
+    if (All)
+      S.Interrupted = !takeInterruption();
+    else if (!Owner)
+      return;
+    else
+      S.Process->Signal = 0;
+    if (It->second.empty())
+      return;
+    std::string T = It->second;
+    int Before = S.Status;
+    runText(T);
+    if (F == None)
+      S.Status = Before;
+    return;
   }
-  I.waitJobs();
+  // The shell itself deals with it when this one is done.
+  if (!All && !Owner && !S.deadly())
+    return;
+  doExit(128 + N);
+  S.Signaled = true;
+}
+
+int Interp::background(const NodeRef &N) {
+  auto Sub = std::make_shared<ShellState>(S);
+  Sub->FDs[0] = openFile("/dev/null", OpenMode::Read, nullptr);
+  auto J = std::make_unique<BackgroundJob>();
+  Sub->Process = J->Process;
+  Sub->Ignored |= 1u << 2 | 1u << 3; // POSIX: SIGINT and SIGQUIT
+  // A native program has a number of its own, which others can use as well.
+  auto Runs = [](const Word &W) {
+    return StringRef(W.Raw).contains('`') || StringRef(W.Raw).contains("$(");
+  };
+  if (N->K != Node::Simple || any_of(N->Words, Runs) ||
+      any_of(N->Assigns, [&](const auto &A) { return Runs(A.second); }))
+    ShellProcess::identify(J->Process);
+  // It may outlive the shell; what is no program of its own is waited for at
+  // the end of this process, see finishBackground().
+  noteBackground(J->Process);
+  llvm::thread([Sub, N] {
+    int RC;
+    {
+      Interp I(*Sub, true);
+      I.checkSignals();
+      // "( ... ) &" is one process, with the traps set in it.
+      bool Paren = N->K == Node::Subshell && N->Redirs.empty();
+      I.exec(Paren ? N->Kids[0] : N);
+      I.checkSignals();
+      RC = I.runExitTrap(Sub->Status);
+    }
+    Sub->FDs.clear();
+    ShellProcess::identify(Sub->Process);
+    Sub->Process->Status = RC;
+    Sub->Process->Done = true;
+    wakeWaiters();
+  }).detach();
+  waitUntil(std::chrono::steady_clock::now() + std::chrono::hours(24),
+            [&] { return J->Process->Pid != 0; });
+  S.LastJob = J->Process->Pid;
+  Jobs.push_back(std::move(J));
+  return S.Status = 0;
+}
+
+int Interp::wait(const Strings &Args) {
+  auto One = [&](BackgroundJob &J) {
+    ShellProcess &P = *J.Process;
+    int N = 0;
+    while (!P.Done) {
+      N = S.deadly() ? S.deadly() : S.Process->Signal.load();
+      if (N)
+        return 128 + N;
+      waitUntil(std::chrono::steady_clock::now() + std::chrono::hours(1),
+                [&] { return P.Done || S.deadly() || S.Process->Signal; });
+    }
+    return P.Status;
+  };
+  if (Args.size() == 1) {
+    for (auto &J : Jobs)
+      if (int RC = One(*J); !J->Process->Done)
+        return RC;
+    Jobs.clear();
+    return 0;
+  }
+  int RC = 0;
+  for (size_t I = 1; I < Args.size(); ++I) {
+    long long N;
+    if (StringRef(Args[I]).getAsInteger(10, N))
+      return S.fail(S.Arg0, "wait: unsupported operand '" + Args[I] + "'", 2);
+    RC = 127;
+    for (auto &J : Jobs)
+      if (J->Process->Pid == N)
+        RC = One(*J);
+  }
+  return RC;
+}
+
+int Interp::kill(const Strings &Args) {
+  size_t I = 1;
+  int Signal = 15;
+  auto Bad = [&](StringRef What) {
+    return S.fail(S.Arg0, ("kill: " + What).str(), 2);
+  };
+  if (I < Args.size() && Args[I] == "-l") {
+    if (I + 1 == Args.size()) {
+      std::string L;
+      for (int N = 1; N < 32; ++N)
+        if (!signalName(N).empty())
+          L += (L.empty() ? "" : " ") + signalName(N).str();
+      S.out(L + "\n");
+      return 0;
+    }
+    int N = signalNumber(Args[I + 1]);
+    if (int X; N < 0 && !StringRef(Args[I + 1]).getAsInteger(10, X) && X > 128)
+      N = X - 128;
+    if (N < 0 || signalName(N).empty())
+      return Bad("invalid signal number: " + Args[I + 1]);
+    S.out(isDigit(Args[I + 1][0]) ? signalName(N).str() + "\n"
+                                  : std::to_string(N) + "\n");
+    return 0;
+  }
+  if (I < Args.size() && Args[I].size() > 1 && Args[I][0] == '-' &&
+      Args[I] != "--") {
+    StringRef N = StringRef(Args[I]).drop_front();
+    if (N == "s" && I + 1 < Args.size())
+      N = Args[++I];
+    Signal = signalNumber(N);
+    if (Signal < 0)
+      return Bad(("unknown signal: " + N).str());
+    ++I;
+  }
+  if (I < Args.size() && Args[I] == "--")
+    ++I;
+  if (I >= Args.size())
+    return Bad("usage: kill [-s signal | -signal] pid...");
+  int RC = 0;
+  for (; I < Args.size(); ++I) {
+    long long N;
+    if (StringRef(Args[I]).getAsInteger(10, N))
+      return Bad("unsupported operand '" + Args[I] + "'");
+    if (std::error_code EC = sendSignal(N, Signal))
+      RC = S.fail(S.Arg0, "kill: (" + Args[I] + ") - " + EC.message());
+  }
   return RC;
 }
 
@@ -1139,7 +1528,7 @@ int Interp::pipeline(const Node &N) {
     if (N.Negate)
       --NoErrExit;
   } else {
-    std::vector<std::thread> Threads;
+    std::vector<llvm::thread> Threads;
     std::vector<int> RCs(N.Kids.size());
     FileRef In;
     for (size_t I = 0; I < N.Kids.size(); ++I) {
@@ -1160,19 +1549,23 @@ int Interp::pipeline(const Node &N) {
       int *Res = &RCs[I];
       unsigned NE = NoErrExit;
       Threads.emplace_back([Sub, K, Res, NE]() mutable {
-        Interp P(*Sub);
-        P.NoErrExit = NE;
-        *Res = P.exec(K);
-        P.waitJobs();
+        {
+          Interp P(*Sub, false);
+          P.NoErrExit = NE;
+          *Res = P.runExitTrap(P.exec(K));
+        }
         // The pipe ends close here, not with the last stage.
         Sub->FDs.clear();
       });
     }
     In.reset();
-    for (std::thread &T : Threads)
+    for (llvm::thread &T : Threads)
       T.join();
     if (!RC)
       RC = RCs.back();
+    if (S.PipeFail)
+      for (int R : RCs)
+        RC = R ? R : RC;
   }
   if (F == Exit)
     return S.Status;
@@ -1184,6 +1577,17 @@ int Interp::pipeline(const Node &N) {
 int Interp::exec(const NodeRef &N) {
   if (F != None)
     return S.Status;
+  checkSignals();
+  if (F != None)
+    return S.Status;
+  SaveAndRestore<unsigned> Level(S.Depth, S.Depth + 1);
+  if (S.Depth > 8000) {
+    doExit(S.fail(S.Arg0,
+                  "commands go too deep; does a function call itself "
+                  "for ever?",
+                  2));
+    return S.Status;
+  }
   switch (N->K) {
   case Node::Simple:
     return S.Status = checkErrExit(simple(*N));
@@ -1204,14 +1608,7 @@ int Interp::exec(const NodeRef &N) {
         exec(N->Kids[I]);
         continue;
       }
-      auto Sub = std::make_shared<ShellState>(S);
-      Sub->FDs[0] = openFile("/dev/null", OpenMode::Read, nullptr);
-      NodeRef K = N->Kids[I];
-      Jobs.emplace_back([Sub, K] {
-        Interp J(*Sub);
-        J.exec(K);
-      });
-      S.Status = 0;
+      background(N->Kids[I]);
     }
     return S.Status;
   }
@@ -1372,7 +1769,7 @@ int Interp::simple(const Node &N) {
   }
   if (Args.empty()) {
     for (const auto &A : N.Assigns) {
-      std::string V = expandOne(A.second.Raw);
+      std::string V = expandOne(A.second.Raw, true);
       auto It = S.Vars.find(A.first);
       if (It != S.Vars.end() && It->second.ReadOnly) {
         S.err(S.Arg0 + ": " + A.first + ": is read only\n");
@@ -1396,7 +1793,7 @@ int Interp::simple(const Node &N) {
   S.Status = Before;
   std::vector<std::pair<std::string, std::optional<ShellVar>>> Old;
   for (const auto &A : N.Assigns) {
-    std::string V = expandOne(A.second.Raw);
+    std::string V = expandOne(A.second.Raw, true);
     if (!Special) {
       auto It = S.Vars.find(A.first);
       Old.push_back({A.first, It == S.Vars.end()
@@ -1447,16 +1844,61 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
       return RC;
     }
   }
+  // These take "--", but otherwise no options in the usual form.
+  if (Args.size() > 1 && Args[1] == "--" &&
+      is_contained({"export", "readonly", "unset", "local", "umask", "shift",
+                    "trap", "wait", ".", "eval", "exec", "command", "type",
+                    "dirname", "basename", "seq", "printenv", "sleep", "expr"},
+                   StringRef(Args[0]))) {
+    Strings A = Args;
+    A.erase(A.begin() + 1);
+    return command(A, true);
+  }
   bool Handled = false;
+  S.Broken = false;
+  S.Signaled = false;
+  S.WriteError = {};
+  // $! must not wait for the end of it.
+  if (!S.Process->Pid && (isBuiltin(Args[0]) || findApplet(Args[0])))
+    ShellProcess::identify(S.Process);
   int RC = builtin(Args, &Handled);
-  if (Handled)
+  if (!Handled) {
+    Applet A = findApplet(Args[0]);
+    if (!A)
+      return external(Args);
+    RC = A(S, Args);
+  }
+  if (!S.Broken) {
+    // Output that got lost, on a full disk for example, is an error.
+    if (S.WriteError && F == None) {
+      std::string Why = S.WriteError.message();
+      S.WriteError = {};
+      S.fail(Args[0], "write error: " + Why);
+      if (RC)
+        return RC;
+      // For these, 1 has another meaning.
+      return Args[0] == "sed" ? 4
+             : is_contained({"grep", "egrep", "fgrep", "awk", "sort", "diff",
+                             "cmp", "expr", "tar"},
+                            StringRef(Args[0]))
+                 ? 2
+                 : 1;
+    }
     return RC;
-  if (Applet A = findApplet(Args[0]))
-    return A(S, Args);
-  return external(Args);
+  }
+  // What SIGPIPE does: it ends the program that writes, which for a command
+  // that is part of the shell is the shell.
+  S.Broken = false;
+  if (S.deadly())
+    return 128 + S.deadly();
+  if (auto It = Traps.find(13); It != Traps.end())
+    return S.fail(Args[0], "write error: Broken pipe");
+  if (Handled || Args[0] == "echo" || Args[0] == "printf")
+    doExit(141);
+  return 141;
 }
 
-int Interp::script(const std::string &Path, const Strings &Args) {
+int Interp::script(const std::string &Path, const Strings &Args, bool Bash) {
   ErrorOr<std::string> Buf = readText(Path);
   if (!Buf)
     return S.fail(S.Arg0, Args[0] + ": " + Buf.getError().message(), 126);
@@ -1465,6 +1907,9 @@ int Interp::script(const std::string &Path, const Strings &Args) {
   Sub.Cwd = S.Cwd;
   Sub.importEnvironment(S.envStrings());
   Sub.Umask = S.Umask;
+  Sub.Bash = Bash;
+  Sub.Ignored = S.Ignored;
+  Sub.Depth = S.Depth + 20; // this takes more of the stack
   Sub.Arg0 = Args[0];
   Sub.Positional.assign(Args.begin() + 1, Args.end());
   return Sub.run(*Buf);
@@ -1485,9 +1930,6 @@ int Interp::external(const Strings &Args) {
   if (P.empty()) {
     // /bin/sh, /usr/bin/install and the like, where they do not exist.
     StringRef Base = StringRef(Args[0]).rsplit('/').second;
-    if (Base == "bash" || Base == "dash" || Args[0] == "bash" ||
-        Args[0] == "dash")
-      Base = "sh";
     if (!Base.empty())
       if (Applet A = findApplet(Base)) {
         Strings B = Args;
@@ -1521,7 +1963,7 @@ int Interp::external(const Strings &Args) {
         if (Name == "sh" || Name == "dash" || Name == "ksh" ||
             (Name == "bash" &&
              findProgram("bash", Path ? *Path : "", S.Cwd).empty())) {
-          return script(P, Args);
+          return script(P, Args, Name == "bash");
         }
 #ifdef _WIN32
         std::string IP = findProgram(Name, Path ? *Path : "", S.Cwd);
@@ -1535,12 +1977,17 @@ int Interp::external(const Strings &Args) {
         P = IP;
 #endif
       }
+#ifdef _WIN32
+    } else if (StringRef(P).ends_with_insensitive(".bat") ||
+               StringRef(P).ends_with_insensitive(".cmd")) {
+      // A batch file, which runProcess() gives to cmd.exe.
+#endif
     } else if (N >= 0 && !H.contains('\0') &&
                !H.starts_with("\x7f"
                               "ELF") &&
                !H.starts_with("MZ")) {
       // POSIX: a file that is not an executable is a script of this shell.
-      return script(P, Args);
+      return script(P, Args, false);
     }
   }
   FileRef FDs[3];
@@ -1550,7 +1997,8 @@ int Interp::external(const Strings &Args) {
       FDs[I] = It->second;
   }
   std::string Err;
-  int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err, S.Umask);
+  int RC = runProcess(P, Full, S.envStrings(), S.Cwd, FDs, &Err, S.Umask,
+                      &S.FDs, S.Process, &S.Signaled);
   if (RC < 0)
     return S.fail(S.Arg0, Args[0] + ": " + Err, 126);
   return RC;
@@ -1591,10 +2039,49 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     }
     return evalTest(S, A, C);
   }
+  auto Unsupported = [&](StringRef A) {
+    return S.fail(S.Arg0, (C + ": unsupported option " + A).str(), 2);
+  };
+  if (C == "alias") {
+    int RC = 0;
+    if (N == 1)
+      for (const auto &A : S.Aliases)
+        S.out(A.first + "=" + quoteValue(A.second) + "\n");
+    for (size_t I = 1; I < N; ++I) {
+      auto [Name, Value] = StringRef(Args[I]).split('=');
+      if (StringRef(Args[I]).contains('='))
+        S.Aliases[Name.str()] = Value.str();
+      else if (auto It = S.Aliases.find(Args[I]); It != S.Aliases.end())
+        S.out(It->first + "=" + quoteValue(It->second) + "\n");
+      else
+        RC = S.fail(S.Arg0, "alias: " + Args[I] + ": not found");
+    }
+    return RC;
+  }
+  if (C == "unalias") {
+    int RC = 0;
+    for (size_t I = 1; I < N; ++I) {
+      if (Args[I] == "-a")
+        S.Aliases.clear();
+      else if (!S.Aliases.erase(Args[I]))
+        RC = S.fail(S.Arg0, "unalias: " + Args[I] + ": not found");
+    }
+    return RC;
+  }
+  if (C == "kill")
+    return kill(Args);
   if (C == "cd") {
     size_t I = 1;
-    while (I < N && (Args[I] == "-L" || Args[I] == "-P" || Args[I] == "--"))
-      ++I;
+    bool Real = false;
+    for (; I < N && Args[I].size() > 1 && Args[I][0] == '-'; ++I) {
+      if (Args[I] == "--") {
+        ++I;
+        break;
+      }
+      if (Args[I] != "-L" && Args[I] != "-P")
+        return Unsupported(Args[I]);
+      Real = Args[I] == "-P";
+    }
     std::string D;
     bool Print = false;
     if (I < N) {
@@ -1610,6 +2097,11 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     std::string New = cleanPath(S.path(D));
     if (!D.empty() && !sys::fs::is_directory(New))
       return S.fail(S.Arg0, "cd: can't cd to " + D, 2);
+    if (Real) {
+      SmallString<128> R;
+      if (!sys::fs::real_path(New, R))
+        New = cleanPath(R);
+    }
     S.set("OLDPWD", S.Cwd);
     S.Cwd = New;
     S.set("PWD", New);
@@ -1619,6 +2111,8 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
   }
   if (C == "pwd") {
     std::string D = S.Cwd;
+    if (N > 1 && Args[1] != "-P" && Args[1] != "-L")
+      return Unsupported(Args[1]);
     if (N > 1 && Args[1] == "-P") {
       SmallString<128> R;
       if (!sys::fs::real_path(D, R))
@@ -1628,6 +2122,11 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     return 0;
   }
   if (C == "exit") {
+    if (int V; N > 1 && StringRef(Args[1]).getAsInteger(10, V)) {
+      S.fail(S.Arg0, "exit: Illegal number: " + Args[1]);
+      doExit(2);
+      return 2;
+    }
     // In the EXIT trap, a plain "exit" keeps the status the shell had.
     doExit(Num(1, TrapStatus >= 0 ? TrapStatus : S.Status) & 0xff);
     return S.Status;
@@ -1684,23 +2183,17 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
   if (C == "command") {
     size_t I = 1;
     bool V = false;
-    while (I < N && StringRef(Args[I]).starts_with("-")) {
-      V |= Args[I] == "-v" || Args[I] == "-V";
-      ++I;
+    for (; I < N && StringRef(Args[I]).starts_with("-"); ++I) {
+      if (Args[I] != "-v" && Args[I] != "-V" && Args[I] != "-p")
+        return Unsupported(Args[I]);
+      V |= Args[I] != "-p";
     }
     if (I >= N)
       return 0;
     if (!V)
       return command(Strings(Args.begin() + I, Args.end()), true);
     bool H = S.Functions.count(Args[I]) || findApplet(Args[I]) ||
-             Args[I] == "make" ||
-             StringSwitch<bool>(Args[I])
-                 .Cases({":",       ".",    "[",     "cd",    "test",
-                         "echo",    "eval", "exec",  "exit",  "export",
-                         "read",    "set",  "shift", "trap",  "unset",
-                         "command", "type", "true",  "false", "umask"},
-                        true)
-                 .Default(false);
+             Args[I] == "make" || isBuiltin(Args[I]) || isReserved(Args[I]);
     if (H) {
       S.out(Args[I] + "\n");
       return 0;
@@ -1713,22 +2206,27 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     return 0;
   }
   if (C == "type" || C == "hash") {
-    if (C == "hash")
-      return 0;
     int RC = 0;
     for (size_t I = 1; I < N; ++I) {
+      if (Args[I].size() > 1 && Args[I][0] == '-' &&
+          !(C == "hash" && Args[I] == "-r"))
+        return Unsupported(Args[I]);
+      if (C == "hash")
+        continue; // nothing is remembered
       const std::string *Path = S.get("PATH");
       std::string P = findProgram(Args[I], Path ? *Path : "", S.Cwd);
-      if (S.Functions.count(Args[I]))
+      if (S.Aliases.count(Args[I]))
+        S.out(Args[I] + " is an alias for " + S.Aliases[Args[I]] + "\n");
+      else if (isReserved(Args[I]))
+        S.out(Args[I] + " is a shell keyword\n");
+      else if (S.Functions.count(Args[I]))
         S.out(Args[I] + " is a shell function\n");
-      else if (findApplet(Args[I]))
+      else if (isBuiltin(Args[I]) || findApplet(Args[I]))
         S.out(Args[I] + " is a shell builtin\n");
       else if (!P.empty())
         S.out(Args[I] + " is " + P + "\n");
-      else {
-        S.out(Args[I] + ": not found\n");
-        RC = 127;
-      }
+      else
+        RC = S.fail(S.Arg0, Args[I] + ": not found", 127);
     }
     return RC;
   }
@@ -1741,6 +2239,8 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
       return 0;
     }
     for (size_t I = 1; I < N; ++I) {
+      if (Args[I].size() > 1 && Args[I][0] == '-')
+        return Unsupported(Args[I]);
       auto [Name, Value] = StringRef(Args[I]).split('=');
       if (!isName(Name))
         return S.fail(S.Arg0, C.str() + ": " + Args[I] + ": bad variable name",
@@ -1781,10 +2281,17 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
         Fn = true;
       else if (Args[I] == "-v")
         Fn = false;
+      else if (Args[I].size() > 1 && Args[I][0] == '-')
+        return Unsupported(Args[I]);
       else if (Fn)
         S.Functions.erase(Args[I]);
-      else
+      else if (auto It = S.Vars.find(Args[I]);
+               It != S.Vars.end() && It->second.ReadOnly) {
+        doExit(2);
+        return S.fail(S.Arg0, "unset: " + Args[I] + ": is read only", 2);
+      } else {
         S.Vars.erase(Args[I]);
+      }
     }
     return 0;
   }
@@ -1796,6 +2303,12 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     return 0;
   }
   if (C == "set") {
+    auto Bad = [&](StringRef A) {
+      int RC = Unsupported(A);
+      if (!S.Bash) // POSIX: an error in this one ends the shell
+        doExit(RC);
+      return RC;
+    };
     if (N == 1) {
       for (const auto &V : S.Vars)
         if (V.second.Set && isName(V.first))
@@ -1813,33 +2326,23 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
       if (A.size() < 2 || (A[0] != '-' && A[0] != '+'))
         break;
       bool On = A[0] == '-';
-      for (size_t J = 1; J < A.size(); ++J) {
-        char O = A[J];
-        if (O == 'o' && I + 1 < N) {
-          O = StringSwitch<char>(Args[++I])
-                  .Case("errexit", 'e')
-                  .Case("nounset", 'u')
-                  .Case("xtrace", 'x')
-                  .Case("noglob", 'f')
-                  .Case("noexec", 'n')
-                  .Default(0);
+      for (char O : A.drop_front()) {
+        if (O != 'o') {
+          if (!S.option(StringRef(&O, 1), On))
+            return Bad(std::string(1, A[0]) + O);
+          continue;
         }
-        switch (O) {
-        case 'e':
-          S.ErrExit = On;
-          break;
-        case 'u':
-          S.NoUnset = On;
-          break;
-        case 'x':
-          S.XTrace = On;
-          break;
-        case 'f':
-          S.NoGlob = On;
-          break;
-        case 'n':
-          S.NoExec = On;
-          break;
+        if (I + 1 < N) {
+          if (!S.option(Args[++I], On))
+            return Bad("-o " + Args[I]);
+          continue;
+        }
+        for (const ShellOption &X : ShellOptions) {
+          bool V = X.Flag && S.*X.Flag;
+          S.out(On ? std::string(X.Name) +
+                         std::string(16 - strlen(X.Name), ' ') +
+                         (V ? "on\n" : "off\n")
+                   : std::string("set ") + (V ? "-o " : "+o ") + X.Name + "\n");
         }
       }
     }
@@ -1848,20 +2351,29 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     return 0;
   }
   if (C == "trap") {
-    if (N < 3) {
-      if (N == 2 && (Args[1] == "0" || Args[1] == "EXIT"))
-        ExitTrap.clear();
+    if (N == 1) {
+      for (const auto &T : Traps)
+        S.out("trap -- " + quoteValue(T.second) + " " +
+              signalName(T.first).str() + "\n");
       return 0;
     }
-    for (size_t I = 2; I < N; ++I)
-      if (Args[I] == "0" || Args[I] == "EXIT")
-        ExitTrap = Args[1] == "-" ? "" : Args[1];
-    return 0; // there are no other signals to catch in this process
-  }
-  if (C == "wait") {
-    waitJobs();
+    // Only signals: back to what they did before.
+    int First;
+    bool Reset =
+        Args[1] == "-" || N == 2 || !StringRef(Args[1]).getAsInteger(10, First);
+    for (size_t I = Args[1] == "-" ? 2 : Reset ? 1 : 2; I < N; ++I) {
+      int Signal = signalNumber(Args[I]);
+      if (Signal < 0 || (Signal && signalName(Signal).empty()))
+        return S.fail(S.Arg0, "trap: " + Args[I] + ": unsupported signal", 1);
+      setTrap(Signal, Reset ? nullptr : &Args[1]);
+    }
+    // Without a trap, a signal ends the process at once.
+    if (Owner && !Reset)
+      S.needSignals();
     return 0;
   }
+  if (C == "wait")
+    return wait(Args);
   if (C == "umask") {
     bool Symbolic = N > 1 && Args[1] == "-S";
     if (N == size_t(1) + Symbolic) {
@@ -1957,7 +2469,9 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
     size_t I = 1;
     bool Raw = false;
     while (I < N && StringRef(Args[I]).starts_with("-") && Args[I].size() > 1) {
-      Raw |= Args[I] == "-r";
+      if (Args[I] != "-r")
+        return Unsupported(Args[I]);
+      Raw = true;
       ++I;
     }
     auto It = S.FDs.find(0);
@@ -2032,47 +2546,85 @@ int Interp::builtin(const Strings &Args, bool *Handled) {
 }
 
 int Interp::runText(StringRef Text) {
-  std::string Err;
-  NodeRef N = parseShell(Text, &Err);
-  if (!N) {
-    S.err(S.Arg0 + ": " + Err + "\n");
-    doExit(2);
-    return 2;
+  // eval and "." take more of the stack than other commands.
+  SaveAndRestore<unsigned> Level(S.Depth, S.Depth + 5);
+  ShellParser P(Text, S.Bash, &S.Aliases);
+  bool Any = false;
+  while (F == None) {
+    std::string Err;
+    NodeRef N = P.next(&Err);
+    if (!N) {
+      if (!Err.empty()) {
+        S.err(S.Arg0 + ": " + Err + "\n");
+        doExit(2);
+        return 2;
+      }
+      break;
+    }
+    Any = true;
+    if (!S.NoExec)
+      exec(N);
   }
-  if (N->Kids.empty())
-    return S.Status = 0;
-  return exec(N);
+  if (!Any)
+    S.Status = 0;
+  return S.Status;
 }
 
 int Interp::runTop(StringRef Text) {
   runText(Text);
-  int RC = S.Status;
-  if (!ExitTrap.empty()) {
-    std::string T = std::move(ExitTrap);
-    ExitTrap.clear();
-    F = None;
-    TrapStatus = RC;
-    runText(T);
-    if (F == Exit)
-      RC = S.Status;
-  }
-  waitJobs();
+  checkSignals();
+  int RC = runExitTrap(S.Status);
+  endHelpers();
   return RC;
 }
 
 int ShellState::run(StringRef Script) {
-  Interp I(*this);
-  return Status = I.runTop(Script);
+  Interp I(*this, true);
+  Status = I.runTop(Script);
+  // Another shell may use the state.
+  Process->Trapped = 0;
+  return Status;
 }
 
 int ShellState::runCommand(const Strings &Args) {
-  Interp I(*this);
+  Interp I(*this, false);
   return I.command(Args);
+}
+
+bool ShellState::parseOptions(const Strings &Args, size_t &I, bool &Command,
+                              bool &Stdin) {
+  for (; I < Args.size(); ++I) {
+    StringRef A = Args[I];
+    if (A == "--" || A == "-") {
+      ++I;
+      break;
+    }
+    if (A == "--posix" || A == "--norc" || A == "--noprofile" || A == "--login")
+      continue; // there are no such files here
+    if (A.size() < 2 || (A[0] != '-' && A[0] != '+'))
+      break;
+    bool On = A[0] == '-';
+    for (char O : A.drop_front()) {
+      if (O == 'c' && On)
+        Command = true;
+      else if (O == 's' && On)
+        Stdin = true;
+      else if (O == 'o' && I + 1 < Args.size() && option(Args[I + 1], On))
+        ++I;
+      else if (O != 'l' && (O == 'o' || !option(StringRef(&O, 1), On))) {
+        fail(Arg0,
+             "unsupported option " + A.str() +
+                 (O == 'o' && I + 1 < Args.size() ? " " + Args[I + 1] : ""));
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 int runShellScript(StringRef Script, const std::string &Cwd, const Strings &Env,
                    const FileRef (&FDs)[3], const Strings &Args,
-                   StringRef Flags) {
+                   const Strings &Options, bool Bash, bool *Signaled) {
   ShellState S;
   S.Cwd = Cwd;
   S.importEnvironment(Env);
@@ -2084,10 +2636,15 @@ int runShellScript(StringRef Script, const std::string &Cwd, const Strings &Env,
       S.FDs.erase(I);
   }
   S.Positional = Args;
-  S.ErrExit = Flags.contains('e');
-  S.XTrace = Flags.contains('x');
-  S.NoUnset = Flags.contains('u');
-  return S.run(Script);
+  S.Bash = Bash;
+  size_t I = 0;
+  bool Command = false, Stdin = false;
+  if (!S.parseOptions(Options, I, Command, Stdin))
+    return 2;
+  int RC = S.run(Script);
+  if (Signaled)
+    *Signaled = S.Signaled;
+  return RC;
 }
 
 } // namespace gmake

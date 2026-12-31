@@ -1,0 +1,76 @@
+# rm, mv, cp and the others must not lose files that nobody named.
+# UNSUPPORTED: system-windows
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+# rm does not go through links.
+mkdir keep; echo 1 > keep/f; ln -s keep l; rm -rf l/; rm -rf l; ls keep; ls l
+#      CHECK:rm: cannot remove 'l/': Not a directory
+# CHECK-NEXT:f
+# CHECK-NEXT:ls: cannot access 'l': No such file or directory
+mkdir -p t/sub; ln -s ../keep t/l; ln -s ../../keep t/sub/l; rm -r t; ls keep
+# CHECK-NEXT:f
+rm -rf .; rm -rf ./..; echo $?; echo n | rm -i keep/f; echo; ls keep
+# CHECK-NEXT:rm: refusing to remove '.'
+# CHECK-NEXT:rm: refusing to remove './..'
+# CHECK-NEXT:1
+# CHECK-NEXT:rm: remove file 'keep/f'?{{ *}}
+# CHECK-NEXT:f
+rm keep; echo $?
+# CHECK-NEXT:rm: cannot remove 'keep': Is a directory
+# CHECK-NEXT:1
+
+# mv replaces a directory only if it is empty, and never what it cannot read.
+mkdir -p a b/a; echo new > a/f; echo old > b/a/g; mv a b; ls a b/a
+# CHECK-NEXT:mv: cannot move 'a' to 'b/a': Directory not empty
+# CHECK-NEXT:a:
+# CHECK-NEXT:f
+# CHECK-EMPTY:
+# CHECK-NEXT:b/a:
+# CHECK-NEXT:g
+mv nofile keep/f; mv keep/f keep/f; mv keep keep/x; mv -n a/f keep/f; cat keep/f
+# CHECK-NEXT:mv: cannot stat 'nofile': No such file or directory
+# CHECK-NEXT:mv: 'keep/f' and 'keep/f' are the same file
+# CHECK-NEXT:mv: cannot move 'keep' to a subdirectory of itself, 'keep/x'
+# CHECK-NEXT:1
+mv a/f b/a/g nodir; echo $?
+# CHECK-NEXT:mv: target 'nodir': Not a directory
+# CHECK-NEXT:1
+
+# cp and install need the source before they touch the target.
+cp nofile keep/f; install nofile keep/f; cp keep/f keep/f; cat keep/f
+# CHECK-NEXT:cp: cannot stat 'nofile': No such file or directory
+# CHECK-NEXT:install: cannot stat 'nofile': No such file or directory
+# CHECK-NEXT:cp: 'keep/f' and 'keep/f' are the same file
+# CHECK-NEXT:1
+cp -r keep keep/in; find keep
+# CHECK-NEXT:cp: cannot copy a directory, 'keep', into itself, 'keep/in'
+# CHECK-NEXT:keep
+# CHECK-NEXT:keep/f
+echo 2 > g; chmod 600 g; cp keep/f g; ls -l g | cut -c1-10; echo in | cp /dev/stdin h; cat h
+# CHECK-NEXT:-rw-------
+# CHECK-NEXT:in
+mkdir -m 700 d; ln -s ../g d/l; touch -t 200001010000 d; cp -a d e; ls -ld e | cut -c1-10; readlink e/l
+# CHECK-NEXT:drwx------
+# CHECK-NEXT:../g
+find e -maxdepth 0 -newermt 2001-01-01 || echo unsupported; find e -maxdepth 0 ! -newer g
+# CHECK-NEXT:find: unsupported predicate '-newermt'
+# CHECK-NEXT:unsupported
+# CHECK-NEXT:e
+
+# chmod does not follow the links it finds, and knows all symbolic modes.
+chmod -R 755 d; ls -l g | cut -c1-10; chmod u=rwx,g=u,o= g; ls -l g | cut -c1-10
+# CHECK-NEXT:-rw-------
+# CHECK-NEXT:-rwxrwx---
+touch -d @86400 g; TZ=UTC date -r g +%F; touch -t 200113010000 g; echo $?
+# CHECK-NEXT:1970-01-02
+# CHECK-NEXT:touch: invalid date format '200113010000'
+# CHECK-NEXT:1
+mktemp -u x.XXXX | cut -c1-2; ls x.* 2>/dev/null; mkdir z; find z nodir -empty; echo $?
+# CHECK-NEXT:x.
+# CHECK-NEXT:find: 'nodir': No such file or directory
+# CHECK-NEXT:z
+# CHECK-NEXT:1
+echo end
+# CHECK-NEXT:end

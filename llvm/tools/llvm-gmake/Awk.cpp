@@ -11,7 +11,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Applets.h"
-#include "llvm/Support/Regex.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -227,6 +227,14 @@ private:
       case '\n':
         break;
       default:
+        if (C == 'x' && J + 1 < R.size() && isHexDigit(R[J + 1])) {
+          unsigned V = 0;
+          for (int N = 0; N < 2 && J + 1 < R.size() && isHexDigit(R[J + 1]);
+               ++N)
+            V = V * 16 + hexDigitValue(R[++J]);
+          O += static_cast<char>(V);
+          break;
+        }
         if (C >= '0' && C <= '7') {
           unsigned V = 0;
           size_t E = J + 3;
@@ -441,7 +449,12 @@ private:
     return statement();
   }
 
+  unsigned Level = 0;
+
   StmtRef statement() {
+    SaveAndRestore<unsigned> Down(Level, Level + 1);
+    if (Level > 10000)
+      error("nested too deeply");
     if (isOp("{"))
       return block();
     if (T.K == T_Key) {
@@ -789,6 +802,11 @@ private:
     return power(List);
   }
   ExprRef power(bool List) {
+    SaveAndRestore<unsigned> Down(Level, Level + 1);
+    if (Level > 10000) {
+      error("nested too deeply");
+      return make(Expr::Num);
+    }
     ExprRef L = postfix(List);
     if (!isOp("^"))
       return L;
@@ -990,9 +1008,19 @@ struct Cell {
   std::shared_ptr<Array> A;
 };
 
+/// Input that comes as it is asked for.
 struct Stream {
+  FileRef In; // null once there is no more
   std::string Data;
   size_t Pos = 0;
+
+  Stream() = default;
+  Stream(Stream &&) = default;
+  Stream &operator=(Stream &&) = default;
+  ~Stream() {
+    if (In && Pos < Data.size())
+      unreadFD(In->fd(), Data.size() - Pos);
+  }
 };
 
 //===----------------------------------------------------------------------===//
@@ -1039,10 +1067,11 @@ private:
   size_t ArgIndex = 1;
   std::unique_ptr<Stream> Main;
   bool UsedFile = false;
-  std::map<std::string, Stream> Readers;    // files and commands
-  std::map<std::string, FileRef> Writers;   // files
-  std::map<std::string, std::string> Pipes; // output for commands
-  std::map<std::string, std::unique_ptr<Regex>> Compiled;
+  std::map<std::string, Stream> Readers;                  // files and commands
+  std::map<std::string, std::unique_ptr<Writer>> Writers; // files
+  std::map<std::string, std::string> Pipes;               // output for commands
+  std::map<std::string, std::shared_ptr<PosixRegex>> Compiled;
+  const bool Bytes = byteLocale(S);
   std::string Out;
   std::mt19937 Random{0};
   double Seed = 0;
@@ -1059,6 +1088,7 @@ private:
     if (!Out.empty())
       S.out(Out);
     Out.clear();
+    Exiting |= S.Broken; // head has seen enough
   }
 
   //===--- Conversions ---===//
@@ -1094,84 +1124,19 @@ private:
   }
 
   //===--- Regular expressions ---===//
-  Regex &regex(const std::string &T) {
+  PosixRegex &regex(const std::string &T) {
     auto &R = Compiled[T];
     if (R)
       return *R;
-    // awk's escapes, for a POSIX extended expression.
-    std::string E;
-    bool Set = false;
-    for (size_t I = 0; I < T.size(); ++I) {
-      char C = T[I];
-      if (C == '\\' && I + 1 < T.size()) {
-        char N = T[++I];
-        size_t W = StringRef("ntrabfv").find(N);
-        if (W != StringRef::npos)
-          E += "\n\t\r\a\b\f\v"[W];
-        else if (N >= '0' && N <= '7') {
-          unsigned V = 0;
-          size_t End = I + 3;
-          for (; I < T.size() && I < End && T[I] >= '0' && T[I] <= '7'; ++I)
-            V = V * 8 + (T[I] - '0');
-          --I;
-          E += static_cast<char>(V);
-        } else if (Set) {
-          // A backslash is itself in a bracket expression of POSIX.
-          if (N == '\\' || N == ']' || N == '-' || N == '^') {
-            if (N == '\\')
-              E += "\\";
-            else
-              E += std::string("[.") + N + ".]";
-          } else
-            E += N;
-        } else if (isAlnum(N) || N == '"' || N == '/') {
-          E += N;
-        } else {
-          E += '\\';
-          E += N;
-        }
-        continue;
-      }
-      if (Set) {
-        if (C == '[' && I + 1 < T.size() &&
-            StringRef(":.=").contains(T[I + 1])) {
-          size_t End = T.find(std::string(1, T[I + 1]) + "]", I + 2);
-          if (End != std::string::npos) {
-            E += T.substr(I, End + 2 - I);
-            I = End + 1;
-            continue;
-          }
-        }
-        if (C == ']')
-          Set = false;
-        E += C;
-        continue;
-      }
-      if (C == '[') {
-        Set = true;
-        E += C;
-        if (I + 1 < T.size() && T[I + 1] == '^')
-          E += T[++I];
-        if (I + 1 < T.size() && T[I + 1] == ']')
-          E += T[++I];
-        continue;
-      }
-      // "{" that starts no interval is a plain character.
-      if (C == '{') {
-        size_t J = I + 1;
-        while (J < T.size() && (isDigit(T[J]) || T[J] == ','))
-          ++J;
-        if (J == I + 1 || J >= T.size() || T[J] != '}' || !isDigit(T[I + 1]))
-          E += '\\';
-      }
-      E += C;
-    }
-    if (E.empty())
-      E = "()";
-    R = std::make_unique<Regex>(E);
+    const unsigned Flags = PosixRegex::Extended | PosixRegex::Escapes |
+                           PosixRegex::AwkBrackets |
+                           (Bytes ? unsigned(PosixRegex::Bytes) : 0u);
     std::string Err;
-    if (!R->isValid(Err))
+    R = PosixRegex::compile(T, Flags, &Err);
+    if (!R) {
       die("bad regular expression /" + T + "/: " + Err);
+      R = PosixRegex::compile("", Flags, &Err);
+    }
     return *R;
   }
   std::string regexText(Expr &E) {
@@ -1204,8 +1169,14 @@ private:
       return R;
     }
     if (Sep.empty()) {
-      for (char C : T)
-        R.push_back(std::string(1, C));
+      for (size_t I = 0; I < T.size();) {
+        size_t B = I;
+        if (Bytes)
+          ++I;
+        else
+          decodeChar(T, I);
+        R.push_back(T.slice(B, I).str());
+      }
       return R;
     }
     if (Sep.size() == 1 && !IsRegex && Sep != "\\") {
@@ -1217,13 +1188,15 @@ private:
         }
       return R;
     }
-    Regex &X = regex(Sep);
+    PosixRegex &X = regex(Paragraph ? "(" + Sep + ")|\n" : Sep);
     size_t B = 0, I = 0;
     SmallVector<StringRef, 4> M;
-    while (I < T.size() && X.match(T.substr(I), &M)) {
+    while (I < T.size() && X.match(T, I, &M)) {
       size_t At = M[0].data() - T.data();
       if (M[0].empty()) {
-        I = At + 1;
+        I = At;
+        if (I < T.size())
+          decodeChar(T, I);
         continue;
       }
       R.push_back(T.slice(B, At).str());
@@ -1277,42 +1250,65 @@ private:
     Joined = false;
   }
 
-  bool readRecord(Stream &St, std::string &R) {
-    std::string RS = Fs("RS");
-    StringRef D = StringRef(St.Data).substr(St.Pos);
-    if (RS.empty()) {
-      size_t Skip = 0;
-      while (Skip < D.size() && D[Skip] == '\n')
-        ++Skip;
-      D = D.substr(Skip);
-      St.Pos += Skip;
-      if (D.empty())
-        return false;
-      size_t E = D.find("\n\n");
-      R = D.take_front(E).str();
-      St.Pos += E == StringRef::npos ? D.size() : E + 2;
-      if (E == StringRef::npos && StringRef(R).ends_with("\n"))
-        R.pop_back();
-      return true;
-    }
-    if (D.empty())
+  /// Reads more of the input; false at its end.
+  bool fill(Stream &St) {
+    if (!St.In)
       return false;
-    size_t E, L = 1;
-    if (RS.size() == 1) {
-      E = D.find(RS[0]);
-    } else {
-      SmallVector<StringRef, 4> M;
-      E = StringRef::npos;
-      if (regex(RS).match(D, &M) && !M[0].empty()) {
-        E = M[0].data() - D.data();
-        L = M[0].size();
-      }
+    flush();
+    St.Data.erase(0, St.Pos);
+    St.Pos = 0;
+    char Buf[32768];
+    long N = readFD(St.In->fd(), Buf, sizeof(Buf));
+    if (N <= 0) {
+      St.In.reset();
+      return false;
     }
-    R = D.take_front(E).str();
-    St.Pos += E == StringRef::npos ? D.size() : E + L;
+    St.Data.append(Buf, N);
+    return true;
+  }
+  bool readRecord(Stream &St, std::string &R) {
+    const std::string RS = Fs("RS");
+    auto Rest = [&] { return StringRef(St.Data).substr(St.Pos); };
+    // Paragraphs: blank lines in front count for nothing.
+    if (RS.empty())
+      do
+        St.Pos += Rest().find_first_not_of('\n') == StringRef::npos
+                      ? Rest().size()
+                      : Rest().find_first_not_of('\n');
+      while (Rest().empty() && fill(St));
+    if (Rest().empty() && !fill(St))
+      return false;
+    size_t E, L = 1, From = 0;
+    for (;; From = Rest().size(), fill(St)) {
+      StringRef D = Rest();
+      if (RS.empty()) {
+        E = D.find("\n\n", From ? From - 1 : 0);
+        L = 2;
+      } else if (RS.size() == 1) {
+        E = D.find(RS[0], From);
+      } else {
+        SmallVector<StringRef, 4> M;
+        E = StringRef::npos;
+        if (regex(RS).match(D, 0, &M) && !M[0].empty()) {
+          E = M[0].data() - D.data();
+          L = M[0].size();
+          // It may go on in what is not read yet.
+          if (E + L == D.size() && St.In)
+            E = StringRef::npos;
+        }
+      }
+      if (E != StringRef::npos || !St.In)
+        break;
+    }
+    R = Rest().take_front(E).str();
+    St.Pos += E == StringRef::npos ? Rest().size() : E + L;
+    if (RS.empty() && E == StringRef::npos && StringRef(R).ends_with("\n"))
+      R.pop_back();
+#ifdef _WIN32
     // Text files may have Windows line ends.
     if (RS == "\n" && StringRef(R).ends_with("\r"))
       R.pop_back();
+#endif
     return true;
   }
 
@@ -1341,7 +1337,8 @@ private:
       UsedFile = true;
       auto St = std::make_unique<Stream>();
       std::string Err;
-      if (!slurp(S, N, St->Data, &Err)) {
+      St->In = openInput(S, N, &Err);
+      if (!St->In && N != "-") {
         flush();
         S.fail("awk", N + ": " + Err);
         Status = 2;
@@ -1434,18 +1431,20 @@ private:
   int runCommand(const std::string &Cmd, const std::string *In,
                  std::string *Output) {
     flush();
+    for (auto &W : Writers)
+      W.second->flush();
     FileRef FDs[3];
     for (int I = 0; I < 3; ++I) {
       auto It = S.FDs.find(I);
       if (It != S.FDs.end())
         FDs[I] = It->second;
     }
-    std::thread Feed;
+    llvm::thread Feed;
     FileRef R, W;
     if (In) {
       makePipe(R, W);
       FDs[0] = std::move(R);
-      Feed = std::thread([W = std::move(W), In]() mutable {
+      Feed = llvm::thread([W = std::move(W), In]() mutable {
         writeFD(W->fd(), *In);
         W.reset();
       });
@@ -1455,7 +1454,7 @@ private:
       FileRef OR, OW;
       makePipe(OR, OW);
       FDs[1] = std::move(OW);
-      std::thread T([&] {
+      llvm::thread T([&] {
         RC = runShellScript(Cmd, S.Cwd, S.envStrings(), FDs);
         FDs[1].reset();
       });
@@ -1489,21 +1488,35 @@ private:
       S.err(Text);
       return;
     }
-    FileRef &F = Writers[To];
-    if (!F) {
+    auto &W = Writers[To];
+    if (!W) {
       std::string Err;
-      F = S.open(To, Redir == ">" ? OpenMode::Write : OpenMode::Append, &Err);
-      if (!F)
+      FileRef F =
+          S.open(To, Redir == ">" ? OpenMode::Write : OpenMode::Append, &Err);
+      if (!F) {
+        Writers.erase(To);
         return die("can't redirect to " + To + ": " + Err);
+      }
+      W = std::make_unique<Writer>(F);
     }
-    writeFD(F->fd(), Text);
+    W->put(Text);
+    checkWriter(To, *W);
+  }
+  void checkWriter(const std::string &N, Writer &W) {
+    if (W.Error && W.Error != std::errc::broken_pipe)
+      die("can't write to " + N + ": " + W.Error.message());
   }
   int close(const std::string &N) {
     int RC = -1;
     if (Readers.erase(N))
       RC = 0;
-    if (Writers.erase(N))
-      RC = 0;
+    auto W = Writers.find(N);
+    if (W != Writers.end()) {
+      W->second->flush();
+      checkWriter(N, *W->second);
+      RC = W->second->Error ? -1 : 0;
+      Writers.erase(W);
+    }
     auto It = Pipes.find(N);
     if (It != Pipes.end()) {
       std::string In = std::move(It->second);
@@ -1514,6 +1527,11 @@ private:
   }
 
   //===--- printf ---===//
+  static constexpr int MaxWidth = 1 << 28;
+  /// What fits into a long long.
+  static double clamp(double V) {
+    return std::isnan(V) ? 0 : std::min(std::max(V, -9.2e18), 9.2e18);
+  }
   std::string format(const std::string &F, const std::vector<Value> &A) {
     std::string R;
     size_t Next = 0;
@@ -1531,19 +1549,26 @@ private:
       std::string Spec = "%";
       size_t J = I + 1;
       auto Number = [&] {
+        int N = 0;
         if (J < F.size() && F[J] == '*') {
-          Spec += std::to_string(static_cast<int>(num(Arg())));
+          N = static_cast<int>(clamp(num(Arg())));
           ++J;
         }
         while (J < F.size() && isDigit(F[J]))
-          Spec += F[J++];
+          N = std::min(N * 10 + (F[J++] - '0'), MaxWidth);
+        N = std::min(std::max(N, -MaxWidth), MaxWidth);
+        return N;
       };
       while (J < F.size() && StringRef("-+ #0").contains(F[J]))
         Spec += F[J++];
-      Number();
+      int Width = Number(), Prec = -1;
+      if (Width)
+        Spec += std::to_string(Width);
       if (J < F.size() && F[J] == '.') {
-        Spec += F[J++];
-        Number();
+        ++J;
+        Prec = Number();
+        if (Prec >= 0)
+          Spec += "." + std::to_string(Prec);
       }
       while (J < F.size() && StringRef("hlLqjzt").contains(F[J]))
         ++J;
@@ -1561,21 +1586,35 @@ private:
         B.pop_back();
         R += B;
       };
+      // Width and precision count characters.
+      auto Text = [&](StringRef T) {
+        if (Prec >= 0)
+          T = textSlice(T, 0, Prec, Bytes);
+        size_t N = textLength(T, Bytes), W = std::abs(Width);
+        std::string Fill(W > N ? W - N : 0, ' ');
+        bool Left = Width < 0 || StringRef(Spec).contains('-');
+        R += Left ? T.str() + Fill : Fill + T.str();
+      };
       switch (C) {
       case 'd':
       case 'i':
-        Spec += "lld";
-        Put(static_cast<long long>(num(Arg())));
-        break;
       case 'o':
       case 'x':
       case 'X':
-      case 'u':
-        Spec += "ll";
-        Spec += C;
-        Put(static_cast<unsigned long long>(
-            static_cast<long long>(num(Arg()))));
+      case 'u': {
+        double V = num(Arg());
+        if (clamp(V) == V) {
+          Spec += "ll";
+          Spec += C;
+          Put(static_cast<long long>(V));
+        } else {
+          // Too large for an integer, or no number at all.
+          Spec.erase(std::find(Spec.begin(), Spec.end(), '.'), Spec.end());
+          Spec += std::isfinite(V) ? ".0f" : "f";
+          Put(V);
+        }
         break;
+      }
       case 'e':
       case 'E':
       case 'f':
@@ -1589,28 +1628,20 @@ private:
         break;
       case 'c': {
         Value V = Arg();
-        std::string T =
-            V.K == Value::Number
-                ? std::string(1, static_cast<char>(static_cast<int>(V.N)))
-                : V.S.substr(0, 1);
-        if (T == std::string(1, '\0')) {
-          R += T;
-          break;
-        }
-        Spec += 's';
-        Put(T.c_str());
+        std::string T;
+        if (V.K != Value::Number)
+          T = textSlice(V.S, 0, 1, Bytes).str();
+        else if (Bytes)
+          T = static_cast<char>(static_cast<int>(clamp(V.N)));
+        else
+          encodeChar(static_cast<unsigned>(clamp(V.N)), T);
+        Prec = -1;
+        Text(T);
         break;
       }
-      case 's': {
-        std::string T = str(Arg());
-        if (Spec == "%") {
-          R += T;
-          break;
-        }
-        Spec += 's';
-        Put(T.c_str());
+      case 's':
+        Text(str(Arg()));
         break;
-      }
       default:
         R += F.substr(I, J + 1 - I);
       }
@@ -1643,9 +1674,16 @@ private:
     return Op == "/" ? A / B : std::fmod(A, B);
   }
 
+  unsigned Depth = 0;
+
   Value eval(Expr &E) {
     if (Fatal)
       return Value();
+    SaveAndRestore<unsigned> Level(Depth, Depth + 1);
+    if (Depth > 100000) {
+      die("expressions go too deep; does a function call itself for ever?");
+      return Value();
+    }
     switch (E.K) {
     case Expr::Num:
       return Value(E.N);
@@ -1747,7 +1785,7 @@ private:
         std::string Err;
         if (E.Op == "|")
           runCommand(N, nullptr, &St.Data);
-        else if (!slurp(S, N, St.Data, &Err))
+        else if (St.In = openInput(S, N, &Err); !St.In)
           return Value(-1.0);
         It = Readers.emplace(N, std::move(St)).first;
       }
@@ -1816,42 +1854,39 @@ private:
     std::string With = str(eval(*E.Kids[1]));
     Expr *To = E.Kids.size() > 2 ? E.Kids[2].get() : nullptr;
     std::string T = To ? str(eval(*To)) : record();
-    Regex &X = regex(Re);
+    PosixRegex &X = regex(Re);
     std::string R;
-    size_t I = 0;
+    StringRef In = T;
+    size_t Pos = 0, Copied = 0, LastEnd = StringRef::npos;
     unsigned Count = 0;
-    bool AnchoredStart = StringRef(Re).starts_with("^");
-    while (I <= T.size() && !Fatal) {
-      SmallVector<StringRef, 4> M;
-      StringRef Rest = StringRef(T).substr(I);
-      if ((AnchoredStart && I) || !X.match(Rest, &M))
-        break;
-      size_t At = M[0].data() - Rest.data();
-      R += Rest.take_front(At);
-      ++Count;
-      for (size_t J = 0; J < With.size(); ++J) {
-        if (With[J] == '\\' && J + 1 < With.size() &&
-            (With[J + 1] == '&' || With[J + 1] == '\\'))
-          R += With[++J];
-        else if (With[J] == '&')
-          R += M[0];
-        else
-          R += With[J];
+    SmallVector<StringRef, 4> M;
+    while (!Fatal && Pos <= In.size() && X.match(In, Pos, &M)) {
+      size_t B = M[0].data() - In.data(), End = B + M[0].size();
+      // No empty match right after the last one.
+      if (B != End || B != LastEnd) {
+        ++Count;
+        R += In.slice(Copied, B);
+        Copied = End;
+        for (size_t J = 0; J < With.size(); ++J) {
+          if (With[J] == '\\' && J + 1 < With.size() &&
+              (With[J + 1] == '&' || With[J + 1] == '\\'))
+            R += With[++J];
+          else if (With[J] == '&')
+            R += M[0];
+          else
+            R += With[J];
+        }
+        if (!Global)
+          break;
       }
-      I += At + M[0].size();
-      if (M[0].empty()) {
-        if (I < T.size())
-          R += T[I];
-        ++I;
-      } else if (I == T.size()) {
-        // No empty match right after the last one.
-        break;
+      LastEnd = Pos = End;
+      if (B == End) {
+        if (Pos >= In.size())
+          break;
+        decodeChar(In, Pos);
       }
-      if (!Global)
-        break;
     }
-    if (I < T.size())
-      R += T.substr(I);
+    R += In.substr(Copied);
     if (Count) {
       if (!To)
         setRecord(R);
@@ -1861,20 +1896,23 @@ private:
     return Value(static_cast<double>(Count));
   }
 
+  double length(StringRef T) const {
+    return static_cast<double>(textLength(T, Bytes));
+  }
   Value builtin(Expr &E) {
     StringRef N = E.S;
     if (N == "sub" || N == "gsub")
       return substitute(E, N == "gsub");
     if (N == "length") {
       if (E.Kids.empty())
-        return Value(static_cast<double>(record().size()));
+        return Value(length(record()));
       Expr &A = *E.Kids[0];
       if (A.K == Expr::Var || A.K == Expr::Local) {
         Cell &C = A.K == Expr::Var ? Globals[A.S] : Frames.back()[A.Slot];
         if (C.A && C.V.K == Value::Unset)
           return Value(static_cast<double>(C.A->size()));
       }
-      return Value(static_cast<double>(str(eval(A)).size()));
+      return Value(length(str(eval(A))));
     }
     if (N == "split") {
       if (E.Kids.size() < 2) {
@@ -1900,9 +1938,9 @@ private:
       SmallVector<StringRef, 4> M;
       double Start = 0, Len = -1;
       StringRef TR = T;
-      if (regex(regexText(*E.Kids[1])).match(TR, &M)) {
-        Start = M[0].data() - TR.data() + 1;
-        Len = M[0].size();
+      if (regex(regexText(*E.Kids[1])).match(TR, 0, &M)) {
+        Start = length(TR.take_front(M[0].data() - TR.data())) + 1;
+        Len = length(M[0]);
       }
       Globals["RSTART"].V = Value(Start);
       Globals["RLENGTH"].V = Value(Len);
@@ -1921,12 +1959,16 @@ private:
       End = std::min(End, static_cast<double>(T.size()) + 1);
       if (!(End > B))
         return Value(std::string());
-      return Value(
-          T.substr(static_cast<size_t>(B) - 1, static_cast<size_t>(End - B)));
+      return Value(textSlice(T, static_cast<size_t>(B) - 1,
+                             static_cast<size_t>(End - B), Bytes)
+                       .str());
     }
     if (N == "index") {
-      size_t I = str(Arg(0)).find(str(Arg(1)));
-      return Value(I == std::string::npos ? 0.0 : static_cast<double>(I + 1));
+      std::string T = str(Arg(0));
+      size_t I = T.find(str(Arg(1)));
+      return Value(I == std::string::npos
+                       ? 0.0
+                       : length(StringRef(T).take_front(I)) + 1);
     }
     if (N == "sprintf") {
       std::string F = str(Arg(0));
@@ -1934,10 +1976,17 @@ private:
         A.erase(A.begin());
       return Value(format(F, A));
     }
-    if (N == "tolower")
-      return Value(StringRef(str(Arg(0))).lower());
-    if (N == "toupper")
-      return Value(StringRef(str(Arg(0))).upper());
+    if (N == "tolower" || N == "toupper") {
+      std::string T = str(Arg(0)), R;
+      if (Bytes)
+        return Value(N == "tolower" ? StringRef(T).lower()
+                                    : StringRef(T).upper());
+      for (size_t I = 0; I < T.size();) {
+        unsigned C = decodeChar(T, I);
+        encodeChar(N == "tolower" ? lowerChar(C) : upperChar(C), R);
+      }
+      return Value(std::move(R));
+    }
     if (N == "int")
       return Value(std::trunc(num(Arg(0))));
     if (N == "sin")
@@ -2178,12 +2227,14 @@ int Awk::run() {
   flush();
   while (!Pipes.empty())
     close(Pipes.begin()->first);
+  while (!Writers.empty())
+    close(Writers.begin()->first);
   return Status;
 }
 
 } // namespace
 
-int doAwk(ShellState &S, const Strings &Args) {
+static int awk(ShellState &S, const Strings &Args) {
   std::string Program;
   bool Have = false;
   std::vector<std::pair<std::string, std::string>> Vars;
@@ -2237,6 +2288,10 @@ int doAwk(ShellState &S, const Strings &Args) {
   A.Args = {"awk"};
   A.Args.insert(A.Args.end(), Args.begin() + I, Args.end());
   return A.run() & 0xff;
+}
+
+int doAwk(ShellState &S, const Strings &Args) {
+  return runOnLargeStack([&] { return awk(S, Args); });
 }
 
 } // namespace gmake

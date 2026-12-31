@@ -1,0 +1,86 @@
+# What the text utilities got wrong once, and what they do not know.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+# Anchors match once; "\<" is the start of a word.
+echo 'aab aab' | sed 's/^a/X/g;s/\<a/Y/'; echo ab | awk '{ gsub(/^/, "x"); gsub(/b$/, "[&]"); print }'
+#      CHECK:Xab Yab
+# CHECK-NEXT:xa[b]
+echo aaa | grep -o '^a'; echo abab | sed -E 's/(ab)\1/[\1]/;s/x*/-/g'
+# CHECK-NEXT:a
+# CHECK-NEXT:-[-a-b-]-
+# Characters, not bytes.
+echo '中文字' | sed 's/./x/g;s/x$/字/'; echo '中文字' | awk '{ print length($0), substr($0, 2, 1), index($0, "字") }'
+# CHECK-NEXT:xx字
+# CHECK-NEXT:3 文 3
+echo '中文字' | cut -c2; echo '中文' | grep -c '^..$'; printf '%-4s|\n' ab
+# CHECK-NEXT:文
+# CHECK-NEXT:1
+# CHECK-NEXT:ab  |
+echo 'x{1}' | sed 's/{1}/y/'; echo xx | sed 's/x\{2\}/y/'; printf 'a\nb\nc\n' | sed '2q'
+# CHECK-NEXT:xy
+# CHECK-NEXT:y
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+printf '1\n2\n' > p; printf '3\n4\n' > q; sed -i.bak '1s/^/n/' p q; cat p q q.bak
+# CHECK-NEXT:n1
+# CHECK-NEXT:2
+# CHECK-NEXT:n3
+# CHECK-NEXT:4
+# CHECK-NEXT:3
+# CHECK-NEXT:4
+printf '1\n2\n3\n' > a; printf '1\n3\n4\n' > b; diff a b; diff -u a b | tail -n +3
+# CHECK-NEXT:2d1
+# CHECK-NEXT:< 2
+# CHECK-NEXT:3a3
+# CHECK-NEXT:> 4
+# CHECK-NEXT:@@ -1,3 +1,3 @@
+# CHECK-NEXT: 1
+# CHECK-NEXT:-2
+# CHECK-NEXT: 3
+# CHECK-NEXT:+4
+printf '1K\n3\n2M\n' | sort -h; sort -c a && echo sorted; printf 'a,b' | xargs -d, -n1 echo; echo 1 2 3 | xargs -n2 echo
+# CHECK-NEXT:3
+# CHECK-NEXT:1K
+# CHECK-NEXT:2M
+# CHECK-NEXT:sorted
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:1 2
+# CHECK-NEXT:3
+printf '%s-%d\n' '5s%n' 010; printf 'a\001b' | tr -d '[:cntrl:]'; echo; echo 'a-z' | tr 'a\-z' 123
+# CHECK-NEXT:5s%n-8
+# CHECK-NEXT:ab
+# CHECK-NEXT:123
+date -u -d @0 +%FT%TZ; date -u --date='2024-02-28 +2 days' +%F; date -u -R -d @86400
+# CHECK-NEXT:1970-01-01T00:00:00Z
+# CHECK-NEXT:2024-03-01
+# CHECK-NEXT:Fri, 02 Jan 1970 00:00:00 +0000
+# No option is ignored.
+for c in 'sed --nosuch p' 'grep -P a' 'sort --nosuch' 'head --nosuch' 'cat --nosuch' 'cp --nosuch a b' \
+         'ls --nosuch' 'date --nosuch' 'awk --nosuch 1' 'find . -nosuch' 'xargs --nosuch'; do
+  $c < /dev/null && echo "ignored: $c"
+done 2>&1 | sed 's/^\([a-z]*\): .*nosuch.*/\1/'
+# CHECK-NEXT:sed
+# CHECK-NEXT:grep: unsupported option -- 'P'
+# CHECK-NEXT:sort
+# CHECK-NEXT:head
+# CHECK-NEXT:cat
+# CHECK-NEXT:cp
+# CHECK-NEXT:ls
+# CHECK-NEXT:date
+# CHECK-NEXT:awk
+# CHECK-NEXT:find
+# CHECK-NEXT:xargs
+echo end
+# CHECK-NEXT:end
+
+## Recursion without an end is an error and not a crash.
+# RUN: not llvm-gmake --applet sh -c 'f() { f; }; f' 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DEEP
+# RUN: not llvm-gmake --applet awk \
+# RUN:   'function f(a) { return f(a + 1) + 1 } BEGIN { print f(1) }' 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=DEEPAWK
+# DEEP: commands go too deep
+# DEEPAWK: nested too deeply

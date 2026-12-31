@@ -1,6 +1,7 @@
 # Makefile language: variables, functions, conditionals, rules.
 # RUN: split-file %s %t && cd %t
 # RUN: llvm-gmake -f vars.mk | FileCheck --check-prefix=VARS --match-full-lines %s
+# RUN: llvm-gmake -f define.mk | FileCheck --check-prefix=MULTI --match-full-lines %s
 # RUN: llvm-gmake -f rules.mk | FileCheck --check-prefix=RULES --match-full-lines %s
 # RUN: llvm-gmake -f rules.mk | FileCheck --check-prefix=AGAIN --match-full-lines %s
 # RUN: not llvm-gmake -f fail.mk 2>&1 | FileCheck --check-prefix=FAIL %s
@@ -145,3 +146,24 @@ V = stale
 # NORULE:      *** No rule to make target 'none', needed by 'stale.inc'.  Stop.
 # NORULE-NOT:  using
 # OPT:         using stale
+
+# Continued lines in define are joined, so that $(call) can stand alone on a line.
+#--- define.mk
+define depend
+$(foreach t, $1, \
+	$(eval $t: \
+	$(addsuffix .c,$t)))
+endef
+define twice
+@echo a \
+	  b
+@echo $@
+endef
+all: x y ; $(twice)
+x y: ; @echo $@ from $^
+$(call depend, x y)
+x.c y.c: ;
+# MULTI:      x from x.c
+# MULTI-NEXT: y from y.c
+# MULTI-NEXT: a b
+# MULTI-NEXT: all

@@ -39,7 +39,7 @@ cmp -s f inst/bin/f && echo same; diff f src/a > /dev/null || echo different
 expr 3 + 4 \* 2; expr foo.bar : '\(.*\)\.bar'
 # CHECK-NEXT:11
 # CHECK-NEXT:foo
-basename /a/b.c .c; dirname /a/b.c; echo 'a b' | tr ' ' '\n' | wc -l | tr -d ' '
+basename -- /a/b.c .c; dirname -- /a/b.c; echo 'a b' | tr ' ' '\n' | wc -l | tr -d ' '
 # CHECK-NEXT:b
 # CHECK-NEXT:/a
 # CHECK-NEXT:2
@@ -48,3 +48,9 @@ echo 'x  y' | cut -d' ' -f1,3; printf '%s\n' 1 2 3 4 | head -n 3 | tail -n 1; ec
 # CHECK-NEXT:3
 # CHECK-NEXT:n a
 # CHECK-NEXT:n b
+seq -- 2; export -- E=1; echo "$E"; mktemp --tmpdir=. | cut -c1-6; mktemp -d x.XXXX | cut -c1-2
+# CHECK-NEXT:1
+# CHECK-NEXT:2
+# CHECK-NEXT:1
+# CHECK-NEXT:./tmp.
+# CHECK-NEXT:x.

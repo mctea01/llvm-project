@@ -18,6 +18,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -28,7 +29,7 @@ namespace gmake {
 
 #ifdef _WIN32
 
-JobServer::JobServer(unsigned Jobs, const std::string &A) {
+JobServer::JobServer(unsigned Jobs, const std::string &A, bool Pipe) {
   if (!A.empty()) {
     Handle = ::OpenSemaphoreA(SEMAPHORE_ALL_ACCESS, FALSE, A.c_str());
     if (Handle) {
@@ -57,7 +58,7 @@ void JobServer::release() { ::ReleaseSemaphore(Handle, 1, nullptr); }
 
 #else
 
-JobServer::JobServer(unsigned Jobs, const std::string &A) {
+JobServer::JobServer(unsigned Jobs, const std::string &A, bool Pipe) {
   if (!A.empty()) {
     StringRef S = A;
     if (S.consume_front("fifo:")) {
@@ -75,6 +76,10 @@ JobServer::JobServer(unsigned Jobs, const std::string &A) {
         std::string P = "/proc/self/fd/" + std::to_string(RF);
         ReadFD = ::open(P.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         WriteFD = WF;
+        if (ReadFD < 0) { // no such names here
+          ReadFD = ::fcntl(RF, F_DUPFD_CLOEXEC, 3);
+          Blocks = true;
+        }
         Active = ReadFD >= 0;
       }
     }
@@ -84,6 +89,18 @@ JobServer::JobServer(unsigned Jobs, const std::string &A) {
   }
   if (Jobs < 2)
     return;
+  if (Pipe) { // for programs that do not know the named one
+    int P[2];
+    if (::pipe(P))
+      return;
+    ReadFD = P[0];
+    WriteFD = P[1];
+    Blocks = Active = true;
+    Auth = std::to_string(ReadFD) + "," + std::to_string(WriteFD);
+    for (unsigned I = 1; I < Jobs; ++I)
+      release();
+    return;
+  }
   SmallString<128> Dir;
   sys::path::system_temp_directory(true, Dir);
   Path = (Dir + "/GMfifo" + Twine(sys::Process::getProcessId())).str();
@@ -111,6 +128,8 @@ JobServer::~JobServer() {
 bool JobServer::acquire() {
   char C;
   ssize_t N;
+  if (pollfd P = {ReadFD, POLLIN, 0}; Blocks && ::poll(&P, 1, 0) <= 0)
+    return false;
   do
     N = ::read(ReadFD, &C, 1);
   while (N < 0 && errno == EINTR);

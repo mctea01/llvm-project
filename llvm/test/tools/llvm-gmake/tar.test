@@ -1,0 +1,28 @@
+# tar and gzip.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+long=$(printf '%0110d' 1)
+mkdir -p a/b a/CVS; echo 1 > a/b/f; echo 2 > a/$long; echo 3 > a/x.o; echo 4 > a/CVS/z
+tar czf a.tgz --exclude='*.o' --exclude=CVS a; tar tf a.tgz | sort | cut -c1-20
+#      CHECK:a/
+# CHECK-NEXT:a/000000000000000000
+# CHECK-NEXT:a/b/
+# CHECK-NEXT:a/b/f
+mkdir o p; tar xf a.tgz -C o; cat o/a/$long; tar xf a.tgz -C p --strip-components=1; ls p | cut -c1-9
+# CHECK-NEXT:2
+# CHECK-NEXT:000000000
+# CHECK-NEXT:b
+echo text > n; tar xf n; echo $?; tar xf a.tgz nomember; echo $?; tar --bogus; echo $?
+# CHECK-NEXT:tar: This does not look like a tar archive
+# CHECK-NEXT:2
+# CHECK-NEXT:tar: nomember: Not found in archive
+# CHECK-NEXT:2
+# CHECK-NEXT:tar: unsupported option '--bogus'
+# CHECK-NEXT:2
+seq 20000 > s; gzip -c s > s.gz; gunzip -c s.gz | cmp - s && echo same
+# CHECK-NEXT:same
+head -c 100 s.gz > bad.gz; gzip -t bad.gz; echo $?
+# CHECK-NEXT:gzip: bad.gz: {{.*}}
+# CHECK-NEXT:1

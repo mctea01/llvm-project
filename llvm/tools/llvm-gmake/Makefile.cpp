@@ -6,6 +6,7 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "Archive.h"
 #include "JobServer.h"
 #include "Make.h"
 #include "llvm/ADT/StringExtras.h"
@@ -155,15 +156,84 @@ std::string Make::where() const {
 void Make::fatal(const Twine &M, const Location *L) {
   if (L)
     Loc = *L;
-  outs().flush();
-  errs() << where() << "*** " << M << ".  Stop.\n";
-  errs().flush();
-  std::_Exit(2);
+  complain(where() + "*** " + M + ".  Stop.\n");
+  stop();
 }
 
-void Make::warn(const Twine &M) {
+void Make::warn(const Twine &M) { complain(where() + M + "\n"); }
+
+static bool Entered = false; // also by an earlier Make of this process
+
+void Make::enterDirectory() {
+  if (Opts.PrintDir != 1 || Entered || Opts.Question ||
+      Opts.Sync == MakeOptions::SyncLine ||
+      Opts.Sync == MakeOptions::SyncTarget)
+    return; // each piece of output says where it comes from
+  Entered = true;
+  say(Program + ": Entering directory '" + Cwd + "'\n");
+}
+
+void Make::leaveDirectory() {
+  if (Entered)
+    say(Program + ": Leaving directory '" + Cwd + "'\n");
+  Entered = false;
+}
+
+void Make::say(const Twine &M) {
+  enterDirectory();
+  if (Output)
+    writeFD(Output->out()->fd(), M.str());
+  else
+    outs() << M;
+}
+
+void Make::complain(const Twine &M) {
+  enterDirectory();
+  if (Output) {
+    writeFD(Output->err()->fd(), M.str());
+    return;
+  }
   outs().flush();
-  errs() << where() << M << "\n";
+  errs() << M;
+}
+
+std::unique_ptr<OutputBuffer> Make::newOutput() {
+  if (Opts.Sync == MakeOptions::SyncNone)
+    return nullptr;
+  auto B = OutputBuffer::create();
+  if (!B) {
+    Opts.Sync = MakeOptions::SyncNone;
+    complain(Program + ": suppressing output-sync: cannot create a temporary "
+                       "file\n");
+  }
+  return B;
+}
+
+void Make::showOutput(OutputBuffer &B) {
+  outs().flush();
+  if (Opts.PrintDir == 1 && Opts.Sync != MakeOptions::SyncRecurse)
+    B.show(Program + ": Entering directory '" + Cwd + "'\n",
+           Program + ": Leaving directory '" + Cwd + "'\n");
+  else
+    B.show("", "");
+}
+
+void Make::stop() {
+  if (Output)
+    showOutput(*Output);
+  Output = nullptr;
+  // What runs is not left alone.
+  if (Running)
+    complain(Program + ": *** Waiting for unfinished jobs....\n");
+  waitForJobs();
+  if (interruption())
+    endInterrupted();
+  leaveDirectory();
+  Server.reset();
+  outs().flush();
+  errs().flush();
+  finishBackground();
+  std::_Exit(2);
 }
 
 //===----------------------------------------------------------------------===//
@@ -176,12 +246,22 @@ Variable *Make::find(StringRef Name) {
     if (It != S->end())
       return &It->second;
   }
+  return global(Name);
+}
+
+Variable *Make::global(StringRef Name) {
   auto It = Globals.find(Name);
-  return It == Globals.end() ? nullptr : &It->second;
+  if (It == Globals.end() ||
+      (It->second.Private && !Scopes.empty() && Scopes[0] == &OfTarget))
+    return nullptr;
+  return &It->second;
 }
 
 std::string Make::valueOf(StringRef Name, Variable &V, size_t Scope) {
   std::string R;
+  // $(eval) in it can give V another value, or another place.
+  bool Rec = V.Recursive;
+  std::string Text = V.Value;
   if (V.Append) {
     // The value outside comes first.
     size_t I = Scope;
@@ -191,17 +271,19 @@ std::string Make::valueOf(StringRef Name, Variable &V, size_t Scope) {
       if (It != Scopes[I]->end())
         O = &It->second;
     }
-    if (!O) {
-      auto It = Globals.find(Name);
-      if (It != Globals.end())
-        O = &It->second;
-    }
+    if (!O)
+      O = global(Name);
+    // Without "override" this adds nothing to what wins over makefiles.
+    if (O && !O->Append && O->From > V.From &&
+        (O->From == Origin::Override || O->From == Origin::CommandLine ||
+         O->From == Origin::EnvOverride))
+      return valueOf(Name, *O, I);
     if (O)
       R = valueOf(Name, *O, I);
     if (!R.empty())
       R += ' ';
   }
-  return R + (V.Recursive ? Expand(V.Value) : V.Value);
+  return R + (Rec ? Expand(Text) : Text);
 }
 
 std::string Make::lookup(StringRef Name) {
@@ -214,10 +296,15 @@ std::string Make::lookup(StringRef Name) {
   }
   if (!V) {
     Scope = 0;
-    auto It = Globals.find(Name);
-    if (It == Globals.end()) {
+    V = global(Name);
+    if (!V) {
       if (Name == "MAKEFLAGS")
         return makeFlags();
+      if (Name == "MFLAGS") {
+        // The same for older makes, without variables.
+        std::string L = StringRef(makeFlags()).split(" -- ").first.str();
+        return L.empty() ? "" : L[0] == ' ' ? L.substr(1) : "-" + L;
+      }
       if (Name == ".SHELLSTATUS")
         return ShellStatus;
       if (Name == ".DEFAULT_GOAL")
@@ -232,12 +319,19 @@ std::string Make::lookup(StringRef Name) {
         warn("warning: undefined variable '" + Name + "'");
       return "";
     }
-    V = &It->second;
   }
   if (!V->Recursive && !V->Append)
     return V->Value;
   if (V->Value.empty() && !V->Append)
     return "";
+  if (Expanding.count(Name) && InShellEnv) {
+    // $(shell) in the value of an exported variable: its command sees what
+    // came from outside.
+    for (const std::string &P : ProcessEnv)
+      if (StringRef(P).starts_with((Name + "=").str()))
+        return P.substr(Name.size() + 1);
+    return "";
+  }
   if (!Expanding.insert(Name).second)
     fatal("Recursive variable '" + Name + "' references itself (eventually)");
   std::string R = valueOf(Name, *V, Scope);
@@ -251,6 +345,11 @@ std::string Make::Expand(StringRef S) {
     return S.str();
   std::string R;
   size_t I = 0;
+  SaveAndRestore<unsigned> Level(ExpandDepth, ExpandDepth + 1);
+  if (ExpandDepth > 50000)
+    fatal("references go too deep; does a function call itself for ever?");
+  if (interruption())
+    endInterrupted();
   while (D != StringRef::npos) {
     R += S.slice(I, D);
     if (D + 1 >= S.size()) {
@@ -295,6 +394,8 @@ std::string Make::reference(StringRef B) {
   size_t E = 0;
   while (E < B.size() && (isAlpha(B[E]) || B[E] == '-'))
     ++E;
+  if (E < B.size() && isWS(B[E]) && B.take_front(E) == "guile")
+    fatal("the 'guile' function is not supported");
   if (E > 1 && E < B.size() && isWS(B[E]) && isFunction(B.take_front(E)))
     return function(B.take_front(E), B.substr(E).ltrim(" \t\n\r\v\f"));
   // $(VAR:a=b)
@@ -362,7 +463,7 @@ static std::string mapWords(StringRef S,
   return R;
 }
 
-std::string Make::shell(StringRef Cmd) {
+std::string Make::shell(StringRef Cmd, bool AllNewlines) {
   outs().flush();
   FileRef R, W;
   if (!makePipe(R, W))
@@ -372,7 +473,7 @@ std::string Make::shell(StringRef Cmd) {
   Strings Env = ProcessEnv;
   if (!InShellEnv) {
     InShellEnv = true;
-    Env = exportedEnv(nullptr);
+    Env = *exportedEnv(nullptr);
     InShellEnv = false;
   }
   Variable *SV = find("SHELL");
@@ -380,9 +481,11 @@ std::string Make::shell(StringRef Cmd) {
   std::string Flags = lookup(".SHELLFLAGS");
   int RC = 0;
   std::string Text = Cmd.str();
-  std::thread T([&] {
-    FileRef FDs[3] = {stdFile(0), std::move(W), stdFile(2)};
-    RC = runRecipeLine(Text, Sh, Flags, Cwd, Env, FDs);
+  llvm::thread T([&] {
+    FileRef FDs[3] = {stdFile(0), std::move(W),
+                      Output ? Output->err() : stdFile(2)};
+    bool Signaled = false;
+    RC = runRecipeLine(Text, Sh, Flags, Cwd, Env, FDs, Signaled);
   });
   std::string Out;
   char Buf[8192];
@@ -390,14 +493,20 @@ std::string Make::shell(StringRef Cmd) {
   while ((N = readFD(R->fd(), Buf, sizeof(Buf))) > 0)
     Out.append(Buf, N);
   T.join();
+  if (interruption())
+    endInterrupted();
   ShellStatus = std::to_string(RC);
   std::string V;
   for (size_t I = 0; I < Out.size(); ++I)
     if (Out[I] != '\r' || I + 1 >= Out.size() || Out[I + 1] != '\n')
       V += Out[I];
   V = decodeText(V, /*Console=*/true);
-  while (!V.empty() && V.back() == '\n')
+  // "!=" drops only the last one.
+  while (!V.empty() && V.back() == '\n') {
     V.pop_back();
+    if (!AllNewlines)
+      break;
+  }
   std::replace(V.begin(), V.end(), '\n', ' ');
   return V;
 }
@@ -605,14 +714,15 @@ std::string Make::function(StringRef F, StringRef Raw) {
       return A.size() > 2 ? Expand(A[2]) : "";
     }
     if (F == "info") {
-      outs() << Expand(Raw) << "\n";
+      say(Expand(Raw) + "\n");
       outs().flush();
       return "";
     }
     if (F == "intcmp") {
       auto A = splitArgs(Raw, 5);
       if (A.size() < 2)
-        fatal("insufficient number of arguments to function 'intcmp'");
+        fatal("insufficient number of arguments (" + Twine(A.size()) +
+              ") to function 'intcmp'");
       long long X = Number(Expand(A[0]), "first"),
                 Y = Number(Expand(A[1]), "second");
       if (A.size() == 2)
@@ -640,7 +750,8 @@ std::string Make::function(StringRef F, StringRef Raw) {
     if (F == "let") {
       auto A = splitArgs(Raw, 3);
       if (A.size() < 3)
-        fatal("insufficient number of arguments to function 'let'");
+        fatal("insufficient number of arguments (" + Twine(A.size()) +
+              ") to function 'let'");
       Strings N = splitWords(Expand(A[0]));
       std::string List = Expand(A[1]);
       StringRef L = List;
@@ -648,7 +759,7 @@ std::string Make::function(StringRef F, StringRef Raw) {
       for (size_t I = 0; I < N.size(); ++I) {
         L = L.ltrim();
         StringRef W = I + 1 == N.size()
-                          ? L.rtrim()
+                          ? (L.trim().empty() ? StringRef() : L)
                           : L.take_until([](char C) { return isWS(C); });
         L = L.drop_front(W.size());
         Variable V;
@@ -817,6 +928,7 @@ void Make::define(VarSet &S, StringRef Name, StringRef Op, StringRef Value,
   if (Name.empty())
     fatal("empty variable name");
   BaseEnvValid = false;
+  VarEpoch += IsTarget;
   if (Name == ".EXTRA_PREREQS")
     ExtraPrereqs = true;
   if (!IsTarget && &S == &Globals) {
@@ -826,8 +938,13 @@ void Make::define(VarSet &S, StringRef Name, StringRef Op, StringRef Value,
     }
     if (Name == "MAKEFLAGS") {
       std::string V = Op == "=" ? Value.str() : Expand(Value);
-      if (Op == "+=")
-        V = makeFlags() + " " + V;
+      if (Op == "+=") {
+        // What is added are options: before the variables.
+        std::string Vars = overrides(), Flags = makeFlags();
+        if (!Vars.empty())
+          Flags.resize(Flags.size() - Vars.size() - 4);
+        V = Flags + " " + V + (Vars.empty() ? "" : " -- " + Vars);
+      }
       setGlobal(Name, V, O, false);
       applyMakeFlags();
       Globals.erase("MAKEFLAGS");
@@ -861,6 +978,11 @@ void Make::define(VarSet &S, StringRef Name, StringRef Op, StringRef Value,
     if (Old || (IsTarget && find(Name)))
       return;
     Op = "=";
+  } else if (Op.starts_with("?:") ||
+             Op == "?!=") { // the same with a value expanded now
+    if (Old || (IsTarget && find(Name)))
+      return;
+    Op = Op.drop_front();
   }
   Variable V;
   if (Old)
@@ -887,7 +1009,7 @@ void Make::define(VarSet &S, StringRef Name, StringRef Op, StringRef Value,
   } else if (Op == "=") {
     V.Value = Value.str();
   } else if (Op == "!=") {
-    V.Value = shell(Expand(Value));
+    V.Value = shell(Expand(Value), false);
     V.Recursive = true;
   } else { // := and ::=
     V.Value = Expand(Value);
@@ -985,7 +1107,8 @@ static StringRef findAssign(StringRef L, size_t *At) {
       ++I;
       continue;
     }
-    for (const char *O : {":::=", "::=", ":=", "+=", "?=", "!=", "="})
+    for (const char *O : {"?:::=", "?::=", "?:=", "?!=", ":::=", "::=", ":=",
+                          "+=", "?=", "!=", "="})
       if (L.substr(I).starts_with(O)) {
         *At = I;
         return O;
@@ -1152,6 +1275,13 @@ bool Make::assignment(StringRef L, ReadState &R) {
       finishRule(R);
       if (Rest.trim().empty())
         ExportAll = false;
+      if (StringRef O = findAssign(Rest, &At); !O.empty()) {
+        std::string N = StringRef(Expand(Rest.take_front(At))).trim().str();
+        define(Globals, N, O, Rest.substr(At + O.size()).ltrim(" \t"),
+               Origin::File);
+        Globals[N].Export = 0;
+        return true;
+      }
       for (const std::string &N : splitWords(Expand(Rest)))
         Globals[N].Export = 0;
       BaseEnvValid = false;
@@ -1199,6 +1329,36 @@ Strings Make::splitNames(StringRef S, bool Glob) {
       N.erase(0, 2);
       while (!N.empty() && N[0] == '/')
         N.erase(0, 1);
+    }
+    // LIB(A B) is LIB(A) LIB(B).
+    size_t Open = N.find('(');
+    if (Open != std::string::npos && Open) {
+      std::string Rest = N.substr(Open + 1);
+      if (N.back() != ')')
+        if (size_t E = S.find(')', I); E != StringRef::npos &&
+                                       (E + 1 == S.size() || isWS(S[E + 1])) &&
+                                       !S.slice(I, E).contains('(')) {
+          Rest += S.slice(I, E + 1);
+          I = E + 1;
+        }
+      if (StringRef(Rest).ends_with(")")) {
+        Rest.pop_back();
+        std::string Lib = N.substr(0, Open);
+        for (const std::string &M : splitWords(Rest)) {
+          Strings L;
+          // These are the members the library has now.
+          if (Glob && hasGlob(M) && M.find('%') == std::string::npos)
+            for (const ArchiveMember &A : archiveMembers(joinPath(Cwd, Lib)))
+              if (globMatch(M, A.Name))
+                L.push_back(A.Name);
+          if (L.empty())
+            L.push_back(M);
+          for (const std::string &X : L)
+            Out.push_back(Lib + "(" + X + ")");
+        }
+        if (!StringRef(Rest).trim().empty())
+          continue;
+      }
     }
     if (Glob && hasGlob(N) && N.find('%') == std::string::npos) {
       Strings P = globPaths(N, Cwd);
@@ -1252,6 +1412,10 @@ bool Make::readFile(const std::string &Path, bool Optional) {
   ErrorOr<std::string> Buf = readText(Full);
   if (!Buf)
     return false;
+  SaveAndRestore<unsigned> Level(IncludeDepth, IncludeDepth + 1);
+  if (IncludeDepth > 1000)
+    fatal(Path + ": makefiles include each other too deeply");
+  debug('v', "Reading makefile '" + Path + "'...");
   MakefileList.push_back(Path);
   setGlobal("MAKEFILE_LIST", lookup("MAKEFILE_LIST") + " " + Path,
             Origin::File);
@@ -1277,6 +1441,14 @@ void Make::eval(StringRef Text, const std::string &File, unsigned Line) {
     if (!IsEval)
       ++Next;
     L.consume_back("\r");
+    if (size_t Z = L.find('\0'); Z != StringRef::npos) {
+      Location Here = Loc;
+      Loc.File = File;
+      Loc.Line = IsEval ? Line : Next - 1;
+      warn("warning: NUL character seen; rest of line ignored");
+      Loc = Here;
+      L = L.take_front(Z);
+    }
     return true;
   };
   auto Continues = [](StringRef L) {
@@ -1287,6 +1459,8 @@ void Make::eval(StringRef Text, const std::string &File, unsigned Line) {
   while (true) {
     Loc.Line = Next;
     Loc.File = File;
+    if (interruption())
+      endInterrupted();
     if (!Physical(L))
       break;
     if (Variable *RP = find(".RECIPEPREFIX"))
@@ -1389,11 +1563,15 @@ void Make::eval(StringRef Text, const std::string &File, unsigned Line) {
           if (!First)
             Body += '\n';
           First = false;
-          Body += M;
-          while (Continues(M) && Physical(M)) {
-            Body += '\n';
-            Body += M;
+          // Continued lines are joined here, also those of recipes.
+          while (Continues(M)) {
+            Body += M.drop_back().rtrim(" \t");
+            Body += ' ';
+            if (!Physical(M))
+              M = "";
+            M = M.ltrim(" \t");
           }
+          Body += M;
         }
         if (!R.active())
           continue;
@@ -1422,6 +1600,9 @@ void Make::eval(StringRef Text, const std::string &File, unsigned Line) {
       include(Rest, W != "include");
       continue;
     }
+    if ((W == "load" || W == "-load") && !Rest.empty() &&
+        findColon(Clean) == StringRef::npos)
+      fatal("the 'load' directive is not supported");
     if (W == "vpath") {
       finishRule(R);
       std::string T = Expand(Rest);
@@ -1493,8 +1674,9 @@ void Make::rule(StringRef Raw, ReadState &R) {
           break;
         }
       }
+      // "all:;@X=1 cmd" is a recipe.
       StringRef Op = findAssign(Rest, &At);
-      if (!Op.empty()) {
+      if (!Op.empty() && !Rest.take_front(At).contains(';')) {
         StringRef Value = Rest.substr(At + Op.size()).ltrim(" \t");
         Origin O = Ov ? Origin::Override : Origin::File;
         for (const std::string &N :
@@ -1598,6 +1780,9 @@ void Make::rule(StringRef Raw, ReadState &R) {
   } else {
     Split(DepText, R.Deps, R.OrderOnly, true);
   }
+  if (is_contained(R.Names, ".WAIT") &&
+      !(R.Deps.empty() && R.OrderOnly.empty()))
+    warn(".WAIT should not have prerequisites");
   // Conditionals after this line may look at it, before the recipe ends.
   if (DefaultGoal.empty() && !NoDefaultGoal)
     for (const std::string &N : R.Names)
@@ -1619,6 +1804,8 @@ void Make::finishRule(ReadState &R) {
   if (!R.InRule)
     return;
   R.InRule = false;
+  if (R.Grouped && !R.Commands)
+    fatal("grouped targets must provide a recipe");
   if (!R.Static) {
     addRule(R.Names, R.Double, R.Grouped, R.Deps, R.OrderOnly, R.Commands,
             R.DepText, "");
@@ -1655,6 +1842,15 @@ Strings lateWords(StringRef S) {
     size_t B = I;
     while (I < S.size() && !isWS(S[I]))
       I = S[I] == '$' ? skipReference(S, I) : I + 1;
+    // LIB(A B) is one word as well.
+    StringRef X = S.slice(B, I);
+    size_t Open = 0;
+    while (Open < X.size() && X[Open] != '(')
+      Open = X[Open] == '$' ? skipReference(X, Open) : Open + 1;
+    if (Open && Open < X.size() && !X.ends_with(")"))
+      if (size_t E = S.find(')', I);
+          E != StringRef::npos && (E + 1 == S.size() || isWS(S[E + 1])))
+        I = E + 1;
     W.push_back(S.slice(B, I).str());
   }
   return W;
@@ -1717,11 +1913,30 @@ void Make::specialTarget(StringRef N, const Strings &Deps) {
     if (Deps.empty())
       IgnoreAll = true;
     Into(IgnoreSet);
+  } else if (N == ".LOW_RESOLUTION_TIME") {
+    for (const std::string &D : Deps)
+      target(D).LowResolution = true;
   } else if (N == ".POSIX") {
     Posix = true;
+    auto Default = [&](StringRef Name, StringRef V) {
+      auto It = Globals.find(Name);
+      if (It == Globals.end() || It->second.From == Origin::Default)
+        setGlobal(Name, V, Origin::Default);
+    };
+    Default(".SHELLFLAGS", "-ec");
+    if (!Opts.NoVars) {
+      Default("CC", "c99");
+      Default("CFLAGS", "-O1");
+      Default("FC", "fort77");
+      Default("FFLAGS", "-O1");
+      Default("SCCSGETFLAGS", "-s");
+    }
   } else if (N == ".INTERMEDIATE") {
     for (const std::string &D : Deps)
       target(D).Intermediate = true;
+  } else if (N == ".NOTINTERMEDIATE") {
+    NoneIntermediate |= Deps.empty();
+    NotIntermediate.insert(NotIntermediate.end(), Deps.begin(), Deps.end());
   } else if (N == ".PRECIOUS" || N == ".SECONDARY") {
     if (N == ".SECONDARY") {
       AllSecondary |= Deps.empty();
@@ -1734,6 +1949,18 @@ void Make::specialTarget(StringRef N, const Strings &Deps) {
         PreciousPatterns.push_back(D);
     if (Deps.empty())
       PreciousPatterns.push_back("%");
+  }
+}
+
+void addDeps(std::vector<Dep> &To, const Strings &L, bool OrderOnly) {
+  bool Wait = false;
+  for (const std::string &N : L) {
+    if (N == ".WAIT") {
+      Wait = true;
+      continue;
+    }
+    To.push_back({N, OrderOnly, N, false, false, Wait});
+    Wait = false;
   }
 }
 
@@ -1756,6 +1983,12 @@ void Make::addRule(const Strings &Names, bool Double, bool Grouped,
     }
     P.Commands = Commands;
     P.Terminal = Double;
+    // A file named here is not intermediate.
+    if (!P.Late)
+      for (const Strings *L : {&P.Deps, &P.OrderOnly})
+        for (const std::string &D : *L)
+          if (D != ".WAIT" && D.find('%') == std::string::npos)
+            target(D).Named = true;
     // The same pattern again replaces the rule; without a recipe it only
     // cancels it.
     llvm::erase_if(Patterns, [&](const PatternRule &Q) {
@@ -1772,6 +2005,15 @@ void Make::addRule(const Strings &Names, bool Double, bool Grouped,
         continue;
       }
       specialTarget(N, Deps);
+      if (N == ".WAIT") {
+        Location L = Loc;
+        if (Commands)
+          Loc = Commands->Loc;
+        if (Commands)
+          warn(".WAIT should not have commands");
+        Loc = L;
+        continue;
+      }
       if (!Commands)
         continue;
     }
@@ -1782,17 +2024,20 @@ void Make::addRule(const Strings &Names, bool Double, bool Grouped,
     bool First = !T.IsTarget;
     T.IsTarget = true;
     T.DoubleColon = Double;
+    T.Grouped |= Grouped;
     if (Grouped)
       for (const std::string &M : Names)
         if (M != N)
           T.Also.push_back(M);
     RuleInst New;
-    for (const std::string &D : Deps)
-      New.Deps.push_back({D, false, D, false});
-    for (const std::string &D : OrderOnly)
-      New.Deps.push_back({D, true, D, false});
-    if (!DepText.empty())
-      New.Late.push_back(DepText.str());
+    addDeps(New.Deps, Deps, false);
+    addDeps(New.Deps, OrderOnly, true);
+    if (!DepText.empty()) {
+      Dep D;
+      D.Name = DepText.str();
+      D.Late = true;
+      New.Deps.push_back(std::move(D));
+    }
     New.Commands = Commands;
     New.Stem = Stem.str();
     if (First || Double) {
@@ -1817,10 +2062,10 @@ void Make::addRule(const Strings &Names, bool Double, bool Grouped,
       }
       if (!Stem.empty())
         Old.Stem = Stem.str();
-      Old.Late.insert(Old.Late.end(), New.Late.begin(), New.Late.end());
     }
     for (const std::string &D : Deps)
-      target(D).Mentioned = true;
+      if (D != ".WAIT")
+        target(D).Mentioned = true;
   }
 }
 
@@ -1833,8 +2078,13 @@ void Make::addSuffixRules() {
     PatternRule P;
     Target *T = findTarget(Name);
     if (T && !T->Rules.empty() && T->Rules[0].Commands &&
-        !T->Rules[0].Deps.empty() && !Posix)
-      return; // an ordinary target
+        !T->Rules[0].Deps.empty()) {
+      if (Posix)
+        return; // an ordinary target
+      SaveAndRestore<Location> At(Loc, T->Rules[0].Commands->Loc);
+      if (Tgt != "(%.o)")
+        warn("warning: ignoring prerequisites on suffix rule definition");
+    }
     if (T && !T->Rules.empty() && T->Rules[0].Commands)
       P.Commands = T->Rules[0].Commands;
     else if (auto It = BuiltinSuffixRules.find(Name);
@@ -1852,6 +2102,8 @@ void Make::addSuffixRules() {
     Patterns.push_back(std::move(P));
   };
   for (const std::string &From : Suffixes) {
+    // Files that go into a library.
+    Add(From + ".a", "(%.o)", "%" + From);
     Add(From, "%", "%" + From);
     for (const std::string &To : Suffixes)
       Add(From + To, "%" + To, "%" + From);
@@ -1869,7 +2121,7 @@ void Make::builtins() {
   if (!Opts.NoVars) {
     static const Def Vars[] = {
         {"AR", "ar"},
-        {"ARFLAGS", "rv"},
+        {"ARFLAGS", "-rv"},
         {"AS", "as"},
         {"CC", "cc"},
         {"CXX", "g++"},
@@ -1887,7 +2139,23 @@ void Make::builtins() {
         {"COMPILE.C", "$(COMPILE.cc)"},
         {"COMPILE.m", "$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"},
         {"FC", "f77"},
+        {"F77", "$(FC)"},
+        {"F77FLAGS", "$(FFLAGS)"},
+        {"PC", "pc"},
+        {"M2C", "m2c"},
+        {"LINT", "lint"},
+        {"GET", "get"},
+        {"CO", "co"},
+        {"TEX", "tex"},
+        {"TEXI2DVI", "texi2dvi"},
+        {"WEAVE", "weave"},
+        {"CWEAVE", "cweave"},
+        {"TANGLE", "tangle"},
+        {"CTANGLE", "ctangle"},
         {"COMPILE.f", "$(FC) $(FFLAGS) $(TARGET_ARCH) -c"},
+        {"COMPILE.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"},
+        {"COMPILE.r", "$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -c"},
+        {"COMPILE.p", "$(PC) $(PFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -c"},
         {"COMPILE.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(TARGET_MACH) -c"},
         {"COMPILE.s", "$(AS) $(ASFLAGS) $(TARGET_MACH)"},
         {"LINK.c", "$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"},
@@ -1895,11 +2163,25 @@ void Make::builtins() {
         {"LINK.cpp", "$(LINK.cc)"},
         {"LINK.m",
          "$(OBJC) $(OBJCFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"},
+        {"LINK.C", "$(LINK.cc)"},
+        {"LINK.f", "$(FC) $(FFLAGS) $(LDFLAGS) $(TARGET_ARCH)"},
+        {"LINK.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"},
+        {"LINK.r", "$(FC) $(FFLAGS) $(RFLAGS) $(LDFLAGS) $(TARGET_ARCH)"},
+        {"LINK.p", "$(PC) $(PFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_ARCH)"},
+        {"LINK.S", "$(CC) $(ASFLAGS) $(CPPFLAGS) $(LDFLAGS) $(TARGET_MACH)"},
+        {"LINK.s", "$(CC) $(ASFLAGS) $(LDFLAGS) $(TARGET_MACH)"},
+        {"LEX.l", "$(LEX) $(LFLAGS) -t"},
+        {"YACC.y", "$(YACC) $(YFLAGS)"},
+        {"PREPROCESS.S", "$(CC) -E $(CPPFLAGS)"},
+        {"PREPROCESS.F", "$(FC) $(FFLAGS) $(CPPFLAGS) $(TARGET_ARCH) -F"},
+        {"PREPROCESS.r", "$(FC) $(FFLAGS) $(RFLAGS) $(TARGET_ARCH) -F"},
         {"LINK.o", "$(CC) $(LDFLAGS) $(TARGET_ARCH)"},
     };
     for (const Def &D : Vars)
-      if (!Globals.count(D.N))
+      if (!Globals.count(D.N)) {
         setGlobal(D.N, D.V, Origin::Default, true);
+        BuiltinVars.push_back(D.N);
+      }
   }
   if (!Opts.NoRules) {
     Suffixes = {".out", ".a",   ".ln", ".o",   ".c",   ".cc",  ".C", ".cpp",
@@ -1919,14 +2201,30 @@ void Make::builtins() {
     P(".C.o", "$(COMPILE.C) $(OUTPUT_OPTION) $<");
     P(".m.o", "$(COMPILE.m) $(OUTPUT_OPTION) $<");
     P(".f.o", "$(COMPILE.f) $(OUTPUT_OPTION) $<");
+    P(".F.o", "$(COMPILE.F) $(OUTPUT_OPTION) $<");
+    P(".r.o", "$(COMPILE.r) $(OUTPUT_OPTION) $<");
+    P(".p.o", "$(COMPILE.p) $(OUTPUT_OPTION) $<");
     P(".S.o", "$(COMPILE.S) -o $@ $<");
     P(".s.o", "$(COMPILE.s) -o $@ $<");
-    P(".y.c", "$(YACC) $(YFLAGS) $< && mv -f y.tab.c $@");
+    P(".y.c", "$(YACC.y) $< && mv -f y.tab.c $@");
+    P(".l.c", "$(RM) $@ && $(LEX.l) $< > $@");
+    P(".l.r", "$(LEX.l) $< > $@");
+    P(".S.s", "$(PREPROCESS.S) $< > $@");
+    P(".F.f", "$(PREPROCESS.F) $(OUTPUT_OPTION) $<");
+    P(".r.f", "$(PREPROCESS.r) $(OUTPUT_OPTION) $<");
+    P(".tex.dvi", "$(TEX) $<");
     P(".o", "$(LINK.o) $^ $(LOADLIBES) $(LDLIBS) -o $@");
     P(".c", "$(LINK.c) $^ $(LOADLIBES) $(LDLIBS) -o $@");
     P(".cc", "$(LINK.cc) $^ $(LOADLIBES) $(LDLIBS) -o $@");
     P(".cpp", "$(LINK.cpp) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".C", "$(LINK.C) $^ $(LOADLIBES) $(LDLIBS) -o $@");
     P(".m", "$(LINK.m) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".f", "$(LINK.f) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".F", "$(LINK.F) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".r", "$(LINK.r) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".p", "$(LINK.p) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".s", "$(LINK.s) $^ $(LOADLIBES) $(LDLIBS) -o $@");
+    P(".S", "$(LINK.S) $^ $(LOADLIBES) $(LDLIBS) -o $@");
     P(".sh", "cat $< >$@ && chmod a+x $@");
   }
   setGlobal("SUFFIXES", joinWords(Suffixes), Origin::Default);
@@ -1987,7 +2285,8 @@ Make::Make(MakeOptions &O) : Opts(O) {
   setGlobal(".FEATURES",
             "target-specific order-only second-expansion else-if "
             "shortest-stem undefine oneshell grouped-target extra-prereqs "
-            "jobserver jobserver-fifo output-sync",
+            "jobserver jobserver-fifo output-sync archives check-symlink "
+            "notintermediate",
             Origin::Default);
   setGlobal(".INCLUDE_DIRS", joinWords(Opts.IncludeDirs), Origin::Default);
   setGlobal("MAKEFILE_LIST", "", Origin::File);
@@ -2003,10 +2302,25 @@ Make::Make(MakeOptions &O) : Opts(O) {
     define(Globals, N, Op, V, Origin::CommandLine);
   }
   setGlobal("MAKECMDGOALS", joinWords(Opts.Goals), Origin::File);
-  setGlobal("MAKEOVERRIDES", joinWords(Opts.Assignments), Origin::Environment);
+  std::string Given;
+  for (const std::string &A : Opts.Assignments) {
+    if (!Given.empty())
+      Given += ' ';
+    for (char C : A) {
+      if (C == ' ' || C == '\t' || C == '\\')
+        Given += '\\';
+      Given += C;
+      if (C == '$')
+        Given += '$';
+    }
+  }
+  setGlobal("MAKEOVERRIDES", Given, Origin::Environment, /*Recursive=*/true);
 }
 
 bool Make::read() {
+  ReadOutput = newOutput();
+  Output = ReadOutput.get();
+  debug('b', "Reading makefiles...");
   if (Opts.Restarts) {
     setGlobal("MAKE_RESTARTS", std::to_string(Opts.Restarts), Origin::File);
     Globals["MAKE_RESTARTS"].Export = 1;
@@ -2037,12 +2351,33 @@ bool Make::read() {
     }
     if (!readFile(F, false)) {
       Loc = Location();
-      errs() << Program << ": " << F << ": No such file or directory\n";
+      complain(Program + ": " + F + ": No such file or directory\n");
       MissingIncludes.push_back({F, Location()});
     }
   }
   Loc = Location();
+  if (Opts.NoRules) // perhaps only since a makefile has said so
+    BuiltinSuffixRules.clear();
   addSuffixRules();
+  if (!Opts.NoRules) {
+    PatternRule P;
+    P.Targets = {"(%)"};
+    P.Deps = {"%"};
+    P.Commands = std::make_shared<Recipe>();
+    P.Commands->Lines = {"$(AR) $(ARFLAGS) $@ $<"};
+    P.Commands->Numbers = {0};
+    P.Commands->Loc.File = "<builtin>";
+    if (llvm::none_of(Patterns, [&](const PatternRule &Q) {
+          return Q.Targets == P.Targets && Q.Deps == P.Deps;
+        }))
+      Patterns.push_back(std::move(P));
+  }
+  // The recipes do not see it.
+  if (Opts.Restarts)
+    Globals["MAKE_RESTARTS"].Export = 0;
+  if (ReadOutput)
+    showOutput(*ReadOutput);
+  Output = nullptr;
   return true;
 }
 

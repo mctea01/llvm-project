@@ -1,0 +1,56 @@
+# Batch files, scripts with their names, cmd.exe as SHELL, and long command
+# lines.
+# REQUIRES: system-windows
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake -s | FileCheck --match-full-lines --strict-whitespace %s
+# RUN: not llvm-gmake -s -f cmd.mk all fail 2>&1 | FileCheck --check-prefix=CMD %s
+# RUN: not llvm-gmake -s -f long.mk 2>&1 | FileCheck --check-prefix=LONG %s
+
+#--- makefile
+export PATH := .:$(PATH)
+all:
+	./batch.bat 'one two' 'a&b' || echo status $$?
+#      CHECK:batch "one two" "a&b"
+# CHECK-NEXT:status 3
+	./sh.cmd 'one two'; sh.cmd x | tr x y
+# CHECK-NEXT:sh one two
+# CHECK-NEXT:sh y
+	./both; both; both.cmd
+# CHECK-NEXT:both sh
+# CHECK-NEXT:both sh
+# CHECK-NEXT:both cmd
+	./only 'q r'; "./a dir/z" 1
+# CHECK-NEXT:only q r
+# CHECK-NEXT:z 1
+
+#--- batch.bat
+@echo batch %1 %2
+@exit /b 3
+#--- sh.cmd
+#!/bin/sh
+echo sh "$1"
+#--- both
+#!/bin/sh
+echo both sh
+#--- both.cmd
+@echo both cmd
+#--- only.cmd
+@echo only %~1
+#--- a dir/z.bat
+@echo z %1
+
+#--- cmd.mk
+SHELL = cmd.exe
+all: ; @if exist cmd.mk (echo "yes" %OS%) else echo no
+fail: ; @exit 5
+# CMD: "yes" Windows_NT
+# CMD: Error 5
+
+#--- long.mk
+ten = $(foreach i,0 1 2 3 4 5 6 7 8 9,$(1)$(i))
+L := $(foreach a,$(call ten,name),$(foreach b,$(call ten,$(a)),$(foreach c,$(call ten,$(b)),$(call ten,$(c)))))
+# What takes "@file" gets one; for others that would be a wrong argument.
+all: ; echo $(L) | wc -w; llvm-ar --version $(L) | head -n 1; FileCheck $(L)
+# LONG: 10000
+# LONG: LLVM
+# LONG: the command line is too long

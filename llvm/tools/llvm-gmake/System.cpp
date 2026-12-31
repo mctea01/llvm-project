@@ -13,6 +13,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Program.h"
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -25,6 +26,7 @@
 #include <process.h>
 #else
 #include <csignal>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -156,7 +158,15 @@ static bool writeConsole(HANDLE H, StringRef S) {
   return true;
 }
 
-bool writeFD(int FD, StringRef S) {
+void unreadFD(int FD, size_t N) {
+  HANDLE H = reinterpret_cast<HANDLE>(::_get_osfhandle(FD));
+  LARGE_INTEGER By;
+  By.QuadPart = -static_cast<LONGLONG>(N);
+  if (::GetFileType(H) == FILE_TYPE_DISK)
+    ::SetFilePointerEx(H, By, nullptr, FILE_CURRENT);
+}
+
+bool writeFD(int FD, StringRef S, std::error_code *EC) {
   HANDLE H = reinterpret_cast<HANDLE>(::_get_osfhandle(FD));
   DWORD Mode;
   if (::GetFileType(H) == FILE_TYPE_CHAR && ::GetConsoleMode(H, &Mode))
@@ -165,8 +175,14 @@ bool writeFD(int FD, StringRef S) {
     DWORD Put = 0;
     if (!::WriteFile(H, S.data(),
                      static_cast<DWORD>(std::min<size_t>(S.size(), 1 << 20)),
-                     &Put, nullptr))
+                     &Put, nullptr)) {
+      DWORD E = ::GetLastError();
+      if (EC)
+        *EC = E == ERROR_NO_DATA || E == ERROR_BROKEN_PIPE
+                  ? std::make_error_code(std::errc::broken_pipe)
+                  : mapWindowsError(E);
       return false;
+    }
     S = S.drop_front(Put);
   }
   return true;
@@ -245,12 +261,18 @@ long readFD(int FD, char *Buf, size_t N) {
   return R;
 }
 
-bool writeFD(int FD, StringRef S) {
+void unreadFD(int FD, size_t N) {
+  ::lseek(FD, -static_cast<off_t>(N), SEEK_CUR);
+}
+
+bool writeFD(int FD, StringRef S, std::error_code *EC) {
   while (!S.empty()) {
     ssize_t R = ::write(FD, S.data(), S.size());
     if (R < 0) {
       if (errno == EINTR)
         continue;
+      if (EC)
+        *EC = std::error_code(errno, std::generic_category());
       return false;
     }
     S = S.drop_front(R);
@@ -637,9 +659,23 @@ static bool isProgram(const std::string &P) {
 #endif
 }
 
+#ifdef _WIN32
+/// A file that starts with "#!".
+static bool startsScript(const std::string &P) {
+  if (!isProgram(P))
+    return false;
+  FileRef F = openFile(P, OpenMode::Read, nullptr);
+  char B[2];
+  return F && readFD(F->fd(), B, 2) == 2 && B[0] == '#' && B[1] == '!';
+}
+#endif
+
 std::string findProgram(StringRef Name, StringRef Path, StringRef Cwd) {
   auto Try = [&](const std::string &P) -> std::string {
 #ifdef _WIN32
+    // npm puts a script "tool" beside its "tool.cmd".
+    if (startsScript(P))
+      return P;
     // A name with an extension is tried as it is first; scripts without one
     // (mkinstalldirs) come after the programs.
     for (const char *E : {".exe", ".cmd", ".bat", ".com"})
@@ -718,7 +754,54 @@ std::error_code makeDirectory(const std::string &Path, bool Parents,
 // Processes
 //===----------------------------------------------------------------------===//
 
+namespace {
+/// Lets signals reach a program while it runs.
+struct RunningChild {
+  RunningChild(long long Pid, const std::shared_ptr<ShellProcess> &Shell)
+      : Pid(Pid), Shell(Shell) {
+    noteChild(Pid, true);
+    if (!Shell)
+      return;
+    Shell->Child = Pid;
+    ShellProcess::identify(Shell, Pid);
+    // It may have come just before.
+    if (int N = Shell->Signal; N && !(N < 32 && Shell->Trapped >> N & 1))
+      sendSignal(Pid, N);
+  }
+  ~RunningChild() {
+    if (Shell)
+      Shell->Child = 0;
+    noteChild(Pid, false);
+  }
+  long long Pid;
+  std::shared_ptr<ShellProcess> Shell;
+};
+} // namespace
+
 #ifdef _WIN32
+
+/// The programs that take "@file" for their arguments.
+static bool readsResponseFiles(StringRef Stem) {
+  std::string T = Stem.lower();
+  // x86_64-w64-mingw32-gcc-13.2.0
+  auto Is = [&](StringRef N) {
+    StringRef R = T;
+    size_t I = R.rfind(N);
+    if (I == StringRef::npos || (I && R[I - 1] != '-'))
+      return false;
+    R = R.substr(I + N.size());
+    return R.empty() || R.find_first_not_of("-.0123456789") == StringRef::npos;
+  };
+  static const char *const Tools[] = {
+      "gcc",       "g++",  "c++",    "cc",       "cpp",      "gfortran",
+      "ld",        "ar",   "ranlib", "nm",       "objcopy",  "objdump",
+      "strip",     "as",   "clang",  "clang++",  "clang-cl", "flang",
+      "flang-new", "lld",  "ld.lld", "lld-link", "cl",       "link",
+      "lib",       "rc",   "ml",     "ml64",     "csc",      "rustc",
+      "swiftc",    "nasm", "yasm",   "dlltool",  "gcc-ar",   "gcc-nm",
+      "gcc-ranlib"};
+  return StringRef(T).starts_with("llvm-") || any_of(Tools, Is);
+}
 
 Strings environment() {
   Strings Out;
@@ -735,7 +818,9 @@ Strings environment() {
 
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
-               const FileRef (&FDs)[3], std::string *Err, unsigned Umask) {
+               const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
+               const std::map<int, FileRef> *More,
+               const std::shared_ptr<ShellProcess> &Shell, bool *Signaled) {
   // The program is found through its full path; the command line keeps
   // argv[0].  Batch files run in cmd.exe.
   std::string Native = Program;
@@ -752,9 +837,15 @@ int runProcess(const std::string &Program, const Strings &Args,
   }
   bool Batch = StringRef(Native).ends_with_insensitive(".bat") ||
                StringRef(Native).ends_with_insensitive(".cmd");
-  if (!Batch && Cmd->size() > 32000 && Full.size() > 1) {
-    // Too long for CreateProcess: compilers, linkers and archivers all read
-    // a response file.
+  if (!Batch && Cmd->size() > 32000) {
+    // Too long for CreateProcess.  Compilers, linkers and archivers read a
+    // response file; for others "@file" would be just another argument.
+    if (Full.size() < 2 || !readsResponseFiles(sys::path::stem(Program))) {
+      *Err = "the command line is too long (" + std::to_string(Cmd->size()) +
+             " characters), and this program is not known to read a "
+             "response file";
+      return -1;
+    }
     SmallString<128> P;
     int FD;
     if (std::error_code EC =
@@ -818,6 +909,10 @@ int runProcess(const std::string &Program, const Strings &Args,
     }
     Line = L"cmd.exe /d /s /c \"\"" + App + L"\"" + Rest + L"\"";
     App = Comspec;
+  } else if (Full.size() == 3 && StringRef(Full[1]).equals_insensitive("/c") &&
+             sys::path::stem(Native).equals_insensitive("cmd")) {
+    // cmd.exe has its own rules for quotes: it gets the command as it is.
+    Line = L"cmd.exe /d /s /c \"" + wide(Full[2]) + L"\"";
   }
 
   // CreateProcess wants the block sorted by name.
@@ -897,7 +992,10 @@ int runProcess(const std::string &Program, const Strings &Args,
     *Err = mapWindowsError(LastError).message();
   } else {
     ::CloseHandle(PI.hThread);
-    ::WaitForSingleObject(PI.hProcess, INFINITE);
+    {
+      RunningChild Running(PI.dwProcessId, Shell);
+      ::WaitForSingleObject(PI.hProcess, INFINITE);
+    }
     DWORD Code = 1;
     ::GetExitCodeProcess(PI.hProcess, &Code);
     ::CloseHandle(PI.hProcess);
@@ -926,7 +1024,9 @@ SmallVector<StringRef, 0> splitPathList(StringRef V) {
 
 int runProcess(const std::string &Program, const Strings &Args,
                const Strings &Env, const std::string &Dir,
-               const FileRef (&FDs)[3], std::string *Err, unsigned Umask) {
+               const FileRef (&FDs)[3], std::string *Err, unsigned Umask,
+               const std::map<int, FileRef> *More,
+               const std::shared_ptr<ShellProcess> &Shell, bool *Signaled) {
   std::vector<char *> Argv, Envp;
   for (const std::string &A : Args)
     Argv.push_back(const_cast<char *>(A.c_str()));
@@ -934,58 +1034,110 @@ int runProcess(const std::string &Program, const Strings &Args,
   for (const std::string &E : Env)
     Envp.push_back(const_cast<char *>(E.c_str()));
   Envp.push_back(nullptr);
-  int Src[3];
+  // The number each descriptor gets, and the one it has here.
+  std::vector<std::array<int, 3>> Map;
   for (int I = 0; I < 3; ++I)
-    Src[I] = FDs[I] ? FDs[I]->fd() : -1;
-  int ErrPipe[2];
-  if (::pipe(ErrPipe) != 0) {
+    Map.push_back({I, FDs[I] ? FDs[I]->fd() : -1, -1});
+  if (More)
+    for (const auto &P : *More)
+      if (P.first > 2 && P.second)
+        Map.push_back({P.first, P.second->fd(), -1});
+  int Above = std::max(10, Map.back()[0] + 1);
+  FileRef ErrRead, ErrWrite;
+  if (!makePipe(ErrRead, ErrWrite)) {
     *Err = std::strerror(errno);
     return -1;
   }
-  ::fcntl(ErrPipe[0], F_SETFD, FD_CLOEXEC);
-  ::fcntl(ErrPipe[1], F_SETFD, FD_CLOEXEC);
+  int ErrFD = ErrWrite->fd();
   pid_t PID = ::fork();
   if (PID == 0) {
     // Only async-signal-safe calls here: other threads were running.
     ::signal(SIGPIPE, SIG_DFL);
     ::umask(Umask);
-    int T[3];
-    for (int I = 0; I < 3; ++I)
-      T[I] = Src[I] < 0 ? -1 : ::fcntl(Src[I], F_DUPFD_CLOEXEC, 10);
-    for (int I = 0; I < 3; ++I) {
-      if (T[I] < 0)
-        ::close(I);
+    ErrFD = ::fcntl(ErrFD, F_DUPFD_CLOEXEC, Above);
+    for (std::array<int, 3> &M : Map)
+      if (M[1] >= 0)
+        M[2] = ::fcntl(M[1], F_DUPFD_CLOEXEC, Above);
+    for (const std::array<int, 3> &M : Map) {
+      if (M[2] < 0)
+        ::close(M[0]);
       else
-        ::dup2(T[I], I);
+        ::dup2(M[2], M[0]);
     }
     if (Dir.empty() || ::chdir(Dir.c_str()) == 0)
       ::execve(Program.c_str(), Argv.data(), Envp.data());
     int E = errno;
-    ssize_t Ignored = ::write(ErrPipe[1], &E, sizeof(E));
+    ssize_t Ignored = ::write(ErrFD, &E, sizeof(E));
     (void)Ignored;
     ::_exit(127);
   }
-  ::close(ErrPipe[1]);
+  int ForkError = errno;
+  ErrWrite.reset();
   if (PID < 0) {
-    *Err = std::strerror(errno);
-    ::close(ErrPipe[0]);
+    *Err = std::strerror(ForkError);
     return -1;
   }
   int E = 0;
-  long N = readFD(ErrPipe[0], reinterpret_cast<char *>(&E), sizeof(E));
-  ::close(ErrPipe[0]);
+  long N = readFD(ErrRead->fd(), reinterpret_cast<char *>(&E), sizeof(E));
   int St = 0;
-  while (::waitpid(PID, &St, 0) < 0 && errno == EINTR)
-    ;
+  {
+    RunningChild Running(PID, Shell);
+    while (::waitpid(PID, &St, 0) < 0 && errno == EINTR)
+      ;
+  }
   if (N == sizeof(E)) {
     *Err = std::strerror(E);
     return -1;
   }
-  if (WIFSIGNALED(St))
+  if (WIFSIGNALED(St)) {
+    if (Signaled)
+      *Signaled = true;
     return 128 + WTERMSIG(St);
+  }
   return WEXITSTATUS(St);
 }
 
 #endif
+
+int runOnLargeStack(function_ref<int()> Fn) {
+  constexpr size_t Size = sizeof(void *) == 8 ? size_t(1) << 30 : 64 << 20;
+  struct Call {
+    function_ref<int()> Fn;
+    int RC = 0;
+  } C{Fn};
+#ifdef _WIN32
+  // Only address space is taken, not memory.
+  HANDLE H = reinterpret_cast<HANDLE>(::_beginthreadex(
+      nullptr, static_cast<unsigned>(Size),
+      [](void *P) -> unsigned {
+        auto *X = static_cast<Call *>(P);
+        X->RC = X->Fn();
+        return 0;
+      },
+      &C, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr));
+  if (!H)
+    return Fn();
+  ::WaitForSingleObject(H, INFINITE);
+  ::CloseHandle(H);
+#else
+  pthread_attr_t A;
+  pthread_t T;
+  ::pthread_attr_init(&A);
+  bool Ok = !::pthread_attr_setstacksize(&A, Size) &&
+            !::pthread_create(
+                &T, &A,
+                [](void *P) -> void * {
+                  auto *X = static_cast<Call *>(P);
+                  X->RC = X->Fn();
+                  return nullptr;
+                },
+                &C);
+  ::pthread_attr_destroy(&A);
+  if (!Ok)
+    return Fn();
+  ::pthread_join(T, nullptr);
+#endif
+  return C.RC;
+}
 
 } // namespace gmake

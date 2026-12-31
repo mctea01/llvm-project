@@ -19,7 +19,7 @@ namespace gmake {
 class JobServer {
 public:
   /// Joins the server in Auth, or starts one if Jobs is above 1.
-  JobServer(unsigned Jobs, const std::string &Auth);
+  JobServer(unsigned Jobs, const std::string &Auth, bool Pipe);
   ~JobServer();
   JobServer(const JobServer &) = delete;
   JobServer &operator=(const JobServer &) = delete;
@@ -37,6 +37,7 @@ private:
   void *Handle = nullptr;
 #else
   bool Owner = false;
+  bool Blocks = false; // reading ReadFD may
   int ReadFD = -1, WriteFD = -1;
   std::string Path;
 #endif

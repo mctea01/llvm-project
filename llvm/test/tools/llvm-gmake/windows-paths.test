@@ -12,7 +12,7 @@ llvm-gmake -C "$u" -f "$u/a.mk" "W=`cygpath -w "$u"`"
 U := $(shell cygpath -u '$(W)')
 VPATH = $(U)/one:$(U)/two
 include $(U)/inc.mk
-all: path test tools args
+all: path test tools args cmd
 # Both spellings are one target; the directory of a rule is found by either.
 path: $(U)/x.o b.txt
 	@echo "same: $(notdir $^)"
@@ -46,6 +46,12 @@ args:
 	@cmd /c echo /c/Windows -I/c/Windows --p=/c/Windows -Wl,-L,/c/Windows /dev/null /c '/c/{x}' -Ia/c/Windows
 # CHECK-NEXT: C:/Windows;C:/Windows
 # CHECK-NEXT: C:/Windows -IC:/Windows --p=C:/Windows -Wl,-L,C:/Windows NUL /c /c/{x} -Ia/c/Windows
+
+# cmd.exe as SHELL, as in the "MinGW Makefiles" of CMake, takes the line as it is.
+cmd: SHELL = cmd.exe
+cmd:
+	@echo "a  b" 'c' ^& "%OS%"
+# CHECK-NEXT: "a  b" 'c' & "Windows_NT"
 
 #--- inc.mk
 # included

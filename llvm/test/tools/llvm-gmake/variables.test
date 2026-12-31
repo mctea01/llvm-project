@@ -1,0 +1,51 @@
+# Variables, functions and what goes into the environment of recipes.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: env 'RAW=a$b$(info ran)' SEEN=outside llvm-gmake -f env.mk 'A=x y' | FileCheck --match-full-lines %s
+# RUN: env E=env llvm-gmake -f origin.mk | FileCheck --check-prefix=ORIGIN %s
+# RUN: env E=env llvm-gmake -e -f origin.mk | FileCheck --check-prefix=ORIGIN-E %s
+# RUN: not llvm-gmake -f load.mk 2>&1 | FileCheck --check-prefix=LOAD %s
+# RUN: not llvm-gmake -f guile.mk 2>&1 | FileCheck --check-prefix=GUILE %s
+# RUN: not llvm-gmake -f deep.mk 2>&1 | FileCheck --check-prefix=DEEP %s
+# RUN: not llvm-gmake -f self.mk 2>&1 | FileCheck --check-prefix=SELF %s
+
+#--- env.mk
+MAKEFLAGS += --no-print-directory
+K = $(shell echo k)
+M = lib/$(K)
+SEEN = $(shell echo $$SEEN)
+export K M SEEN
+# The value changes while it is expanded.
+v = $(eval v := two)one$(v)
+MAKEOVERRIDES += B=added
+all:
+	@printenv RAW K M SEEN
+#      CHECK:a$b$(info ran)
+# CHECK-NEXT:k
+# CHECK-NEXT:lib/k
+# CHECK-NEXT:outside
+	@echo $(v) $(v)
+# CHECK-NEXT:onetwo two
+	@$(MAKE) -f env.mk sub
+sub: ; @echo '$(A)' '$(B)' '$(MFLAGS)'
+# CHECK-NEXT:x y added --no-print-directory
+
+#--- origin.mk
+E = file
+all: ; @echo $(E) $(origin E)
+# ORIGIN:   file file
+# ORIGIN-E: env environment override
+
+#--- load.mk
+load x.so
+all: ;
+# LOAD: load.mk:1: *** the 'load' directive is not supported.  Stop.
+#--- guile.mk
+all: ; @echo $(guile 1)
+# GUILE: the 'guile' function is not supported
+#--- deep.mk
+f = $(call f,x)
+all: ; @echo $(call f)
+# DEEP: references go too deep
+#--- self.mk
+include self.mk
+# SELF: makefiles include each other too deeply
