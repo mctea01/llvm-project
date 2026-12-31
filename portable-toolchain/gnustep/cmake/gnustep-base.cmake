@@ -795,6 +795,22 @@ gsArgZero(const char *arg)
 }"
     "      arg0 = [[NSString alloc] initWithCString: _gnu_arg_zero];"
     "      arg0 = gsArgZero(_gnu_arg_zero);")
+  # gethostname() answers in the ANSI code page as well.
+  gsb_copy(gsb_objc NSHost.m "#import \"common.h\"
+#include <windows.h>
+static inline NSString *
+gsHostName(const char *name)
+{
+  wchar_t buf[256];
+  int len = MultiByteToWideChar(CP_ACP, 0, name, -1, buf, 256);
+
+  if (len <= 1)
+    return [[NSString alloc] initWithCString: name];
+  return [[NSString alloc] initWithCharacters: (const unichar*)buf
+				       length: len - 1];
+}"
+    "      name = [[NSString alloc] initWithCString: buf];"
+    "      name = gsHostName(buf);")
   # A console shows bytes in its own code page.
   gsb_copy(gsb_objc NSLog.m "#import \"common.h\"
 #include <windows.h>
@@ -931,7 +947,7 @@ endforeach()
 # The UCRT has no strtok_r; its strtok_s has the same signature. NSHost.m
 # uses strtok_r unconditionally when getaddrinfo is found.
 if(GS_MSVC)
-  set_property(SOURCE "${GSB}/Source/NSHost.m" APPEND PROPERTY
+  set_property(SOURCE "${GSB_GEN}/Source/NSHost.m" APPEND PROPERTY
     COMPILE_DEFINITIONS strtok_r=strtok_s)
 endif()
 # Works around a clang miscompile of GSPrivateFormat (see configure.ac).
