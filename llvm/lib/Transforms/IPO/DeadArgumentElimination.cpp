@@ -19,6 +19,7 @@
 #include "llvm/Transforms/IPO/DeadArgumentElimination.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/Analysis/ObjCARCUtil.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/AttributeMask.h"
@@ -542,6 +543,14 @@ void DeadArgumentEliminationPass::surveyFunction(const Function &F) {
     // bother checking return values if all of them are live already.
     if (NumLiveRetVals == RetCount)
       continue;
+
+    // A call with operand bundle "clang.arc.attachedcall" implicitly uses the
+    // return value, even if it has no other use.
+    if (objcarc::hasAttachedCallOpBundle(CB)) {
+      NumLiveRetVals = RetCount;
+      RetValLiveness.assign(RetCount, Live);
+      continue;
+    }
 
     // Check all uses of the return value.
     for (const Use &UU : CB->uses()) {

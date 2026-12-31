@@ -29,8 +29,9 @@ CallInst *objcarc::createCallInstWithColors(
   Value *Callee = Func.getCallee();
   SmallVector<OperandBundleDef, 1> OpBundles;
 
-  if (!BlockColors.empty()) {
-    const ColorVector &CV = BlockColors.find(InsertBefore->getParent())->second;
+  // An unreachable block has no colors.
+  ColorVector CV = BlockColors.lookup(InsertBefore->getParent());
+  if (!CV.empty()) {
     assert(CV.size() == 1 && "non-unique color for block!");
     BasicBlock::iterator EHPad = CV.front()->getFirstNonPHIIt();
     if (EHPad->isEHPad())

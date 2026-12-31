@@ -578,16 +578,12 @@ class ObjCARCOpt {
 
   void addOpBundleForFunclet(BasicBlock *BB,
                              SmallVectorImpl<OperandBundleDef> &OpBundles) {
-    if (!BlockEHColors.empty()) {
-      const ColorVector &CV = BlockEHColors.find(BB)->second;
-      assert(CV.size() > 0 && "Uncolored block");
-      for (BasicBlock *EHPadBB : CV)
-        if (auto *EHPad =
-                dyn_cast<FuncletPadInst>(EHPadBB->getFirstNonPHIIt())) {
-          OpBundles.emplace_back("funclet", EHPad);
-          return;
-        }
-    }
+    // An unreachable block has no colors.
+    for (BasicBlock *EHPadBB : BlockEHColors.lookup(BB))
+      if (auto *EHPad = dyn_cast<FuncletPadInst>(EHPadBB->getFirstNonPHIIt())) {
+        OpBundles.emplace_back("funclet", EHPad);
+        return;
+      }
   }
 
 #ifndef NDEBUG
@@ -2415,11 +2411,6 @@ void ObjCARCOpt::init(Function &F) {
 
   // Initialize our runtime entry point cache.
   EP.init(F.getParent());
-
-  // Compute which blocks are in which funclet.
-  if (F.hasPersonalityFn() &&
-      isScopedEHPersonality(classifyEHPersonality(F.getPersonalityFn())))
-    BlockEHColors = colorEHFunclets(F);
 }
 
 bool ObjCARCOpt::run(Function &F, AAResults &AA) {
@@ -2437,6 +2428,12 @@ bool ObjCARCOpt::run(Function &F, AAResults &AA) {
   std::pair<bool, bool> R = BundledInsts->insertAfterInvokes(F, nullptr);
   Changed |= R.first;
   CFGChanged |= R.second;
+
+  // Compute which blocks are in which funclet. This has to include the blocks
+  // that insertAfterInvokes has just added.
+  if (F.hasPersonalityFn() &&
+      isScopedEHPersonality(classifyEHPersonality(F.getPersonalityFn())))
+    BlockEHColors = colorEHFunclets(F);
 
   PA.setAA(&AA);
 
