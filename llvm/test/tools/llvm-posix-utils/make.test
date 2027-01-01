@@ -1,0 +1,231 @@
+# Makefile language: variables, functions, conditionals, rules.
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake -f vars.mk | FileCheck --check-prefix=VARS --match-full-lines %s
+# RUN: llvm-gmake -f define.mk | FileCheck --check-prefix=MULTI --match-full-lines %s
+# RUN: llvm-gmake -f rules.mk | FileCheck --check-prefix=RULES --match-full-lines %s
+# RUN: llvm-gmake -f rules.mk | FileCheck --check-prefix=AGAIN --match-full-lines %s
+# RUN: not llvm-gmake -f fail.mk 2>&1 | FileCheck --check-prefix=FAIL %s
+# RUN: not llvm-gmake -k -f fail.mk 2>&1 | FileCheck --check-prefix=KEEP %s
+# RUN: llvm-gmake -f sub.mk A='x y' | FileCheck --check-prefix=SUB %s
+# RUN: llvm-gmake -f remake.mk | FileCheck --check-prefix=REMAKE --match-full-lines %s
+# RUN: not llvm-gmake -f stale.mk 2>&1 | FileCheck --check-prefix=STALE %s
+# RUN: not llvm-gmake -k -f stale.mk 2>&1 | FileCheck --check-prefix=STALE-K %s
+# RUN: not llvm-gmake -f stale.mk REASON=none 2>&1 | FileCheck --check-prefix=NORULE %s
+# RUN: llvm-gmake -f stale.mk OPT=1 2>&1 | FileCheck --check-prefix=OPT %s
+# RUN: llvm-gmake --no-print-directory -n -f oneshell.mk | FileCheck --check-prefix=ONE --match-full-lines %s
+
+# .SECONDARY keeps a file, but not one whose recipe failed; .PRECIOUS does.
+# RUN: not llvm-gmake -f secondary.mk
+# RUN: not ls half
+# RUN: ls whole part
+#--- secondary.mk
+.DELETE_ON_ERROR:
+.SECONDARY: half part
+.PRECIOUS: whole
+all: end half
+end: part ; cp part end
+part: ; echo part > part
+half: whole ; echo half > half; false
+whole: ; echo whole > whole
+
+# An intermediate file that was there stays, and so does one that a rule makes
+# whose pattern is precious; another pattern that matches the name is no reason.
+# RUN: touch old.b new.a more.a
+# RUN: llvm-gmake -f inter.mk 2>&1 | FileCheck --check-prefix=INTER --match-full-lines %s
+#--- inter.mk
+.PRECIOUS: %.b %
+.INTERMEDIATE: old.b
+all: old.c new.c more.d
+old.c: old.b ; cp old.b old.c
+%.c: %.b ; cp $< $@
+%.b: %.a ; cp $< $@
+%.d: %.x ; cp $< $@
+%.x: %.a ; cp $< $@
+#      INTER: cp old.b old.c
+# INTER-NEXT: cp new.a new.b
+# INTER-NEXT: cp new.b new.c
+# INTER-NEXT: cp more.a more.x
+# INTER-NEXT: cp more.x more.d
+# INTER-NEXT: rm more.x
+
+# All rules of a double-colon target show up in a dry run.  A library is the one
+# that the vpath search comes to first.
+# RUN: mkdir la lb && touch la/libx.a lb/libx.so
+# RUN: llvm-gmake -n -f dry.mk | FileCheck --check-prefix=DRY --match-full-lines %s
+#--- dry.mk
+.LIBPATTERNS = lib%.so lib%.a
+VPATH = la lb
+both:: new.a ; echo one
+both:: more.a ; echo two
+both:: -lx ; echo $<
+#      DRY: echo one
+# DRY-NEXT: echo two
+# DRY-NEXT: echo la/libx.a
+
+# RUN: not llvm-gmake --applet nosuch 2>&1 | FileCheck --check-prefix=NOAPPLET %s
+# NOAPPLET: there is no applet 'nosuch'
+
+# With -n, a recipe that is one script calls make again as well.
+#--- oneshell.mk
+.ONESHELL:
+all:
+	echo entered
+	$(MAKE) -f oneshell.mk child
+child: ; echo child
+#      ONE: echo entered
+#      ONE: entered
+# ONE-NEXT: echo child
+#--- vars.mk
+SRCS = main.m sub/util.m gen.c
+OBJS := $(SRCS:%.m=obj/%.o)
+define pair
+$(1)-$(2)
+endef
+rec = $(if $(1),[$(firstword $(1))]$(call rec,$(wordlist 2,99,$(1))))
+late = $(now)
+now = later
+$(foreach v,one two,$(eval val_$(v) = $(v)!))
+empty :=
+space := $(empty) $(empty)
+ifeq ($(words $(SRCS)),3)
+  count = three
+else ifeq (1,2)
+  count = wrong
+else
+  count = other
+endif
+ifneq (,$(findstring util,$(SRCS)))
+  has = util
+endif
+ifdef undefined_name
+  has += never
+endif
+CFLAGS += -O2
+CFLAGS += -g
+long = a \
+       b   \
+  c
+.PHONY: all
+all: tgt := $(late)
+all:
+	@echo '$(OBJS)'
+	@echo '$(call pair,a,b) $(call rec,x y z)'
+	@echo '$(val_one) $(val_two) $(count) $(has)'
+	@echo '$(filter %.m,$(SRCS)) / $(filter-out %.m,$(SRCS)) / $(notdir $(SRCS))'
+	@echo '$(dir $(SRCS)) / $(basename $(SRCS)) / $(suffix $(SRCS))'
+	@echo '$(sort b a c a) $(strip  a   b ) $(subst $(space),:,a b c) $(word 2,a b c)'
+	@echo '$(addprefix -I,a b) $(addsuffix .h,a b) $(join a b,1 2) $(patsubst %a,%b,xa ya z)'
+	@echo '$(CFLAGS) | $(long) | $(tgt)'
+	@echo '$(shell echo from; echo shell) $(origin late) $(flavor OBJS) $(value late)'
+	@echo '$(or ,b) $(and a,b) $(lastword a b c) $(@) $$HOME'
+
+# VARS: obj/main.o obj/sub/util.o gen.c
+# VARS-NEXT: a-b [x][y][z]
+# VARS-NEXT: one! two! three util
+# VARS-NEXT: main.m sub/util.m / gen.c / main.m util.m gen.c
+# VARS-NEXT: ./ sub/ ./ / main sub/util gen / .m .m .c
+# VARS-NEXT: a b c a b a:b:c b
+# VARS-NEXT: -Ia -Ib a.h b.h a1 b2 xb yb z
+# VARS-NEXT: -O2 -g | a b c | later
+# VARS-NEXT: from shell file simple $(now)
+# VARS-NEXT: b b c all $HOME
+
+#--- rules.mk
+all: out/a.o out/b.o prog dc
+	@echo done
+out/%.o: %.src | out
+	@echo compile $< to $@ stem $*; cp $< $@
+out:
+	@mkdir $@
+prog: out/a.o out/b.o out/a.o
+	@echo link $^ all $+ newer $?; cat $^ > $@
+st1 st2: st%: a.src
+	@echo static $@ $*
+dc:: st1
+	@echo dc one
+dc:: st2
+	@echo dc two
+
+# RULES:      compile a.src to out/a.o stem a
+# RULES-NEXT: compile b.src to out/b.o stem b
+# RULES-NEXT: link out/a.o out/b.o all out/a.o out/b.o out/a.o newer out/a.o out/b.o
+# RULES-NEXT: static st1 1
+# RULES-NEXT: dc one
+# RULES-NEXT: static st2 2
+# RULES-NEXT: dc two
+# RULES-NEXT: done
+# AGAIN-NOT:  {{compile|link}}
+# AGAIN:      done
+
+#--- a.src
+a
+#--- b.src
+b
+
+#--- fail.mk
+all: one two
+one: ; @exit 3
+two: ; @echo second
+# FAIL: *** [fail.mk:2: one] Error 3
+# FAIL-NOT: second
+# KEEP-DAG: *** [fail.mk:2: one] Error 3
+# KEEP-DAG: second
+
+#--- sub.mk
+export V = exported
+all:
+	@$(MAKE) --no-print-directory -f sub.mk inner
+inner:
+	@echo "$(A)|$$V|$(MAKELEVEL)|$(origin A)"
+# SUB: x y|exported|1|command line
+
+#--- remake.mk
+include made.inc
+all: ; @echo $(MADE)
+made.inc: remake.mk
+	@echo making; echo MADE = yes > $@
+# REMAKE: making
+# REMAKE: yes
+
+# A makefile that exists but cannot be remade is not used, unless it is optional.
+#--- stale.mk
+ifdef OPT
+-include stale.inc
+else
+include stale.inc
+endif
+all: ; @echo using $(V)
+stale.inc: $(or $(REASON),force) ; @exit 1
+force:
+.PHONY: force
+#--- stale.inc
+V = stale
+# STALE:       *** [stale.mk:7: stale.inc] Error 1
+# STALE-NOT:   using
+# STALE-K:     *** [stale.mk:7: stale.inc] Error 1
+# STALE-K:     Failed to remake makefile 'stale.inc'.
+# STALE-K:     using stale
+# NORULE:      *** No rule to make target 'none', needed by 'stale.inc'.  Stop.
+# NORULE-NOT:  using
+# OPT:         using stale
+
+# Continued lines in define are joined, so that $(call) can stand alone on a line.
+#--- define.mk
+define depend
+$(foreach t, $1, \
+	$(eval $t: \
+	$(addsuffix .c,$t)))
+endef
+define twice
+@echo a \
+	  b
+@echo $@
+endef
+all: x y ; $(twice)
+x y: ; @echo $@ from $^
+$(call depend, x y)
+x.c y.c: ;
+# MULTI:      x from x.c
+# MULTI-NEXT: y from y.c
+# MULTI-NEXT: a b
+# MULTI-NEXT: all

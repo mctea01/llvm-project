@@ -1,0 +1,75 @@
+# What '.', [^x] and a second '^' of a regular expression match, and grep -w.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+two() { printf 'a\nb\n' | sed "$@" | tr '\n' '~'; echo; }
+# With M a '.' stops at a newline, without it goes on.
+two 'N;s/./X/Mg'; two 'N;s/./X/g'; two 'N;s/.*/X/M'; two -E 'N;s/a.b/X/M'
+#      CHECK:X~X~
+# CHECK-NEXT:XXX~
+# CHECK-NEXT:X~b~
+# CHECK-NEXT:a~b~
+two 'N;/a.b/M s/a/X/'; two 'N;/a.b/ s/a/X/'; two 'N;s/a\(.\|\n\)b/X/M'
+# CHECK-NEXT:a~b~
+# CHECK-NEXT:X~b~
+# CHECK-NEXT:X~
+# So does a bracket expression that begins with '^', but not \W.
+two 'N;s/[^a]/X/Mg'; two 'N;s/[^a]/X/g'; two 'N;s/[^A]/X/MIg'
+# CHECK-NEXT:a~X~
+# CHECK-NEXT:aXX~
+# CHECK-NEXT:a~X~
+two 'N;s/[^[:alpha:]]/X/M'; two 'N;s/[^\n]/X/Mg'; two 'N;s/[^\n]/X/g'
+# CHECK-NEXT:a~b~
+# CHECK-NEXT:X~X~
+# CHECK-NEXT:X~X~
+two 'N;s/\W/X/M'; two 'N;s/[\n]/X/M'; two 'N;s/[[:space:]]/X/M'
+# CHECK-NEXT:aXb~
+# CHECK-NEXT:aXb~
+# CHECK-NEXT:aXb~
+# In a basic expression only the first '^' is an anchor.
+printf 'a\n^a\n^^a\n*a\nx^a\n' > in
+all() { sed -n "s/$1/<&>/p" in | tr '\n' ' '; echo; }
+all '^^a'; all '^^^a'; all '\(^^a\)'; all 'x\|^^a'; all '^^*a'; all '^*a'
+# CHECK-NEXT:<^a> {{$}}
+# CHECK-NEXT:<^^a> {{$}}
+# CHECK-NEXT:<^a> {{$}}
+# CHECK-NEXT:<^a> <x>^a {{$}}
+# CHECK-NEXT:<a> <^a> <^^a> {{$}}
+# CHECK-NEXT:<*a> {{$}}
+all '\(^a\)'; all '^\(^a\)'; all '\(^\)^a'; all 'x\|^a'; all '\`^a'; all '\b^a'
+# CHECK-NEXT:<a> {{$}}
+# CHECK-NEXT:<a> {{$}}
+# CHECK-NEXT:<^a> {{$}}
+# CHECK-NEXT:<a> <x>^a {{$}}
+# CHECK-NEXT:<^a> {{$}}
+# CHECK-NEXT:x<^a> {{$}}
+printf 'a\n^b\n' | sed 'N;s/^^b/X/M'; printf 'a\n^b\n' | sed 'N;s/^^b/X/'
+# CHECK-NEXT:a
+# CHECK-NEXT:X
+# CHECK-NEXT:a
+# CHECK-NEXT:^b
+grep '^^a' in; grep -x '^^^a' in; expr '^a' : '^^a'; expr a : '^^a'
+# CHECK-NEXT:^a
+# CHECK-NEXT:^^a
+# CHECK-NEXT:2
+# CHECK-NEXT:0
+# In an extended expression every '^' is one.
+sed -En 's/^^a/<&>/p' in; grep -E '(^^a)' in; awk '/^^a/' in
+# CHECK-NEXT:<a>
+# CHECK-NEXT:a
+# CHECK-NEXT:a
+# awk has no M: '.' and [^x] match a newline.
+awk 'BEGIN { s = "a\nb"; print s ~ /a.b/, s ~ /a[^x]b/, s ~ /^b/ }'
+# CHECK-NEXT:1 1 0
+# With -w a shorter match counts if it ends a word, but '$' still means the end
+# of the line, and an empty rest doesn't count.
+printf -- '--b\n-a\naba ab\n' > words
+w() { grep -now "$@" words; echo $?; }
+w -e '^-$\|^--'; w '[^a]\|^'; w '\(.\).*\1'
+# CHECK-NEXT:1
+# CHECK-NEXT:1:-
+# CHECK-NEXT:1:b
+# CHECK-NEXT:0
+# CHECK-NEXT:3:aba
+# CHECK-NEXT:0

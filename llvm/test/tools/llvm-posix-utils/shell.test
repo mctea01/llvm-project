@@ -1,0 +1,213 @@
+# The built-in POSIX shell: recipes need no sh on the PATH.
+# RUN: split-file %s %t && cd %t
+# RUN: not llvm-gmake --applet sh script.sh one 'two words' | FileCheck --match-full-lines --strict-whitespace %s
+# RUN: llvm-gmake --applet sh later.sh 2>&1 | FileCheck --check-prefix=LATER --match-full-lines %s
+# RUN: cat input.sh | llvm-gmake --applet sh 2>&1 | FileCheck --check-prefix=INPUT --match-full-lines %s
+# RUN: llvm-gmake --applet sh < input.sh 2>&1 | FileCheck --check-prefix=INPUT --match-full-lines %s
+# RUN: llvm-gmake -f recipe.mk | FileCheck --check-prefix=RECIPE --match-full-lines %s
+# RUN: not llvm-gmake --applet sh -c 'echo a; if then' 2>&1 | FileCheck --check-prefix=SYNTAX %s
+
+#--- script.sh
+#!/bin/sh
+echo "$# $1 $2"
+#      CHECK:2 one two words
+x=abc.tar.gz
+echo "${x%.*} ${x%%.*} ${x#*.} ${x##*.} ${#x} ${y:-def} ${y:=set} $y"
+# CHECK-NEXT:abc.tar abc tar.gz gz 10 def set set
+w=全形Ａ; case $w in 全形?) echo "${#w} ${w%?} ${w#[全]}";; esac
+# CHECK-NEXT:3 全形 形Ａ
+case Ａ in [A-Z]) echo ascii;; *) echo wide;; esac
+# CHECK-NEXT:wide
+f() { local_=$1; shift; for a; do printf '<%s>' "$a"; done; echo; return 4; }
+f a "b c" d || echo "status $?"
+# CHECK-NEXT:<b c><d>
+# CHECK-NEXT:status 4
+i=0; while [ $i -lt 3 ]; do i=$((i + 1)); [ $i = 2 ] && continue; echo "i$i"; done
+# CHECK-NEXT:i1
+# CHECK-NEXT:i3
+case foo.m in *.c|*.h) echo c;; *.m) echo objc;; esac
+# CHECK-NEXT:objc
+v=`echo "a  b" | sed 's/a/x/'`; echo $v "$v"
+# CHECK-NEXT:x b x  b
+(cd / && x=changed); echo $x
+# CHECK-NEXT:abc.tar.gz
+cat <<EOF | tr a-z A-Z
+here $x $((2 * 3))
+EOF
+# CHECK-NEXT:HERE ABC.TAR.GZ 6
+cat <<'EOF'
+quoted $x
+EOF
+# CHECK-NEXT:quoted $x
+{ echo out; echo err >&2; } 2>/dev/null
+# CHECK-NEXT:out
+set -- p q r; echo $# "$*" "$@"
+# CHECK-NEXT:3 p q r p q r
+false; echo $?; ! false; echo $?
+# CHECK-NEXT:1
+# CHECK-NEXT:0
+false; v=1; echo $? $LINENO
+# CHECK-NEXT:0 39
+x=outer; y=k; unset z; g() { echo "$x $y"; }
+f() { local x=inner y z=1; y=2; g; return 3; }; f; echo "$? $x $y ${z-unset}"
+# CHECK-NEXT:inner 2
+# CHECK-NEXT:3 outer k unset
+umask 027; umask; (umask u=rwx,go=; umask); umask -S
+# CHECK-NEXT:0027
+# CHECK-NEXT:0077
+# CHECK-NEXT:u=rwx,g=rx,o=
+# A redirection that fails ends the shell for a command that is a part of it.
+(exec < nofile; echo no) 2> /dev/null; echo $?
+(trap 'echo "bye${N}"' 0; readonly X=1; X=2 Y=${N:?} true) 2> /dev/null
+# CHECK-NEXT:2
+# CHECK-NEXT:bye
+# The text in ${name-text}: split and expanded like the value of a variable where
+# it has no quotes, and quoted as a whole within double quotes.
+p() { for a; do printf '<%s>' "$a"; done; echo; }
+mkdir w; cd w; : > a.w; : > b.w; HOME=/h; unset u; s='1 2 *.w'; set --
+p ${u:--O2 -g} ${u-*.w} ${u-'*.w' "x  y"} a${s:+b c}d; p "${u:-"$s"}" "${u:-a"b  c"'d'}"; p ${u:-$s}
+# CHECK-NEXT:<-O2><-g><a.w><b.w><*.w><x  y><ab><cd>
+# CHECK-NEXT:<1 2 *.w><ab  c'd'>
+# CHECK-NEXT:<1><2><a.w><b.w>
+p ${u:-~/x} "${u:-~/x}" ${u:-'~'} a${u:-~}; v=${u:-~/x:~}:""~; p "$v"; IFS=:; p ${u-a:b} ${u-"a:b"}; unset IFS
+# CHECK-NEXT:</h/x><~/x><~><a/h>
+# CHECK-NEXT:</h/x:/h:~>
+# CHECK-NEXT:<a><b><a:b>
+p "$@" x; p "${u-$@}"; p a${u-"$@"} "$@"""; p ${n=x  y}; p "$n" "${m='q'}" "$m"
+# CHECK-NEXT:<x>
+# CHECK-NEXT:<>
+# CHECK-NEXT:<a><>
+# CHECK-NEXT:<x><y>
+# CHECK-NEXT:<x  y><'q'><'q'>
+cd ..; set -- a 'b c'; IFS=-; v=$*; unset IFS; p "$v"
+# CHECK-NEXT:<a-b c>
+# The last field of "read" ends before its separator, but more than one field
+# stays as it is.
+for l in x:y: x:y:: 'x:y : ' x: x:: x:y:z:; do echo "$l" | { IFS=': ' read a b; p "$a" "$b"; }; done
+# CHECK-NEXT:<x><y>
+# CHECK-NEXT:<x><y::>
+# CHECK-NEXT:<x><y>
+# CHECK-NEXT:<x><>
+# CHECK-NEXT:<x><>
+# CHECK-NEXT:<x><y:z:>
+# The smallest number, and one that does not fit.
+n=-9223372036854775808; echo $((n + 1)) $(($n)) $((-9223372036854775808 - -n)); (echo $((9223372036854775808))) 2> /dev/null; echo $?
+# CHECK-NEXT:-9223372036854775807 -9223372036854775808 0
+# CHECK-NEXT:2
+# What is not evaluated may hold anything that is a number.
+b=1/0 c='z=5'; echo $((1 ? 2 : 9223372036854775808)) $((0 && 99999999999999999999)) $((1 || b)) $((0 && c))$z
+# CHECK-NEXT:2 0 1 0
+# A here-document that is larger than a pipe may stay unread.
+L=$(printf '%070000d' 0)
+(exec 3<<EOF
+$L
+EOF
+echo left)
+# CHECK-NEXT:left
+exec 3<<EOF
+$L
+EOF
+trap 'echo bye $?; exit' 0
+exit 5
+# CHECK-NEXT:bye 5
+
+# SYNTAX: syntax error
+
+#--- script
+#!/bin/sh
+n=0
+while [ ! -e go ] && [ $n -lt 500 ]; do n=$((n + 1)); sleep 0.02; done
+[ -e go ]; echo "script $?"
+
+#--- later.sh
+# What runs in the background goes on after the shell: the rest of a function, a
+# script, which the shell does not wait for, and a program that reads much.
+f() { llvm-gmake --applet true; echo "function"; }
+f &
+rm -f go; chmod +x script
+./script &
+echo > go
+L=$(printf '%070000d' 0)
+llvm-gmake --applet sh -c 'sleep 0.3; wc -c' <<E &
+$L$L
+E
+# LATER-DAG:function
+# LATER-DAG:script 0
+# LATER-DAG:{{ *}}140001
+
+#--- input.sh
+# A line of a script from the standard input is taken when its turn comes, so
+# the commands can read what follows.
+read a b
+for no command
+echo "$b $a"; (read c; echo "<$c>")
+sub  shell
+if true; then
+  cat <<E; echo 'one
+    two' $(echo "three )" # )
+  ) \
+    four
+body $a
+E
+fi
+alias say='echo said'
+say 1
+say 2
+. /dev/stdin <<E
+echo dot
+E
+echo "$(cat <<'E'
+it's (
+E
+cat <<-E; cat <<\E
+	a) $a
+	E
+b )' "
+E
+)" end
+printf 'cat <<E\r\nc\r\nE\r\necho d\r\n' | sh | tr -d '\r'
+while read l && [ "$l" != . ]; do echo "l $l"; done
+5
+6
+.
+sh -c 'read x; echo "x $x"'
+7
+exec < last.sh
+echo never
+#      INPUT:no command for
+# INPUT-NEXT:<sub  shell>
+# INPUT-NEXT:body for
+# INPUT-NEXT:one
+# INPUT-NEXT:{{ *}}two three ) four
+# INPUT-NEXT:said 1
+# INPUT-NEXT:said 2
+# INPUT-NEXT:dot
+# INPUT-NEXT:it's (
+# INPUT-NEXT:a) for
+# INPUT-NEXT:b )' " end
+# INPUT-NEXT:c
+# INPUT-NEXT:d
+# INPUT-NEXT:l 5
+# INPUT-NEXT:l 6
+# INPUT-NEXT:x 7
+# INPUT-NEXT:last
+#  INPUT-NOT:{{.}}
+
+#--- last.sh
+echo last; exit
+if then (
+
+#--- recipe.mk
+all:
+	@for f in a b; do \
+	  if [ "$$f" = b ]; then echo "last $$f"; fi; \
+	done
+	@mkdir -p d/e && cd d && echo "in d: `ls`"
+	@test -f none || echo missing; (exit 0) && echo ok
+	@{ echo err > /dev/stderr; echo tee | tee /dev/fd/2 > /dev/null; } 2> e.txt; cat e.txt
+# RECIPE:      last b
+# RECIPE-NEXT: in d: e
+# RECIPE-NEXT: missing
+# RECIPE-NEXT: ok
+# RECIPE-NEXT: err
+# RECIPE-NEXT: tee

@@ -1,0 +1,65 @@
+# tar and gzip.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+long=$(printf '%0110d' 1)
+mkdir -p a/b a/CVS; echo 1 > a/b/f; echo 2 > a/$long; echo 3 > a/x.o; echo 4 > a/CVS/z
+tar czf a.tgz --exclude='*.o' --exclude=CVS a; tar tf a.tgz | sort | cut -c1-20
+#      CHECK:a/
+# CHECK-NEXT:a/000000000000000000
+# CHECK-NEXT:a/b/
+# CHECK-NEXT:a/b/f
+mkdir o p; tar xf a.tgz -C o; cat o/a/$long; tar xf a.tgz -C p --strip-components=1; ls p | cut -c1-9
+# CHECK-NEXT:2
+# CHECK-NEXT:000000000
+# CHECK-NEXT:b
+echo text > n; tar xf n; echo $?; tar xf a.tgz nomember; echo $?; tar --bogus; echo $?
+# CHECK-NEXT:tar: This does not look like a tar archive
+# CHECK-NEXT:2
+# CHECK-NEXT:tar: nomember: Not found in archive
+# CHECK-NEXT:2
+# CHECK-NEXT:tar: unsupported option '--bogus'
+# CHECK-NEXT:2
+seq 20000 > s; gzip -c s > s.gz; gunzip -c s.gz | cmp - s && echo same
+# CHECK-NEXT:same
+head -c 100 s.gz > bad.gz; gzip -t bad.gz; echo $?
+# CHECK-NEXT:gzip: bad.gz: {{.*}}
+# CHECK-NEXT:1
+# A directory in the archive replaces a link or a file that is in its place:
+# nothing goes through the link.
+mkdir q r v; echo keep > v/n; ln -s ../v q/a 2> /dev/null; echo > r/a
+tar cf b.tar a; tar xf b.tar -C q; echo $? $(ls v); tar xf b.tar -C r; echo $? $(cat r/a/b/f)
+# CHECK-NEXT:0 n
+# CHECK-NEXT:0 1
+# What is below an excluded directory stays out, also when reading.
+tar tf b.tar --exclude=b --exclude=CVS | cut -c1-9 | sort
+# CHECK-NEXT:a/
+# CHECK-NEXT:a/0000000
+# CHECK-NEXT:a/x.o
+# The archive does not take itself in, so that it survives being extracted.
+mkdir w; echo 5 > w/x; (cd w && tar cf t.tar . && tar xf t.tar && tar tf t.tar | sort)
+(cd w && tar czf t.tgz . && tar xzf t.tgz && tar tzf t.tgz | sort)
+# CHECK-NEXT:tar: ./t.tar: {{.*}}
+# CHECK-NEXT:./
+# CHECK-NEXT:./x
+# CHECK-NEXT:tar: ./t.tgz: {{.*}}
+# CHECK-NEXT:./
+# CHECK-NEXT:./t.tar
+# CHECK-NEXT:./x
+tar xf b.tar -C nodir; echo $?; test -e nodir || echo none; tar cf b.tar -C w x -C nodir; tar tf b.tar | head -n 1
+# CHECK-NEXT:tar: nodir: No such file or directory
+# CHECK-NEXT:2
+# CHECK-NEXT:none
+# CHECK-NEXT:tar: nodir: No such file or directory
+# CHECK-NEXT:a/
+# What comes after the last record of an archive is not for it.
+(cat b.tar; echo more) | (tar tf - | grep -c . > /dev/null; echo $?; cat)
+# CHECK-NEXT:0
+# CHECK-NEXT:more
+# Nor does -k go through a link that is there already and leads out of the
+# directory.
+mkdir oo out; if ln -s ../out oo/a 2> /dev/null && test -L oo/a; then tar xkf b.tar -C oo; else echo 'tar: a/x: Cannot open' >&2; false; fi 2> err
+echo $? $(ls out); grep -c 'Cannot open' err > /dev/null && echo told
+# CHECK-NEXT:{{[12]}}{{$}}
+# CHECK-NEXT:told

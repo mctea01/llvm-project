@@ -1,0 +1,82 @@
+# Batch files, scripts with their names, cmd.exe as SHELL, and long command
+# lines.
+# REQUIRES: system-windows
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake -s | FileCheck --match-full-lines --strict-whitespace %s
+# RUN: not llvm-gmake -s -f cmd.mk all fail 2>&1 | FileCheck --check-prefix=CMD %s
+# RUN: not llvm-gmake -s -f long.mk 2>&1 | FileCheck --check-prefix=LONG %s
+
+#--- makefile
+export PATH := .:$(PATH)
+export X := outer
+all:
+	./batch.bat 'one two' 'a&b' || echo status $$?
+#      CHECK:batch "one two" "a&b"
+# CHECK-NEXT:status 3
+	./sh.cmd 'one two'; sh.cmd x | tr x y
+# CHECK-NEXT:sh one two
+# CHECK-NEXT:sh y
+	./both; both; both.cmd
+# CHECK-NEXT:both sh
+# CHECK-NEXT:both sh
+# CHECK-NEXT:both cmd
+	./only 'q r'; "./a dir/z" 1
+# CHECK-NEXT:only q r
+# CHECK-NEXT:z 1
+	./only 'a=b,c;d'
+# CHECK-NEXT:only a=b,c;d
+
+	./args 'a"&echo INJECT&"' '%X%' 'x=%X% "y z"' '100%' '!OS! a^b' 'end\'
+# CHECK-NEXT:1 "a""&echo INJECT&"""
+# (Unlike Windows, wine looks for variables in what "%2" stands for.)
+# CHECK-NEXT:2 "{{%X%|inner}}"
+# CHECK-NEXT:3 "x={{%X%|inner}} ""y z"""
+# CHECK-NEXT:4 "100{{%?}}"
+# CHECK-NEXT:5 "!OS! a^b"
+# CHECK-NEXT:6 "end\\"
+	./pass '-DN="a b"' 'c:\d e\' '\"'
+# CHECK-NEXT:<-DN="a b"> <c:\d e\> <\">
+	./args "$$(printf 'a\necho INJECT')" 2>&1 | sed 's/.*: //'
+# CHECK-NEXT:an argument of a batch file cannot have a line break
+
+#--- args.cmd
+@set X=inner
+@echo 1 %1
+@echo 2 %2
+@echo 3 %3
+@echo 4 %4
+@echo 5 %5
+@echo 6 %6
+#--- pass.cmd
+@llvm-gmake --applet printf "<%%s> <%%s> <%%s>\n" %*
+#--- batch.bat
+@echo batch %1 %2
+@exit /b 3
+#--- sh.cmd
+#!/bin/sh
+echo sh "$1"
+#--- both
+#!/bin/sh
+echo both sh
+#--- both.cmd
+@echo both cmd
+#--- only.cmd
+@echo only %~1
+#--- a dir/z.bat
+@echo z %1
+
+#--- cmd.mk
+SHELL = cmd.exe
+all: ; @if exist cmd.mk (echo "yes" %OS%) else echo no
+fail: ; @exit 5
+# CMD: "yes" Windows_NT
+# CMD: Error 5
+
+#--- long.mk
+ten = $(foreach i,0 1 2 3 4 5 6 7 8 9,$(1)$(i))
+L := $(foreach a,$(call ten,name),$(foreach b,$(call ten,$(a)),$(foreach c,$(call ten,$(b)),$(call ten,$(c)))))
+# What takes "@file" gets one; for others that would be a wrong argument.
+all: ; echo $(L) | wc -w; llvm-ar --version $(L) | head -n 1; FileCheck $(L)
+# LONG: 10000
+# LONG: LLVM
+# LONG: the command line is too long

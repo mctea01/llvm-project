@@ -1,0 +1,87 @@
+# Lists of who may use a file, extended attributes, and the umask where a
+# directory has a list for new files.  Nothing is checked where the file system
+# has no such lists.
+
+# REQUIRES: system-linux
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: %python check.py llvm-posix-utils
+
+#--- check.py
+import os, struct, subprocess, sys
+
+ME = 0xFFFFFFFF
+ACCESS, DEFAULT = "system.posix_acl_access", "system.posix_acl_default"
+OWNER, USER, GROUP, MASK, OTHER = 1, 2, 4, 16, 32
+
+
+def acl(owner, user, group, mask, other, who=1234):
+    entries = (OWNER, owner, ME), (USER, user, who), (GROUP, group, ME)
+    entries += (MASK, mask, ME), (OTHER, other, ME)
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in entries)
+
+
+def get(path, name):
+    try:
+        return os.getxattr(path, name)
+    except OSError:
+        return None
+
+
+def check(path, mode, access, default=None, user=None):
+    have = os.stat(path).st_mode & 0o7777, get(path, ACCESS), get(path, DEFAULT)
+    have += (get(path, "user.k"),)
+    if have != (mode, access, default, user):
+        sys.exit("%s: %s: %o %s" % (command, path, have[0], have[1:]))
+
+
+def run(*args, **more):
+    global command
+    command = " ".join(args)
+    subprocess.run([sys.argv[1]] + list(args), check=True, **more)
+
+
+os.umask(0o22)
+LIST = acl(6, 6, 4, 6, 4)
+NEW = acl(7, 7, 5, 7, 5, 4321)
+os.mkdir("from")
+open("from/f", "w").close()
+try:
+    os.setxattr("from/f", ACCESS, LIST)
+    os.setxattr("from/f", "user.k", b"v")
+except OSError:
+    sys.exit(0)
+os.setxattr("from", DEFAULT, NEW)
+open("plain", "w").close()
+os.chmod("plain", 0o644)
+
+# Without the list, the group would get what is only its limit.
+run("cp", "from/f", "a1")
+check("a1", 0o644, None)
+run("cp", "-p", "from/f", "a2")
+check("a2", 0o664, LIST)
+run("cp", "-a", "from/f", "a3")
+check("a3", 0o664, LIST, None, b"v")
+run("cp", "--preserve=mode,xattr", "from/f", "a4")
+check("a4", 0o664, LIST, None, b"v")
+run("cp", "-rp", "from", "to")
+check("to", 0o755, None, NEW)
+check("to/f", 0o664, LIST)
+run("install", "-m", "640", "plain", "a2")
+check("a2", 0o640, None)
+run("gzip", "a3")
+check("a3.gz", 0o664, LIST)
+run("sed", "-i", "s/x/y/", "a4")
+check("a4", 0o664, LIST)
+
+# The umask does not count here.
+umask = dict(preexec_fn=lambda: os.umask(0o77))
+run("sh", "-c", "echo > to/g; mkdir to/d; : > to/d/f", **umask)
+check("to/g", 0o664, acl(6, 7, 5, 6, 4, 4321))
+check("to/d", 0o775, NEW, NEW)
+check("to/d/f", 0o664, acl(6, 7, 5, 6, 4, 4321))
+run("cp", "plain", "to/p", **umask)
+check("to/p", 0o644, acl(6, 7, 5, 4, 4, 4321))
+run("install", "plain", "to/p", **umask)
+check("to/p", 0o755, None)
+run("cp", "--no-preserve=mode", "plain", "to/q")
+check("to/q", 0o644, None)

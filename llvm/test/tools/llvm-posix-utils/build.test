@@ -1,0 +1,162 @@
+# When targets are made again, in which order, and by which rule.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+make() { llvm-gmake --no-print-directory "$@"; }
+old() { touch -t 200001010000 "$@"; }
+
+# A stale source at the start of a chain with a missing intermediate file.
+echo 1 > part; make -f chain.mk; echo 2 > part; old prog.o prog.y; make -f chain.mk; make -f chain.mk
+#      CHECK:cat part > prog.y
+# CHECK-NEXT:cp prog.y prog.c
+# CHECK-NEXT:cp prog.c prog.o
+# CHECK-NEXT:rm prog.c
+# CHECK-NEXT:cat part > prog.y
+# CHECK-NEXT:cp prog.y prog.c
+# CHECK-NEXT:cp prog.c prog.o
+# CHECK-NEXT:rm prog.c
+# CHECK-NEXT:llvm-gmake: 'prog.o' is up to date.
+
+# .WAIT, members of archives, output that stays together.
+make -f new.mk -j4 wait
+# CHECK-NEXT:one
+# CHECK-NEXT:two
+make -f new.mk -s lib.a; make -f new.mk -s lib.a; touch -t 203501010000 b.o; make -f new.mk -s lib.a
+# CHECK-NEXT:replace a.o in lib.a
+# CHECK-NEXT:replace b.o in lib.a
+# CHECK-NEXT:replace b.o in lib.a
+make -f new.mk -j2 -O together
+# CHECK-NEXT:y1
+# CHECK-NEXT:y2
+# CHECK-NEXT:x1
+# CHECK-NEXT:x2
+
+# A rule needs its order-only prerequisites too; lines after ":;" are recipes.
+touch t.c t.y; make -f rules.mk
+# CHECK-NEXT:t.o from t.y
+# CHECK-NEXT:hi 1
+
+# -n, -t and -q run the lines that call make, and no others.
+make -f recurse.mk -n; make -f recurse.mk -t; make -f recurse.mk -q call; echo $?
+# CHECK-NEXT:{{.*}}llvm-gmake{{.*}} -f recurse.mk sub
+# CHECK-NEXT:echo sub
+# CHECK-NEXT:echo top
+# CHECK-NEXT:touch sub
+# CHECK-NEXT:touch top
+# CHECK-NEXT:0
+old sub; touch newer; make -f recurse.mk -q call; echo $?
+# CHECK-NEXT:1
+make -f notouch.mk -t; echo $?; ls done
+# CHECK-NEXT:touch missing/out
+# CHECK-NEXT:llvm-gmake: cannot touch 'missing/out': {{.*}}
+# CHECK-NEXT:2
+# CHECK-NEXT:ls: cannot access 'done': {{.*}}
+
+# What is named only after "|" is no intermediate file.
+echo 1 > b.x; make -f only.mk; ls b.y
+# CHECK-NEXT:cp b.x b.y
+# CHECK-NEXT:cp b.y b.z
+# CHECK-NEXT:b.y
+# The directories of -I reach other makes as they are.
+mkdir 'inc dir'; echo 'all: ; @echo found' > 'inc dir/found.mk'; make -I 'inc dir' -f outer.mk
+# CHECK-NEXT:found
+
+# Errors: what runs comes to an end first.
+make -f error.mk -j2; echo $?
+# CHECK-NEXT:error.mk:3: *** enough.  Stop.
+# CHECK-NEXT:llvm-gmake: *** Waiting for unfinished jobs....
+# CHECK-NEXT:slow is done
+# CHECK-NEXT:2
+make -f circle.mk -j2
+# CHECK-NEXT:llvm-gmake: Circular c <- a dependency dropped.
+# CHECK-NEXT:c
+# CHECK-NEXT:b
+# CHECK-NEXT:a
+
+# Options that others only accept.
+make -f order.mk --shuffle=reverse; make -f order.mk --trace a; make -f order.mk --debug=b a | grep Must
+# CHECK-NEXT:b
+# CHECK-NEXT:a
+# CHECK-NEXT:order.mk:2: target 'a' does not exist
+# CHECK-NEXT:echo a
+# CHECK-NEXT:a
+# CHECK-NEXT:{{ *}}Must remake target 'a'.
+make -f order.mk --shuffle=x; make -f order.mk --debug=x; make --nosuch; echo $?
+# CHECK-NEXT:llvm-gmake: *** invalid shuffle mode: 'x'.  Stop.
+# CHECK-NEXT:llvm-gmake: *** unknown debug level specification 'x'.  Stop.
+# CHECK-NEXT:llvm-gmake: unrecognized option '--nosuch'
+# CHECK-NEXT:2
+make -f order.mk -p | grep '^all:'; make -f order.mk -- -x
+# CHECK-NEXT:all: a b
+# CHECK-NEXT:-x
+
+# Many targets, and a chain that is deeper than an ordinary stack.
+awk 'BEGIN { for (i = 0; i < 20000; ++i) { print "c" i ": c" i + 1 "; @:"; print "all: t" i; print "t" i ":; @:" }
+             print "c20000:; @echo bottom" }' > big.mk
+make -f big.mk c0; make -f big.mk -j4 all && echo wide
+# CHECK-NEXT:bottom
+# CHECK-NEXT:wide
+echo end
+# CHECK-NEXT:end
+
+#--- chain.mk
+prog.o:
+%.o: %.c
+	cp $< $@
+%.c: %.y
+	cp $< $@
+prog.y: part
+	cat part > $@
+
+#--- new.mk
+wait: one .WAIT two
+one: ; @sleep 0.2; echo $@
+two: ; @echo $@
+a.o b.o: ; echo 1 > $@
+lib.a: lib.a(a.o b.o)
+# Any archiver will do for the times.
+(%): % ; echo replace $% in $@; llvm-ar rcU $@ $%
+together: x y
+x: ; @echo x1; sleep 0.4; echo x2
+y: ; @sleep 0.1; echo y1; echo y2
+
+#--- rules.mk
+all: t.o hi
+%.o: %.c | nosuch ; @echo $@ from $<
+%.o: %.y ; @echo $@ from $<
+hi:;@X=1; echo hi $$X
+
+#--- recurse.mk
+MAKEFLAGS += --no-print-directory
+top: call ; echo top
+call: ; @$(MAKE) -f recurse.mk sub
+sub: $(wildcard newer) ; echo sub
+
+#--- notouch.mk
+done: missing/out ; echo no
+missing/out: ; echo no
+
+#--- only.mk
+all: b.z
+other: | b.y
+%.z: %.y ; cp $< $@
+%.y: %.x ; cp $< $@
+#--- outer.mk
+all: ; @$(MAKE) -f inner.mk
+#--- inner.mk
+include found.mk
+
+#--- error.mk
+all: slow bad
+slow: ; @sleep 0.3; echo slow is done
+bad: ; $(error enough)
+
+#--- circle.mk
+a: b ; @echo $@
+b: c ; @echo $@
+c: a ; @echo $@
+
+#--- order.mk
+all: a b
+a b -x: ; @echo $@

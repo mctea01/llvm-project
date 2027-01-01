@@ -127,6 +127,7 @@ set(LLVM_TEST_DEPENDS
   llvm-modextract
   llvm-msvc-shim
   llvm-nm
+  llvm-gmake
   llvm-nmake
   llvm-objcopy
   llvm-objdump
@@ -136,6 +137,7 @@ set(LLVM_TEST_DEPENDS
   llvm-offload-wrapper
   llvm-otool
   llvm-pdbutil
+  llvm-posix-utils
   llvm-profdata
   llvm-profgen
   llvm-ranlib

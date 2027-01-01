@@ -1,0 +1,134 @@
+# Background jobs, signals, traps and options of the shell.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+# RUN: not llvm-gmake --applet sh -c '[[ a = a ]]' 2>&1 | FileCheck --check-prefix=PLAIN %s
+# RUN: not llvm-gmake --applet bash -c 'echo a; [[ a = a ]]' 2>&1 | FileCheck --check-prefix=BASH %s
+# RUN: not llvm-gmake --applet sh -Z -c 'echo no' 2>&1 | FileCheck --check-prefix=OPTION %s
+# RUN: llvm-gmake -j4 -f ids.mk | FileCheck --check-prefix=IDS %s
+# RUN: not llvm-gmake -f fail.mk full 2>&1 | FileCheck --check-prefix=FULL %s
+# RUN: not llvm-gmake -f fail.mk pipefail 2>&1 | FileCheck --check-prefix=PIPE %s
+
+# PLAIN: {{\[\[}}: not found
+# BASH-NOT: {{^a}}
+# BASH: the built-in shell has no '{{\[\[}}'; it needs a real bash
+# OPTION-NOT: no
+# OPTION: unsupported option -Z
+
+#--- run.sh
+(exit 3) & a=$!; (sleep 0.1; exit 4) & b=$!
+wait $b; echo $?; wait $a; echo $?; wait 1; echo $?
+#      CHECK:4
+# CHECK-NEXT:3
+# CHECK-NEXT:127
+sleep 60 & kill $!; wait $!; echo $?
+# CHECK-NEXT:143
+(trap 'echo asked; exit 5' TERM; while :; do sleep 0.1; done) & sleep 0.2; kill $!; wait $!; echo $?
+# CHECK-NEXT:asked
+# CHECK-NEXT:5
+trap 'echo usr' USR1; kill -USR1 $$; trap '' TERM; kill $$; trap - USR1 TERM; echo alive
+# CHECK-NEXT:usr
+# CHECK-NEXT:alive
+(trap 'echo out $?' EXIT; exit 6); echo $?; trap 'echo x' NOSUCH; kill -l 9
+# CHECK-NEXT:out 6
+# CHECK-NEXT:6
+# CHECK-NEXT:run.sh: trap: NOSUCH: unsupported signal
+# CHECK-NEXT:KILL
+false | true; echo $?; set -o pipefail; false | true; echo $?; set +o pipefail
+# CHECK-NEXT:0
+# CHECK-NEXT:1
+false; echo "$(echo a)" $?; x=$(exit 3); echo $?; true; x=$(false) y=$?; echo $y; $(exit 4); echo $?
+# CHECK-NEXT:a 1
+# CHECK-NEXT:3
+# CHECK-NEXT:0
+# CHECK-NEXT:4
+# What "export" and the like assign is one field.
+v='a b=*'; export O=$v; readonly R=$v; f() { local L=$v; echo "$L"; }; echo "$O|$R|$(f)"; command export O=$(echo c d); echo "$O"
+# CHECK-NEXT:a b=*|a b=*|a b=*
+# CHECK-NEXT:c d
+(set -e; ! { false; echo goes on; } | cat; echo end)
+# CHECK-NEXT:goes on
+# CHECK-NEXT:end
+# What is read only stays as it is, whatever assigns to it.
+readonly K=old
+try() { (eval "$1; echo goes on") 2> /dev/null; echo "$?"; }
+try 'export K=new'; try 'readonly K=new'; try 'K=new true'; try 'for K in new; do :; done'; try 'echo $((K=5))'
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+command export K=new; echo "$? $K"; echo new | { read K; echo "$? $K"; }
+# CHECK-NEXT:run.sh: K: is read only
+# CHECK-NEXT:2 old
+# CHECK-NEXT:run.sh: K: is read only
+# CHECK-NEXT:2 old
+# For another program the variable is not read only.
+env K=new sh -c 'echo "$K"'
+# CHECK-NEXT:new
+# The traps of a shell end with "exec", unless it fails.
+(trap 'echo trap' EXIT; exec sh -c 'echo program; exit 3'); echo $?
+# CHECK-NEXT:program
+# CHECK-NEXT:3
+(trap 'echo trap' EXIT; exec ./nothing); echo $?
+# CHECK-NEXT:run.sh: ./nothing: not found
+# CHECK-NEXT:trap
+# CHECK-NEXT:127
+(X=1 exec sh -c 'echo "<$X>"')
+# CHECK-NEXT:<1>
+getopts :a: o -a; echo "$o $OPTARG"; OPTIND=1; getopts b o -b; echo "$o <$OPTARG>"
+# CHECK-NEXT:: a
+# CHECK-NEXT:b <>
+# After an expansion that fails, nothing is run.
+try 'guard=${NONE:?} echo ran'; try 'guard=${NONE:?} sh -c "echo ran"'; try 'echo a > ${NONE:?}'
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+try 'case ${NONE:?} in *) echo ran;; esac'; try 'case a in ${NONE:?}) ;; a) echo ran;; esac'
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+try 'for i in ${NONE:?} $(echo ran >&3); do :; done' 3>&1; try 'set -u; echo ${NONE%x}'; try 'set -u; echo ${#NONE}'
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+# CHECK-NEXT:2
+set -C; echo 1 > c; echo 2 > c; echo 3 >| c; cat c; set +C
+# CHECK-NEXT:run.sh: cannot create c: File exists
+# CHECK-NEXT:3
+alias greet='echo hello'
+greet you; unalias greet
+greet || echo gone
+# CHECK-NEXT:hello you
+# CHECK-NEXT:run.sh: greet: not found
+# CHECK-NEXT:gone
+cat <<X; echo "${u:-it's}" "${u:-"a  b"}"
+${u:-it's} "$((1 + 2))"
+X
+# CHECK-NEXT:it's "3"
+# CHECK-NEXT:it's a  b
+x=x; (echo $((x))); echo $((-9223372036854775807 - 1)) $(( (-9223372036854775807 - 1) / -1 ))
+# CHECK-NEXT:run.sh: arithmetic expression: {{.*}}
+# CHECK-NEXT:-9223372036854775808 -9223372036854775808
+while :; do echo y; done | head -n 1
+# CHECK-NEXT:y
+read a b <<X
+1 2 3
+X
+echo $b; read -k a; echo $?
+# CHECK-NEXT:2 3
+# CHECK-NEXT:run.sh: read: unsupported option -k
+# CHECK-NEXT:2
+exit 0
+What follows is not looked at: ' ( <<
+
+#--- ids.mk
+# $$ is another one in each recipe.
+all: a b c d ; @sort -u a b c d | wc -l
+a b c d: ; @echo $$$$ > $@; sleep 0.1
+# IDS: 4
+
+#--- fail.mk
+full: ; @echo text >&9
+# FULL: 9: bad file descriptor
+pipefail: SHELL = /bin/bash
+pipefail: .SHELLFLAGS = -o pipefail -c
+pipefail: ; @false | true
+# PIPE: Error 1

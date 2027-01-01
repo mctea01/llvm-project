@@ -1,0 +1,78 @@
+# Permissions and links, which Windows does not have.
+# UNSUPPORTED: system-windows
+# RUN: split-file %s %t && cd %t
+# RUN: uname -snrm > uname.txt
+# RUN: llvm-gmake --applet uname -snrm | diff uname.txt -
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- run.sh
+cd "$(mktemp -d ./run.XXXXXX)" || exit 1
+mode() { for f; do ls -ld "$f" | cut -c1-10; done; }
+mode . "$(mktemp ./f.XXXXXX)"
+#      CHECK: drwx------
+# CHECK-NEXT: -rw-------
+# The mask is that of one shell, for its utilities and its programs.
+umask 077; echo secret > private; mkdir dir; cp private copy
+(umask 022; echo a > open; umask 000; mkdir -p p/q)
+mode private dir copy open p/q; umask
+# CHECK-NEXT: -rw-------
+# CHECK-NEXT: drwx------
+# CHECK-NEXT: -rw-------
+# CHECK-NEXT: -rw-r--r--
+# CHECK-NEXT: drwxrwxrwx
+# CHECK-NEXT: 0077
+
+# No member of an archive is written through a link of that archive which
+# leads out of the directory.
+mkdir a b b/link out escape; ln -s ../escape a/link; echo bad > b/link/f
+(cd a && tar cf - link 2> /dev/null | head -c 512; cd ../b && tar cf - link/f) > evil.tar
+(cd out && tar xf ../evil.tar) || echo refused; ls escape; ls out
+# CHECK-NEXT: tar: link/f: Cannot open: Not a directory
+# CHECK-NEXT: refused
+# CHECK-NEXT: link
+# Other links work as before.
+mkdir -p c/lib64 c/sub d; echo x > c/lib64/x
+ln -s lib64 c/lib; ln -s ../lib64/x c/sub/up
+(cd c && tar cf - .) | (cd d && tar xf -) && cat d/lib/x d/sub/up
+# CHECK-NEXT: x
+# CHECK-NEXT: x
+# A directory whose place a link takes: what it leads to keeps its mode.
+mkdir f1 f2 f1/d to in; chmod 777 f1/d; chmod 700 to; ln -s "$PWD/to" f2/d
+(cd f1 && tar cf - d 2> /dev/null | head -c 512) > swap.tar; (cd f2 && tar cf - d) >> swap.tar
+(cd in && tar xf ../swap.tar); mode to
+# CHECK-NEXT: drwx------
+# Programs do not get the signals that the shell ignores.
+(trap '' TERM; /bin/sh -c 'kill -TERM $$; echo survived'); /bin/sh -c 'kill -TERM $$; echo no'; echo $?
+# CHECK-NEXT: survived
+# CHECK-NEXT: 143
+# What install puts somewhere can be reached whatever the mask is.
+umask 077; install -d i1/i2 i1/i2/i3 -m 700; echo x > ix; install -D -m 644 ix i4/ix; mode i1 i1/i2 i4 i4/ix
+# CHECK-NEXT: drwxr-xr-x
+# CHECK-NEXT: drwx------
+# CHECK-NEXT: drwxr-xr-x
+# CHECK-NEXT: -rw-r--r--
+# Other names of a file: cp -a leaves them alone, and gzip the file.
+umask 022; echo a > n1; echo b > n2; ln n2 n3; cp -a n1 n2; cat n2 n3; ln n3 n4; gzip n3 2> /dev/null || ls n3
+# CHECK-NEXT: a
+# CHECK-NEXT: b
+# CHECK-NEXT: n3
+mkdir -p way/there; ln -s way link; mv link/ x 2> /dev/null || echo stays; ln -s nofile broken; ls -L broken 2> /dev/null || echo broken
+# CHECK-NEXT: stays
+# CHECK-NEXT: broken
+touch bits; chmod 4755 bits; test -u bits && ! test -g bits && test -O bits && echo bits
+# CHECK-NEXT: bits
+# CDPATH is for names; limits are those of one shell and its programs.
+(CDPATH=way; cd there > /dev/null && basename "$PWD"; cd ../..; cd ./there 2> /dev/null || echo no)
+(ulimit -n 50; ulimit -n; /bin/sh -c 'ulimit -n'); test "$(ulimit -n)" != 50 && echo more
+# CHECK-NEXT: there
+# CHECK-NEXT: no
+# CHECK-NEXT: 50
+# CHECK-NEXT: 50
+# CHECK-NEXT: more
+# Descriptors that the program came with, and those it came without.
+self=$(command -v llvm-gmake)
+/bin/sh -c '"$0" --applet cat /dev/fd/5; "$0" --applet sh -c "echo 6 >&6; exec 6>&-; /bin/sh -c \"echo no >&6\" 2> /dev/null"' "$self" 5< bits 6>&1; echo $?
+printf 'all: ; @cat; echo done\n' > in.mk; /bin/sh -c '"$0" -f in.mk <&- 2>&-' "$self"
+# CHECK-NEXT: 6
+# CHECK-NEXT: {{[1-9].*}}
+# CHECK-NEXT: done

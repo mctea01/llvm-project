@@ -1,0 +1,42 @@
+# File names on Windows: one file in every case, full-width letters are others.
+# REQUIRES: system-windows
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake | FileCheck --match-full-lines %s
+
+#--- GNUmakefile
+all: Main.o 全形Ａ.o install list case
+# One target, spelled as first mentioned; its rule is found under any case, and $^ names it once.
+Main.o: MAIN.c
+	@echo $< to $@; touch $@
+main.c:
+	@echo make $@; touch $@
+list: main.O MAIN.o
+	@echo $^
+# CHECK:      make MAIN.c
+# CHECK-NEXT: MAIN.c to Main.o
+# Full-width letters have a case too, but A is not one of them.
+全形Ａ.o: 全形ａ.c 全形A.c
+	@echo $^
+全形Ａ.c:
+	@echo wide
+全形A.c:
+	@echo ascii
+# CHECK-NEXT: wide
+# CHECK-NEXT: ascii
+# CHECK-NEXT: 全形ａ.c 全形A.c
+# Names without an extension stay apart.
+.PHONY: install
+install: INSTALL
+	@echo $@ $<
+INSTALL:
+	@echo text
+# CHECK-NEXT: text
+# CHECK-NEXT: install INSTALL
+# CHECK-NEXT: Main.o
+case:
+	@touch a.txt; cp a.txt A.txt 2> /dev/null || echo same; mv a.txt A.txt; ls ?.txt
+	@mkdir -p Dir; mv Dir dIR; ls -d ?IR; test -f A.TXT && echo found
+# CHECK-NEXT: same
+# CHECK-NEXT: A.txt
+# CHECK-NEXT: dIR
+# CHECK-NEXT: found

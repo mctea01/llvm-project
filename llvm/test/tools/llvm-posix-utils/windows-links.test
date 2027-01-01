@@ -1,0 +1,112 @@
+# Symbolic links on Windows: real ones where this user may make them, as an
+# administrator or in Developer Mode, and copies elsewhere.  What a link leads
+# to stays when the link goes.  The script says which of both it met, and is
+# also for a run by hand: llvm-posix-utils sh links.sh
+
+# REQUIRES: system-windows
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-posix-utils sh links.sh > out 2>&1 || (cat out && false)
+# RUN: FileCheck --input-file=out %s
+
+# CHECK-NOT: FAIL
+#     CHECK: {{^}}links: {{real|copies}}
+# CHECK-NOT: FAIL
+#     CHECK: {{^}}done
+
+#--- links.sh
+bad=0
+# is NAME COMMAND... : the command succeeds; same NAME TEXT COMMAND... : it
+# prints TEXT, in which lines are separated by "|".
+is() { n=$1; shift; "$@" > is.out 2>&1 || { bad=1; echo "FAIL $n: $(cat is.out)"; }; }
+no() { n=$1; shift; ! "$@" > is.out 2>&1 || { bad=1; echo "FAIL $n: $(cat is.out)"; }; }
+same() {
+  n=$1 want=$2; shift 2
+  got=$("$@" 2>&1 | tr -d '\r' | tr '\n' '|'); got=${got%"|"}
+  [ "$got" = "$want" ] || { bad=1; echo "FAIL $n: want <$want> got <$got>"; }
+}
+here=$(pwd); drive=${here%%:*}
+case $here in [A-Za-z]:/*) slash=/$drive/${here#?:/};; *) slash=$here;; esac
+rm -rf w; mkdir w; cd w || exit 1
+mkdir -p d/sub; echo one > d/f; echo two > f; echo sub > d/sub/s
+ln -s f probe
+if [ -L probe ]; then real=1; echo "links: real"; else real=0; echo "links: copies"; fi
+
+# What works in both cases.
+ln -s d/f lf; same read one cat lf
+ln -s d ld; same through one cat ld/f; same deep sub cat ld/sub/s
+ln -s "$here/w/f" abs; same absolute two cat abs
+ln -s "$slash/w/f" abs2; same slashes two cat abs2
+ln -s ../f d/up; same relative two cat d/up
+mkdir "目錄 一"; echo 中文 > "目錄 一/檔 案"
+ln -s "目錄 一/檔 案" 連結; same unicode 中文 cat 連結
+ln -s "目錄 一" 連目錄; same unicode-dir 中文 cat "連目錄/檔 案"
+no exists ln -s d/f lf
+ln -sf f lf; same force two cat lf
+no exists-dir ln -s f f
+ln -sr d/f d/sub/r; same r one cat d/sub/r
+ln -srf f d/sub/r; same rf two cat d/sub/r
+ln f hard; no hard [ -L hard ]; same hard two cat hard
+cp -s f cs; same cp-s two cat cs
+cp -P lf cP; same cp-P two cat cP
+cp -L lf cL; no cp-L [ -L cL ]
+cp -a d da; same cp-a "one|sub" cat da/f da/sub/s
+tar cf t.tar lf f ld d; mkdir x; tar xf t.tar -C x
+same tar "two|one|sub" cat x/lf x/ld/f x/ld/sub/s
+rm -rf ld; same rm-rf "one|sub" cat d/f d/sub/s
+rm lf; same rm two cat f
+rm -rf x/ld x/lf; same rm-tar one cat x/d/f
+mkdir tree; ln -s ../d tree/l; ln -s ../f tree/g; rm -rf tree
+same rm-tree "one|two" cat d/f f
+
+if [ $real = 1 ]; then
+  ln -s d/f lf; ln -s d ld
+  is L [ -L lf ]; is h-dir [ -h ld ]; is d [ -d ld ]; is f [ -f lf ]
+  same readlink d/f readlink lf; same readlink-dir d readlink ld
+  same readlink-f "$here/w/d/f" readlink -f lf
+  same readlink-up ../f readlink d/up; same readlink-r ../../f readlink d/sub/r
+  same readlink-abs "$here/w/f" readlink abs2
+  same readlink-unicode "目錄 一/檔 案" readlink 連結
+  case "$(ls -l lf)" in l*"lf -> d/f") ;; *) bad=1; echo "FAIL ls: $(ls -l lf)";; esac
+  case "$(ls -ld ld)" in l*"ld -> d") ;; *) bad=1; echo "FAIL ls: $(ls -ld ld)";; esac
+  same find "./ld|./lf" sh -c 'find . -name "l[fd]" -type l | sort'
+  same find-lname ./ld find . -lname d
+  same find-L "one" find -L ld -name f -exec cat {} \;
+  # One that leads nowhere, and then does.
+  ln -s later dl; is L-dangling [ -L dl ]; no e-dangling [ -e dl ]
+  echo now > later; same later now cat dl
+  ln -s gone gl; no cat-gone cat gl; rm gl; no rm-gone [ -L gl ]
+  ln -s nodir/ nd; mkdir nodir; echo in > nodir/i; same dir-later in cat nd/i
+  # Copies that stay links, also to what is copied later.
+  mkdir t; ln -s z t/a; mkdir t/z; echo z > t/z/f
+  cp -a t t2; is a-link [ -L t2/a ]; same a-through z cat t2/a/f
+  cp -a t/a t2/b; same a-target z readlink t2/b
+  tar cf t.tar t; mkdir x2; tar xf t.tar -C x2; is tar-link [ -L x2/t/a ]
+  same tar-through z cat x2/t/a/f
+  cp -P lf p2; is P-link [ -L p2 ]; cp -s f s2; is s-link [ -L s2 ]
+  cp -L ld/f r2; no L-copy [ -L r2 ]
+  # To move or to replace a link leaves alone what it leads to.
+  mv lf lg; same mv d/f readlink lg; mv ld lh; same mv-dir d readlink lh
+  ln -sfn f lh; same sfn f readlink lh; ln -sfn d lh; same sfn-dir d readlink lh
+  echo new > n; mv -T n lh; no mv-over [ -L lh ]; same mv-over new cat lh
+  ln -s d lh2; mv lh2 later; same mv-over-file d readlink later
+  rmdir lg 2> is.out; ln -s d lk; no rmdir-link rmdir lk/; rm lk; is keeps [ -f d/f ]
+    echo w > lg; same write w cat d/f; is write-link [ -L lg ]; echo one > d/f
+  sed -i s/two/2/ f; same sed 2 cat abs
+  # make follows a link, and with -L looks at the link as well.
+  echo src > s; ln -s s sl; touch -d 2001-01-01 s; touch -d 2002-02-02 o
+  printf 'o: sl ; @echo made\n' > Makefile
+  same make "make: 'o' is up to date." make o
+  same make-L made make -s -L o
+  # A link comes before "..".
+  ln -s d/sub up; same up "$here/w/d/f" realpath up/../f; same cd d sh -c 'cd -P up/..; basename "$PWD"'
+  printf 'all: ; @echo $(realpath up/../f)\n' > Makefile; same realpath "$here/w/d/f" make -s
+  # Loops end.
+  mkdir loop; ln -s . loop/me; no loop-find find -L loop -name none
+  is loop-rm rm -rf loop; no loop-gone [ -e loop ]
+  ln -s self self; no self cat self; rm self
+else
+  no none ln -s missing m; grep -q "Developer Mode" is.out || { bad=1; echo "FAIL hint: $(cat is.out)"; }
+  no m [ -e m ]
+fi
+cd ..; rm -rf w; no clean [ -e w ]
+echo done; exit $bad

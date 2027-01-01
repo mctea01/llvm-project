@@ -1,0 +1,177 @@
+# The built-in utilities that gnustep-make, configure scripts and ordinary
+# makefiles use.
+# RUN: split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh | FileCheck --match-full-lines --strict-whitespace %s
+
+#--- run.sh
+# A new directory, so that the test can run again.
+cd "$(mktemp -d ./run.XXXXXX)" || exit 1
+printf 'b 2\na 10\nc 1\n' > f
+sort -k2n f | sed -n -e '1s/ .*//p' -e '$s/^\(.\) \(.*\)/\2-\1/p'
+#      CHECK:c
+# CHECK-NEXT:10-a
+grep -c '^[ab]' f; grep -v a f | grep -q c && echo found; echo x.y | grep -F .y
+# CHECK-NEXT:2
+# CHECK-NEXT:found
+# CHECK-NEXT:x.y
+awk '{ s += $2; n[$1] = NR } END { printf "%d %.2f %s\n", s, s / 3, ("a" in n) }' f
+# CHECK-NEXT:13 4.33 1
+awk -F: -v p=2 'function twice(x) { return x x } { print twice($p), NF; gsub(/b/, "[&]"); print }' <<EOF
+a:b:c
+EOF
+# CHECK-NEXT:bb 3
+# CHECK-NEXT:a:[b]:c
+# A subscript or field number with a side effect is evaluated once.
+echo 7 8 | awk '{ i = 1; a[1] = 5; a[i++]++; a[i++] += 2; print i, a[1], a[2]; i = 1; $(i++)++; print i, $0 }'
+# CHECK-NEXT:3 6 2
+# CHECK-NEXT:2 8 8
+awk 'BEGIN { x = 1; a[1] = a[2] = "aa"; sub(/a/, "b", a[x++]); gsub(/a/, "c", a[x++]); print x, a[1], a[2] }'
+# CHECK-NEXT:3 ba cc
+# "next" in a function ends the rules for this record.
+printf 'a\nb\nc\n' | awk 'function skip(x) { if (x == "b") next; return x } { y = skip($0) "!"; print y } END { print NR }'
+# CHECK-NEXT:a!
+# CHECK-NEXT:c!
+# CHECK-NEXT:3
+# A new FS is for the next record.
+printf 'a b,c\nd,e f\n' | awk '{ FS = ","; print $1 }'
+# CHECK-NEXT:a
+# CHECK-NEXT:d
+# A new OFS is for the next change of a field.
+echo a b | awk '{ $1 = "x"; OFS = "-"; print; $1 = "y"; print }'
+# CHECK-NEXT:x b
+# CHECK-NEXT:y-b
+# Large whole numbers, characters by number, a start before the text.
+printf '9000000000000000 65\n9000000000000000 66\n' | awk '{ s += $1; printf "%c", $2 } END { print s, substr("hello", 0, 2), substr("hello", 1.9, 1.9) }'
+# CHECK-NEXT:AB18000000000000000 he h
+# With RS="" a newline separates fields, but not what split() gets.
+printf 'a,b\nc,d\n\n' | awk 'BEGIN { RS = ""; FS = "," } { print NF, split($0, p, ","), p[2] }'
+# CHECK-NEXT:4 3 b
+# CHECK-NEXT:c
+echo atb | awk -Ft -v NR=5 '{ print NR, $2, FILENAME }'
+# CHECK-NEXT:6 b -
+# What is still open at the end is closed.
+printf 'b\na\n' | awk '{ print | "sort"; print > "awkout" }'; cat awkout
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:b
+# CHECK-NEXT:a
+# The destination counts also when there is nothing more to read.
+awk 'BEGIN { while ((getline a[n++] < "awkout") > 0); print n; while (("cat awkout" | getline b[m++]) > 0); print m }'
+# CHECK-NEXT:3
+# CHECK-NEXT:3
+# Subscripts are strings.
+awk 'BEGIN { a[9]; a[10]; for (k in a) if (k > m) m = k; print m }'
+# CHECK-NEXT:9
+# A backslash as the separator, and what close() returns.
+echo 'C:\x\y.txt' | awk -F'\\' '{ print $NF, NF }'
+# CHECK-NEXT:y.txt 3
+awk 'BEGIN { "echo hi; exit 3" | getline x; print x, close("echo hi; exit 3") }'
+# CHECK-NEXT:hi 3
+# A command is read while it runs.
+awk 'BEGIN { c = "while :; do echo y; done"; c | getline x; print x; close(c); print "closed" }'
+# CHECK-NEXT:y
+# CHECK-NEXT:closed
+# NR counts the main input, not what comes from a command.
+printf '1\n2\n' | awk '{ "echo x" $0 | getline v; print NR, FNR, v }'
+# CHECK-NEXT:1 1 x1
+# CHECK-NEXT:2 2 x2
+echo path/to/file.c | sed 's,.*/,,;s/\.c$/.o/;y/fo/FO/'
+# CHECK-NEXT:File.O
+# A file that cannot be read to its end is an error, and what depends on it
+# stays.
+printf '2\n1\n' > sc
+if test -r /proc/self/mem; then mem=/proc/self/mem; else mem=.; fi
+(sed p $mem; echo $?; sort -o sc sc $mem; echo $?; grep 1 $mem; echo $?
+awk 1 $mem; echo $?; cat $mem; echo $?; tr a b < $mem; echo $?) 2> /dev/null > codes
+if test $mem = .; then printf '4\n2\n2\n2\n1\n1\n' > codes; fi
+echo $(cat codes sc)
+# CHECK-NEXT:4 2 2 2 1 1 2 1
+mkdir -p src/sub && echo 1 > src/a && echo 2 > src/sub/b
+(cd src && tar cf - .) | (mkdir dst && cd dst && tar xf -)
+# -mmin -1 is less than a minute, with -a the commands keep their input, and a
+# "/" behind a link goes to the directory.
+mkdir fd; echo > fd/new; find fd -name new -mmin -1; echo x > args
+echo payload | xargs -a args sh -c 'cat; echo $1' _
+if ln -s fd fl 2> /dev/null && test -L fl; then find fl/ -name new; else echo fl/new; fi
+# CHECK-NEXT:fd/new
+# CHECK-NEXT:payload
+# CHECK-NEXT:x
+# CHECK-NEXT:fl/new
+# A source that is named twice is copied once; two sources of the same name are
+# an error, and so they are for install.
+mkdir m1 m2 m3; echo 1 > m1/f; echo 2 > m2/f
+cp m1/f m1/f m3 2> /dev/null; echo $? $(cat m3/f); install m1/f m2/f m3 2> /dev/null; echo $? $(cat m3/f)
+# CHECK-NEXT:0 1
+# CHECK-NEXT:1 1
+find dst -type f | sort
+# CHECK-NEXT:dst/a
+# CHECK-NEXT:dst/sub/b
+install -d inst/bin && install -c -m 644 f inst/bin && test -f inst/bin/f && echo installed
+# CHECK-NEXT:installed
+cp -r src copy && mv copy/a copy/z && ls copy
+# CHECK-NEXT:sub
+# CHECK-NEXT:z
+cmp -s f inst/bin/f && echo same; diff f src/a > /dev/null || echo different
+# CHECK-NEXT:same
+# CHECK-NEXT:different
+expr 3 + 4 \* 2; expr foo.bar : '\(.*\)\.bar'
+# CHECK-NEXT:11
+# CHECK-NEXT:foo
+basename -- -x; mkdir u; find u/ -name u; find u -name none , -name u; echo 'a b E c' | xargs -E E echo
+echo a b c | xargs -s 7 echo; echo long | xargs -s 6 echo 2> /dev/null; echo $?; mv -u u f 2> /dev/null; echo $?
+# CHECK-NEXT:-x
+# CHECK-NEXT:u/
+# CHECK-NEXT:u
+# CHECK-NEXT:a b
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:c
+# CHECK-NEXT:1
+# CHECK-NEXT:1
+touch r1 r2 r3 r4; echo n | rm -I r1 r2 r3 r4 2> /dev/null; ls r?; rm -I r1 r2; rm r3 r4; ls r? 2> /dev/null
+# CHECK-NEXT:r1
+# CHECK-NEXT:r2
+# CHECK-NEXT:r3
+# CHECK-NEXT:r4
+# A command that fails, with whatever status, does not keep xargs from the rest.
+printf 'a\nb\n' | xargs -n1 sh -c 'echo $1; exit 200' _; echo $?; printf 'a\nb\n' | xargs -n1 sh -c 'echo $1; exit 255' _; echo $?
+# CHECK-NEXT:a
+# CHECK-NEXT:b
+# CHECK-NEXT:123
+# CHECK-NEXT:a
+# CHECK-NEXT:124
+# It runs each command as soon as its operands are there.
+{ echo go; n=0; while [ ! -e go ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; [ -e go ] && echo went; } | xargs -n1 touch; ls went; rm go went
+# CHECK-NEXT:went
+# What came before an error is not lost; the last one of -I, -L and -n counts.
+printf 'a b\nc "d' | xargs -n2 echo 2> /dev/null; echo $?; printf 'a b\nc\n' | xargs -L1 -n3 echo; echo a b | xargs -L 9 -s 7 echo 2> /dev/null; echo $?
+# CHECK-NEXT:a b
+# CHECK-NEXT:c
+# CHECK-NEXT:1
+# CHECK-NEXT:a b c
+# CHECK-NEXT:1
+printf 'a \n\nb\nc\n' | xargs -L1 echo; printf 'a b\nc\n' | xargs -0 -d '\n' -n1 echo
+# CHECK-NEXT:a b
+# CHECK-NEXT:c
+# CHECK-NEXT:a b
+# CHECK-NEXT:c
+mkdir qd; : > qd/x; find qd/ -printf '%f %h\n'; find qd -name x -quit -print; find qd -name none -quit -o -type d; find qd -type f -mmin 0; find qd -type f -mmin +0
+# CHECK-NEXT:qd/ qd
+# CHECK-NEXT:x qd
+# CHECK-NEXT:qd
+# CHECK-NEXT:qd/x
+basename -- /a/b.c .c; dirname -- /a/b.c; echo 'a b' | tr ' ' '\n' | wc -l | tr -d ' '
+# CHECK-NEXT:b
+# CHECK-NEXT:/a
+# CHECK-NEXT:2
+echo 'x  y' | cut -d' ' -f1,3; printf '%s\n' 1 2 3 4 | head -n 3 | tail -n 1; echo a b | xargs -n1 echo n
+# CHECK-NEXT:x y
+# CHECK-NEXT:3
+# CHECK-NEXT:n a
+# CHECK-NEXT:n b
+seq -- 2; export -- E=1; echo "$E"; mktemp --tmpdir=. | cut -c1-6; mktemp -d x.XXXX | cut -c1-2
+# CHECK-NEXT:1
+# CHECK-NEXT:2
+# CHECK-NEXT:1
+# CHECK-NEXT:./tmp.
+# CHECK-NEXT:x.

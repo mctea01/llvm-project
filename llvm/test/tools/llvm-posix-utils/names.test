@@ -1,0 +1,59 @@
+# Which tool the program is under which name.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llvm-gmake --applet sh run.sh 2>&1 | FileCheck --match-full-lines %s
+
+#--- Makefile
+all: ; @echo made; $(MAKE) -s -f sub.mk
+#--- sub.mk
+all: ; @echo sub $(MAKELEVEL)
+#--- run.sh
+# By itself it is no tool, and above all not make.
+for a in "" -s -j2 "-f Makefile" all; do llvm-posix-utils $a > out 2>&1; echo $? $(grep -c made out); done
+#      CHECK:2 0
+# CHECK-NEXT:2 0
+# CHECK-NEXT:2 0
+# CHECK-NEXT:2 0
+# CHECK-NEXT:127 0
+llvm-posix-utils all; llvm-posix-utils -s 2>&1 | head -n 1; llvm-posix-utils --help | tail -n 2 | cut -c1-16
+# CHECK-NEXT:llvm-posix-utils: there is no tool 'all'
+# CHECK-NEXT:llvm-posix-utils: the first argument has to be a tool, not '-s'
+# CHECK-EMPTY:
+# CHECK-NEXT:TOOLS: make awk{{.*}}
+echo abc | llvm-posix-utils sed s/b/x/; llvm-posix-utils sh -c 'echo $1' _ y; llvm-posix-utils expr 1 = 2; echo $?
+# CHECK-NEXT:axc
+# CHECK-NEXT:y
+# CHECK-NEXT:0
+# CHECK-NEXT:1
+# As make it runs itself again as make, also through a shell that isn't built in.
+for m in llvm-gmake "llvm-posix-utils make" "llvm-posix-utils gmake" "llvm-posix-utils --applet make" "llvm-gmake --applet make"; do $m; done
+# CHECK-NEXT:made
+# CHECK-NEXT:sub 1
+# CHECK-NEXT:made
+# CHECK-NEXT:sub 1
+# CHECK-NEXT:made
+# CHECK-NEXT:sub 1
+# CHECK-NEXT:made
+# CHECK-NEXT:sub 1
+# CHECK-NEXT:made
+# CHECK-NEXT:sub 1
+mkdir bin; cp "$(command -v llvm-posix-utils)" bin/llvm-posix-utils; cp bin/llvm-posix-utils bin/other; cp bin/llvm-posix-utils bin/expr
+printf 'all: ; @echo $(MAKE)\n' > name.mk
+bin/llvm-posix-utils make -s -f name.mk | sed 's,.*bin/,,;s,[.]exe,,'; bin/other -s -f name.mk | sed 's,.*bin/,,;s,[.]exe,,'; bin/expr 1 + 2
+# CHECK-NEXT:llvm-posix-utils make
+# CHECK-NEXT:other
+# CHECK-NEXT:3
+bin/llvm-posix-utils make | cat
+# CHECK-NEXT:made
+# CHECK-NEXT:sub 1
+# Messages have the name that was used.
+llvm-gmake --nosuch 2>&1 | head -n 1; llvm-posix-utils make --nosuch 2>&1 | head -n 1; bin/other --nosuch 2>&1 | head -n 1
+# CHECK-NEXT:llvm-gmake: unrecognized option '--nosuch'
+# CHECK-NEXT:make: unrecognized option '--nosuch'
+# CHECK-NEXT:other: unrecognized option '--nosuch'
+llvm-gmake -f none.mk; llvm-posix-utils make -f none.mk; llvm-gmake --help | sed -n 3p; llvm-posix-utils make --help | sed -n 3p
+# CHECK-NEXT:llvm-gmake: none.mk: {{N|n}}o such file or directory
+# CHECK-NEXT:llvm-gmake: *** {{.*}}
+# CHECK-NEXT:make: none.mk: {{N|n}}o such file or directory
+# CHECK-NEXT:make: *** {{.*}}
+# CHECK-NEXT:USAGE: llvm-gmake [options]{{.*}}
+# CHECK-NEXT:USAGE: make [options]{{.*}}
