@@ -375,6 +375,7 @@ static int compareVersions(StringRef A, StringRef B) {
 }
 
 static int compareSizes(StringRef A, StringRef B) {
+  // As GNU: of the small letters only k, so that 1e3 has no unit.
   auto Unit = [](StringRef V) {
     V = V.ltrim(" \t\n");
     bool Neg = V.consume_front("-");
@@ -382,10 +383,11 @@ static int compareSizes(StringRef A, StringRef B) {
                    return isDigit(C) || C == '.';
                  }).find_first_not_of("0.") == StringRef::npos;
     V = V.drop_while([](char C) { return isDigit(C) || C == '.'; });
-    int U =
-        V.empty() || Zero
-            ? 0
-            : static_cast<int>(StringRef("KMGTPEZYRQ").find(toUpper(V[0]))) + 1;
+    int U = V.empty() || Zero
+                ? 0
+                : static_cast<int>(
+                      StringRef("KMGTPEZYRQ").find(V[0] == 'k' ? 'K' : V[0])) +
+                      1;
     return Neg ? -U : U;
   };
   int X = Unit(A), Y = Unit(B);
@@ -764,7 +766,7 @@ static int doUniq(ShellState &S, const Strings &Args) {
       To ? std::make_unique<Writer>(To) : std::make_unique<Writer>(S);
   char Delim = O.has('z') ? '\0' : '\n';
   LineReader R(In, W.get(), Delim);
-  std::string Prev;
+  std::string Prev, Before; // the first line of a group, and the last so far
   size_t N = 0;
   auto Show = [&] {
     if (!N || O.has('D') || (O.has('d') && N < 2) || (O.has('u') && N > 1))
@@ -778,8 +780,12 @@ static int doUniq(ShellState &S, const Strings &Args) {
   while (W->ok() && R.next(L)) {
     if (N && (O.has('i') ? Part(L).equals_insensitive(Part(Prev))
                          : Part(L) == Part(Prev))) {
-      if (O.has('D')) {
-        if (N == 1 && !O.has('u'))
+      if (O.has('D') && O.has('u')) {
+        // As GNU: all but the last one.
+        W->put((N == 1 ? Prev : Before) + Delim);
+        Before = L.str();
+      } else if (O.has('D')) {
+        if (N == 1)
           W->put(Prev + Delim);
         W->put(L);
         W->put(Delim);

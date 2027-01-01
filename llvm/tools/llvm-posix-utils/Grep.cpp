@@ -52,7 +52,7 @@ private:
     return any_of(Ps, [&](auto &P) { return P->match(L); });
   }
   void prefix(StringRef F, size_t N, uint64_t At, char Sep);
-  void parts(StringRef F, StringRef L, size_t N, uint64_t At);
+  void parts(StringRef F, StringRef L, size_t N, uint64_t At, char Sep);
   /// False once nothing more is wanted.
   bool file(const std::string &F, FileRef In);
 };
@@ -169,7 +169,7 @@ void Grep::prefix(StringRef F, size_t N, uint64_t At, char Sep) {
 }
 
 /// -o: what matched, one part to a line.
-void Grep::parts(StringRef F, StringRef L, size_t N, uint64_t At) {
+void Grep::parts(StringRef F, StringRef L, size_t N, uint64_t At, char Sep) {
   size_t Pos = 0;
   while (Pos <= L.size()) {
     StringRef Best;
@@ -193,7 +193,7 @@ void Grep::parts(StringRef F, StringRef L, size_t N, uint64_t At) {
     }
     if (Best.empty())
       return;
-    prefix(F, N, At + (Best.data() - L.data()), ':');
+    prefix(F, N, At + (Best.data() - L.data()), Sep);
     W.put(Best);
     W.put('\n');
     Pos = Best.end() - L.begin();
@@ -219,9 +219,15 @@ bool Grep::file(const std::string &F, FileRef In) {
     if ((Before || After || O.has('A') || O.has('B') || O.has('C')) &&
         Printed && (!Last || Num != Last + 1))
       W.put("--\n");
-    prefix(Name, Num, At, Sep);
-    W.put(T);
-    W.put(Delim);
+    if (O.has('o')) {
+      // Around the lines that count only -v has something to show.
+      if (Sep == ':' || O.has('v'))
+        parts(Name, T, Num, At, Sep);
+    } else {
+      prefix(Name, Num, At, Sep);
+      W.put(T);
+      W.put(Delim);
+    }
     Printed = true;
     Last = Num;
   };
@@ -267,16 +273,11 @@ bool Grep::file(const std::string &F, FileRef In) {
       S.err("grep: " + Name + ": binary file matches\n");
       break;
     }
-    if (O.has('o')) {
-      if (!O.has('v'))
-        parts(Name, L, N, At);
-    } else {
-      for (auto &P : Past)
-        Show(P.N, P.At, P.Text, '-');
-      Past.clear();
-      Show(N, At, L, ':');
-      Rest = After;
-    }
+    for (auto &P : Past)
+      Show(P.N, P.At, P.Text, '-');
+    Past.clear();
+    Show(N, At, L, ':');
+    Rest = After;
     if (Count >= Max && !Rest)
       break;
   }
@@ -294,6 +295,7 @@ bool Grep::file(const std::string &F, FileRef In) {
 }
 
 int Grep::run() {
+  size_t Around = 0;
   for (const auto &F : O.Found) {
     switch (F.first) {
     case 'l':
@@ -313,9 +315,8 @@ int Grep::run() {
         return 2;
       break;
     case 'C':
-      if (!number(F.second, After))
+      if (!number(F.second, Around))
         return 2;
-      Before = After;
       break;
     case '\1':
       Include.push_back(F.second);
@@ -332,6 +333,11 @@ int Grep::run() {
       break;
     }
   }
+  // -A and -B count more than -C, wherever they stand.
+  if (!O.has('A'))
+    After = Around;
+  if (!O.has('B'))
+    Before = Around;
   if (!patterns())
     return 2;
   bool Deep = O.has('r') || O.has('R');

@@ -200,5 +200,18 @@ ln a h; cp -l a h; echo $?; cp -n a a; echo $?; cp a h; echo $?; ln -s none d; c
 mkdir v; ln -s v dl; ln dl dm; readlink dm; install -T a dl; cat dl; ls v; cd ..
 # CHECK-NEXT:v
 # CHECK-NEXT:1
+mkdir -p dup/d/s dup/e dup/r; cd dup; echo x > d/x; echo z > d/s/z; ln -s r m; ln -s d l
+ln -sf d/. m; echo $?; readlink m; cp -s d/s/z e/..; cat z; cp -s d/s/z "$PWD/zz"; readlink zz
+# CHECK-NEXT:ln: m/.: cannot overwrite directory
+# CHECK-NEXT:1
+# CHECK-NEXT:r
+# CHECK-NEXT:z
+# CHECK-NEXT:d/s/z
+cp -t e l/x d/x; echo $?; cp -l -t r l/x d/x; echo $?; cp -t e d/x ./d/x; echo $?; cd ..
+# CHECK-NEXT:cp: will not overwrite just-created 'e/x' with 'd/x'
+# CHECK-NEXT:1
+# CHECK-NEXT:0
+# CHECK-NEXT:cp: warning: './d/x' is named more than once
+# CHECK-NEXT:0
 echo end
 # CHECK-NEXT:end

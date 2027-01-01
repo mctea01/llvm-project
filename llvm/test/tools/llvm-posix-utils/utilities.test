@@ -140,6 +140,16 @@ printf 'a\nb\n' | xargs -n1 sh -c 'echo $1; exit 200' _; echo $?; printf 'a\nb\n
 # CHECK-NEXT:123
 # CHECK-NEXT:a
 # CHECK-NEXT:124
+# It runs each command as soon as its operands are there.
+{ echo go; n=0; while [ ! -e go ] && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; [ -e go ] && echo went; } | xargs -n1 touch; ls went; rm go went
+# CHECK-NEXT:went
+# What came before an error is not lost; the last one of -I, -L and -n counts.
+printf 'a b\nc "d' | xargs -n2 echo 2> /dev/null; echo $?; printf 'a b\nc\n' | xargs -L1 -n3 echo; echo a b | xargs -L 9 -s 7 echo 2> /dev/null; echo $?
+# CHECK-NEXT:a b
+# CHECK-NEXT:c
+# CHECK-NEXT:1
+# CHECK-NEXT:a b c
+# CHECK-NEXT:1
 printf 'a \n\nb\nc\n' | xargs -L1 echo; printf 'a b\nc\n' | xargs -0 -d '\n' -n1 echo
 # CHECK-NEXT:a b
 # CHECK-NEXT:c

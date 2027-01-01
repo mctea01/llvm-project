@@ -13,6 +13,7 @@
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
 
 #ifndef _WIN32
 #include <grp.h>
@@ -562,6 +563,176 @@ int doFind(ShellState &S, const Strings &Args) { return Find(S, Args).run(); }
 // xargs
 //===----------------------------------------------------------------------===//
 
+namespace {
+/// Makes the command lines of xargs, each one as soon as the input is there.
+class XargsInput {
+public:
+  XargsInput(const Options &O, FileRef In, int Delim)
+      : O(O), In(std::move(In)), Delim(Delim), Cmd(O.Rest) {
+    if (Cmd.empty())
+      Cmd.push_back("echo");
+  }
+  bool nextCommand(Strings &C);
+
+  size_t MaxArgs = ~size_t(0), MaxLines = 0, MaxChars = 24000;
+  bool Insert = false; // -I
+  /// Why it ended, if not with the input.
+  std::string Error;
+
+private:
+  struct Item {
+    std::string Text;
+    bool EndsLine = true;
+  };
+  int get();
+  bool nextItem(Item &X);
+  bool nextWord(Item &X);
+  /// -s is about all that is on a line; without it, a long item is taken alone.
+  static size_t length(const Strings &L) {
+    size_t N = 0;
+    for (const std::string &X : L)
+      N += X.size() + 1;
+    return N;
+  }
+
+  const Options &O;
+  FileRef In;
+  int Delim; // -1: blanks and line ends
+  Strings Cmd;
+  std::string Buf;
+  size_t Pos = 0;
+  int Last = '\n'; // the character before the one from get()
+  bool Done = false, Any = false;
+  std::optional<Item> Kept; // did not fit
+};
+} // namespace
+
+int XargsInput::get() {
+  if (Pos == Buf.size()) {
+    char Block[32768];
+    long N = Done ? 0 : readFD(In->fd(), Block, sizeof(Block));
+    if (N < 0)
+      Error = takeReadError().message();
+    if (N <= 0) {
+      Done = true;
+      return -1;
+    }
+    Buf.assign(Block, N);
+    Pos = 0;
+  }
+  return static_cast<unsigned char>(Buf[Pos++]);
+}
+
+/// An item that is one of the words of a line.
+bool XargsInput::nextWord(Item &X) {
+  bool Have = false;
+  for (int C; (C = get()) != -1; Last = C) {
+    // With -I an item is a line, without the blanks in front.
+    if (C == '\n' || (!Insert && isSpace(C))) {
+      // A blank at the end of a line continues it, past empty ones as well.
+      X.EndsLine = C == '\n' && Last != ' ' && Last != '\t';
+      if (Have) {
+        Last = C;
+        return true;
+      }
+      continue;
+    }
+    if (Insert && !Have && isSpace(C))
+      continue;
+    if (C == '\\') {
+      if ((C = get()) == -1)
+        break; // it quotes nothing
+      X.Text += char(C);
+    } else if (C == '\'' || C == '"') {
+      int Q = C;
+      while ((C = get()) != Q) {
+        if (C == -1 && !Error.empty())
+          return false;
+        if (C == -1 || C == '\n') {
+          Error = std::string("unmatched ") + (Q == '"' ? "double" : "single") +
+                  " quote";
+          return false;
+        }
+        X.Text += char(C);
+      }
+    } else {
+      X.Text += char(C);
+    }
+    Have = true;
+  }
+  X.EndsLine = true;
+  return Have;
+}
+
+bool XargsInput::nextItem(Item &X) {
+  if (Kept) {
+    X = std::move(*Kept);
+    Kept.reset();
+    return true;
+  }
+  X = Item();
+  if (Delim == -1) {
+    // -E: nothing counts from there on.
+    if (nextWord(X) &&
+        !(O.has('E') && !O.value('E').empty() && X.Text == O.value('E')))
+      return true;
+    Done = true;
+    Pos = Buf.size();
+    return false;
+  }
+  int C;
+  while ((C = get()) != -1 && C != Delim)
+    X.Text += char(C);
+  bool Is = Error.empty() && (C != -1 || !X.Text.empty());
+  X.Text.resize(std::min(X.Text.size(), X.Text.find('\0')));
+  return Is;
+}
+
+bool XargsInput::nextCommand(Strings &C) {
+  C = Cmd;
+  const char *TooLong = "argument line too long";
+  if (!Error.empty())
+    return false;
+  size_t Len = length(C), NLines = 0;
+  if (O.has('s') && Len > MaxChars) {
+    Error = TooLong;
+    return false;
+  }
+  Item X;
+  if (Insert) {
+    StringRef Mark = O.value('I');
+    if (!nextItem(X))
+      return false;
+    for (std::string &Word : C)
+      for (size_t J = 0; (J = Word.find(Mark, J)) != std::string::npos;
+           J += X.Text.size())
+        Word.replace(J, Mark.size(), X.Text);
+    if (O.has('s') && length(C) > MaxChars)
+      Error = TooLong;
+    return Error.empty();
+  }
+  // Nothing runs with less than was asked for.
+  bool All = MaxLines || (O.has('x') && MaxArgs != ~size_t(0));
+  for (size_t K = 0; K < MaxArgs && nextItem(X); ++K) {
+    if ((O.has('s') || (K && !All)) && Len + X.Text.size() >= MaxChars) {
+      if (!K || All)
+        Error = TooLong;
+      Kept = std::move(X);
+      break;
+    }
+    Len += X.Text.size() + 1;
+    C.push_back(X.Text);
+    if (X.EndsLine && ++NLines == MaxLines)
+      break;
+  }
+  // What came before an error is still for the command.  Without input the
+  // command runs once.
+  if (!Error.empty() && (All || O.has('x')))
+    return false;
+  bool First = !std::exchange(Any, true);
+  return C.size() > Cmd.size() || (First && !O.has('r') && Error.empty());
+}
+
 int doXargs(ShellState &S, const Strings &Args) {
   Options O;
   if (!O.parse(S, Args, "0rtxn:I:L:P:d:s:a:E:",
@@ -578,12 +749,40 @@ int doXargs(ShellState &S, const Strings &Args) {
                 {"arg-file", 'a'}},
                false))
     return 1;
-  size_t MaxArgs = ~size_t(0), MaxLines = 0, Procs = 1, MaxChars = 24000;
+  int Delim = -1;
+  for (const auto &F : O.Found) { // the last one counts
+    if (F.first == '0')
+      Delim = 0;
+    if (F.first != 'd')
+      continue;
+    std::string D;
+    expandEscapes(F.second, D, false);
+    if (D.size() != 1)
+      return S.fail("xargs", "the delimiter must be a single byte");
+    Delim = static_cast<unsigned char>(D[0]);
+  }
+  if (O.has('I') && O.value('I').empty())
+    return S.fail("xargs", "-I needs a string to replace");
+  std::string Input = O.has('a') ? O.value('a').str() : "-", Err;
+  FileRef In = openInput(S, Input, &Err);
+  if (!In)
+    return S.fail("xargs", Input + ": " + Err);
+  XargsInput Lines(O, std::move(In), Delim);
+  size_t Procs = 1;
   for (const auto &F : O.Found) {
-    size_t *N = F.first == 'n'   ? &MaxArgs
-                : F.first == 'L' ? &MaxLines
+    // POSIX: of -I, -L and -n the last one counts.  One item is what -I takes.
+    if (F.first == 'L' || (F.first == 'n' && F.second != "1")) {
+      Lines.Insert = false;
+      Lines.MaxArgs = ~size_t(0);
+    } else if (F.first == 'I') {
+      Lines.Insert = true;
+    }
+    if (F.first == 'n')
+      Lines.MaxLines = 0;
+    size_t *N = F.first == 'n'   ? &Lines.MaxArgs
+                : F.first == 'L' ? &Lines.MaxLines
                 : F.first == 'P' ? &Procs
-                : F.first == 's' ? &MaxChars
+                : F.first == 's' ? &Lines.MaxChars
                                  : nullptr;
     if (!N)
       continue;
@@ -593,138 +792,30 @@ int doXargs(ShellState &S, const Strings &Args) {
   }
   if (Procs == 0 || Procs > 256)
     Procs = 256;
-  std::string In, Err;
-  std::string Input = O.has('a') ? O.value('a').str() : "-";
-  if (!slurp(S, Input, In, &Err))
-    return S.fail("xargs", Input + ": " + Err);
 
-  // The items, and whether each one ends a line.
-  std::vector<std::pair<std::string, bool>> Items;
-  bool Insert = O.has('I');
-  if (O.has('0') || O.has('d')) {
-    std::string D;
-    for (const auto &F : O.Found) { // the last one counts
-      if (F.first == '0')
-        D = std::string(1, '\0');
-      else if (F.first == 'd')
-        expandEscapes(F.second, D = "", false);
-    }
-    if (D.size() != 1)
-      return S.fail("xargs", "the delimiter must be a single byte");
-    StringRef T = In;
-    T.consume_back(D);
-    if (!In.empty())
-      for (StringRef X : llvm::split(T, D))
-        Items.push_back({X.split('\0').first.str(), true});
-  } else {
-    std::string Cur;
-    bool Have = false, Done = false;
-    auto End = [&](bool Line) {
-      // -E: nothing counts from there on.
-      Done |=
-          Have && O.has('E') && !O.value('E').empty() && Cur == O.value('E');
-      if (Done)
-        return;
-      if (Have)
-        Items.push_back({Cur, Line});
-      Cur.clear();
-      Have = false;
-    };
-    for (size_t I = 0; I < In.size() && !Done; ++I) {
-      char C = In[I];
-      // With -I an item is a line, without the blanks in front.
-      if (C == '\n' || (!Insert && isSpace(C))) {
-        // A blank at the end of a line continues it, past empty ones as well.
-        End(C == '\n' && (I == 0 || (In[I - 1] != ' ' && In[I - 1] != '\t')));
-        continue;
-      }
-      if (Insert && !Have && isSpace(C))
-        continue;
-      Have = true;
-      if (C == '\\' && I + 1 < In.size()) {
-        Cur += In[++I];
-      } else if (C == '\'' || C == '"') {
-        size_t E = In.find_first_of(std::string(1, C) + "\n", I + 1);
-        if (E == std::string::npos || In[E] == '\n')
-          return S.fail("xargs", std::string("unmatched ") +
-                                     (C == '"' ? "double" : "single") +
-                                     " quote");
-        Cur += In.substr(I + 1, E - I - 1);
-        I = E;
-      } else {
-        Cur += C;
-      }
-    }
-    End(true);
-  }
-
-  Strings Cmd = O.Rest;
-  if (Cmd.empty())
-    Cmd.push_back("echo");
-  std::vector<Strings> Lines;
-  // -s is about all that is on a line; without it, a long item is taken alone.
-  auto Length = [](const Strings &L) {
-    size_t N = 0;
-    for (const std::string &X : L)
-      N += X.size() + 1;
-    return N;
-  };
-  bool TooLong = O.has('s') && Length(Cmd) > MaxChars;
-  if (TooLong) {
-  } else if (Insert) {
-    std::string Mark = O.value('I').str();
-    if (Mark.empty())
-      return S.fail("xargs", "-I needs a string to replace");
-    for (const auto &X : Items) {
-      Strings C = Cmd;
-      for (std::string &Word : C)
-        for (size_t J = 0; (J = Word.find(Mark, J)) != std::string::npos;
-             J += X.first.size())
-          Word.replace(J, Mark.size(), X.first);
-      if (O.has('s') && Length(C) > MaxChars) {
-        TooLong = true;
-        break;
-      }
-      Lines.push_back(std::move(C));
-    }
-  } else {
-    if (Items.empty() && !O.has('r'))
-      Lines.push_back(Cmd);
-    for (size_t I = 0; I < Items.size();) {
-      Strings C = Cmd;
-      size_t Len = Length(Cmd), NLines = 0;
-      for (size_t K = 0;
-           K < MaxArgs && I < Items.size() &&
-           ((!K && !O.has('s')) || Len + Items[I].first.size() < MaxChars);
-           ++K) {
-        Len += Items[I].first.size() + 1;
-        C.push_back(Items[I].first);
-        if (Items[I++].second && ++NLines == MaxLines && MaxLines)
-          break;
-      }
-      if (C.size() == Cmd.size()) {
-        TooLong = true;
-        break;
-      }
-      Lines.push_back(std::move(C));
-    }
-  }
-
-  std::atomic<size_t> Next{0};
   std::atomic<int> RC{0};
   std::atomic<bool> Stop{false};
-  std::mutex Lock;
-  auto Work = [&] {
-    for (size_t I; !Stop && (I = Next++) < Lines.size();) {
+  std::mutex Lock, InputLock;
+  std::vector<llvm::thread> Threads; // InputLock
+  std::function<void()> Work = [&] {
+    for (Strings C;;) {
+      {
+        std::lock_guard<std::mutex> G(InputLock);
+        if (Stop || !Lines.nextCommand(C))
+          return;
+        // Another one takes the next line while this one runs.
+        if (Threads.size() + 1 < Procs)
+          Threads.emplace_back(Work);
+      }
       ShellState Sub = S;
       // With -a the commands may read what is there.
       if (!O.has('a'))
         Sub.FDs[0] = openFile("/dev/null", OpenMode::Read, nullptr);
       if (O.has('t')) {
         std::lock_guard<std::mutex> G(Lock);
-        Sub.err(llvm::join(Lines[I], " ") + "\n");
+        Sub.err(llvm::join(C, " ") + "\n");
       }
-      int R = Sub.runCommand(Lines[I]);
+      int R = Sub.runCommand(C);
       if (!R)
         continue;
       if (R == 255) {
@@ -738,14 +829,19 @@ int doXargs(ShellState &S, const Strings &Args) {
       }
     }
   };
-  std::vector<llvm::thread> Threads;
-  for (size_t I = 1; I < std::min(Procs, Lines.size()); ++I)
-    Threads.emplace_back(Work);
   Work();
-  for (llvm::thread &T : Threads)
+  for (size_t I = 0;; ++I) {
+    llvm::thread T;
+    {
+      std::lock_guard<std::mutex> G(InputLock);
+      if (I == Threads.size())
+        break;
+      T = std::move(Threads[I]);
+    }
     T.join();
-  if (TooLong && !Stop)
-    return S.fail("xargs", "argument line too long");
+  }
+  if (!Stop && !Lines.Error.empty())
+    return S.fail("xargs", Lines.Error);
   return RC;
 }
 

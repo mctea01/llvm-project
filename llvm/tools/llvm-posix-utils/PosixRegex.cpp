@@ -1152,6 +1152,11 @@ size_t PosixRegex::Impl::leftmost(StringRef T, size_t From) {
           if (holds(C.X, Before, Ch))
             Work.push_back(PC + 1);
           break;
+        case Inst::Back: // any text, as in step()
+          if (Ch != End)
+            Then.push_back({PC, Start});
+          Work.push_back(PC + 1);
+          break;
         default:
           if (Ch != End && takes(C, Ch))
             Then.push_back({PC + 1, Start});

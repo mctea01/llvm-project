@@ -696,7 +696,8 @@ bool Copier::copy(const std::string &From, const std::string &To,
 
   // The link would count it from where it is, and lead somewhere else.
   StringRef Where = sys::path::parent_path(To);
-  if (How == SymLinks && !isAbsolute(From) && !Where.empty() && Where != ".")
+  if (How == SymLinks && !isAbsolute(From) && !Where.empty() &&
+      !fs::equivalent(S.path(Where), S.path(".")))
     return fail("cannot create link " + quote(To) +
                 ": a relative source needs a target in this directory");
 
@@ -934,7 +935,8 @@ int doCp(ShellState &S, const Strings &Args) {
   if (O.has('\3') && !Into)
     return S.fail("cp", "with --parents, the destination must be a directory");
   bool Ok = true;
-  std::map<std::string, fs::UniqueID> Made;
+  // For each target the source, and the directory that it was named in.
+  std::map<std::string, std::pair<fs::UniqueID, fs::UniqueID>> Made;
   for (std::string A : O.Rest) {
     if (O.has('\5'))
       A = bare(A);
@@ -959,8 +961,16 @@ int doCp(ShellState &S, const Strings &Args) {
       fs::file_status St;
       if (!fs::status(S.path(A), St) &&
           St.type() != fs::file_type::directory_file) {
-        auto [It, New] = Made.insert({T, St.getUniqueID()});
-        if (!New && It->second == St.getUniqueID()) {
+        // By another way, as through a link, it counts as another one.
+        fs::file_status Dir;
+        StringRef Parent = sys::path::parent_path(A);
+        fs::status(S.path(Parent.empty() ? "." : Parent), Dir, false);
+        std::pair Source(St.getUniqueID(), Dir.getUniqueID());
+        auto [It, New] = Made.insert({T, Source});
+        if (!New && It->second.first == Source.first &&
+            C.How == Copier::HardLinks)
+          continue;
+        if (!New && It->second == Source) {
           S.err("cp: warning: " + quote(A) + " is named more than once\n");
           continue;
         }
@@ -1182,6 +1192,11 @@ int doLn(ShellState &S, const Strings &Args) {
     std::string T = Into ? joinPath(To, baseName(A)) : To;
     std::string PT = S.path(T);
     auto Fail = [&](const Twine &M) { RC = S.fail("ln", M.str()); };
+    if (std::string B = baseName(A);
+        Into && (B.empty() || B == "." || B == "..")) {
+      Fail(To + "/" + B + ": cannot overwrite directory");
+      continue;
+    }
     if (Into && !Made.insert(T).second && !O.has('s')) {
       Fail("will not overwrite just-created " + quote(T) + " with " + quote(A));
       continue;

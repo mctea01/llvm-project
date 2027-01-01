@@ -16,6 +16,7 @@
 #include "llvm/Support/Process.h"
 #include "llvm/Support/SaveAndRestore.h"
 #include <functional>
+#include <limits>
 #include <optional>
 #ifndef _WIN32
 #include <pwd.h>
@@ -404,7 +405,8 @@ public:
   unsigned Substitutions = 0, CurLine = 0;
   int SubstStatus = 0;
   std::vector<std::unique_ptr<BackgroundJob>> Jobs;
-  std::vector<llvm::thread> Helpers;
+  // Each writes a here-document, which is read from the file.
+  std::vector<std::pair<std::weak_ptr<File>, llvm::thread>> Helpers;
   bool ExpandError = false;
   bool ByCommand = false; // the next command is an operand of "command"
   bool NotRun = false;    // external() could not run the program
@@ -420,10 +422,15 @@ public:
     return true;
   }
 
-  /// Waits for what writes here-documents.
+  /// Ends what writes here-documents.  What nobody has read is left over.
   void endHelpers() {
-    for (llvm::thread &T : Helpers)
-      T.join();
+    for (auto &[Document, Writer] : Helpers) {
+      FileRef Left = Document.lock();
+      for (auto It = S.FDs.begin(); It != S.FDs.end();)
+        It = Left && It->second == Left ? S.FDs.erase(It) : std::next(It);
+      Left.reset();
+      Writer.join();
+    }
     Helpers.clear();
   }
   void checkSignals();
@@ -1054,6 +1061,7 @@ private:
   bool Bad = false;
   unsigned Off = 0;   // in a branch that is not evaluated
   unsigned Level = 0; // of variables that hold expressions
+  size_t AfterMinus = StringRef::npos;
 
   void skip() {
     while (I < T.size() && isSpace(T[I]))
@@ -1261,8 +1269,11 @@ private:
       return !unary();
     if (eat("~"))
       return ~unary();
-    if (eat("-"))
-      return -unary();
+    if (eat("-")) {
+      skip();
+      AfterMinus = I;
+      return apply("-", 0, unary());
+    }
     if (eat("+"))
       return unary();
     if (eat("(")) {
@@ -1276,19 +1287,23 @@ private:
     while (E < T.size() && (isAlnum(T[E]) || T[E] == '_'))
       ++E;
     StringRef W = T.slice(I, E);
+    bool Negative = I == AfterMinus;
     I = E;
     if (W.empty()) {
       Bad = true;
       return 0;
     }
     if (isDigit(W[0])) {
-      long long V;
+      unsigned long long V = 0, Most = std::numeric_limits<long long>::max();
       unsigned Radix = 0;
       if (W.size() > 1 && W[0] == '0' && isDigit(W[1]))
         Radix = 8;
-      if (W.getAsInteger(Radix, V))
+      // The smallest number is one more than the largest.
+      if (W.getAsInteger(Radix, V) || V > Most + Negative) {
         Bad = true;
-      return V;
+        V = 0;
+      }
+      return static_cast<long long>(V);
     }
     return value(W);
   }
@@ -1336,7 +1351,7 @@ bool Interp::redirect(const std::vector<Redirect> &Rs,
       } else {
         // Larger than a pipe may hold: write it while the command reads.
         Helpers.emplace_back(
-            [Body = std::move(Body), Wr] { writeFD(Wr->fd(), Body); });
+            Rd, [Body = std::move(Body), Wr] { writeFD(Wr->fd(), Body); });
       }
       S.FDs[R.FD] = Rd;
       continue;

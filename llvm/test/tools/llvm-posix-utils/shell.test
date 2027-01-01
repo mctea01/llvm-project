@@ -87,6 +87,20 @@ for l in x:y: x:y:: 'x:y : ' x: x:: x:y:z:; do echo "$l" | { IFS=': ' read a b; 
 # CHECK-NEXT:<x><>
 # CHECK-NEXT:<x><>
 # CHECK-NEXT:<x><y:z:>
+# The smallest number, and one that does not fit.
+n=-9223372036854775808; echo $((n + 1)) $(($n)) $((-9223372036854775808 - -n)); (echo $((9223372036854775808))) 2> /dev/null; echo $?
+# CHECK-NEXT:-9223372036854775807 -9223372036854775808 0
+# CHECK-NEXT:2
+# A here-document that is larger than a pipe may stay unread.
+L=$(printf '%070000d' 0)
+(exec 3<<EOF
+$L
+EOF
+echo left)
+# CHECK-NEXT:left
+exec 3<<EOF
+$L
+EOF
 trap 'echo bye $?; exit' 0
 exit 5
 # CHECK-NEXT:bye 5
