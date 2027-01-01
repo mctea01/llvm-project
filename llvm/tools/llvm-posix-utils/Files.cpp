@@ -279,6 +279,17 @@ std::error_code setFileTimes(const std::string &P, FileTime A, FileTime M,
 #endif
 }
 
+bool keepOwner(const std::string &P, const fs::file_status &St) {
+#ifndef _WIN32
+  if (::lchown(P.c_str(), St.getUser(), St.getGroup())) {
+    if (::lchown(P.c_str(), -1, St.getGroup()))
+      (void)0; // the group of a new file stays
+    return false;
+  }
+#endif
+  return true;
+}
+
 bool askUser(ShellState &S, StringRef Question) {
   S.err(Question);
   FileRef In = fdOf(S, 0);
@@ -536,15 +547,13 @@ static bool isInside(const std::string &P, fs::UniqueID Dir) {
 
 void Copier::attributes(const std::string &To, const std::string &P,
                         const fs::file_status &St, int Default) {
-#ifndef _WIN32
-  if (KeepOwner && ::lchown(P.c_str(), St.getUser(), St.getGroup()))
-    (void)0; // only root may give a file away
-#endif
+  // The program must not run as the one who copies it instead (POSIX).
+  int Kept = !KeepOwner || keepOwner(P, St) ? 07777 : 0777;
   if (KeepTimes)
     if (std::error_code EC = setFileTimes(P, St.getLastAccessedTime(),
                                           St.getLastModificationTime()))
       Lost = !fail("preserving times for " + quote(To) + ": " + EC.message());
-  int M = Mode >= 0 ? Mode : KeepMode ? int(St.permissions()) & 07777 : Default;
+  int M = Mode >= 0 ? Mode : KeepMode ? int(St.permissions()) & Kept : Default;
   if (M < 0)
     return;
   if (std::error_code EC = fs::setPermissions(P, static_cast<fs::perms>(M)))
@@ -682,7 +691,7 @@ bool Copier::copyDirectory(const std::string &From, const std::string &To,
   if (!Exists || KeepMode || KeepTimes || KeepOwner)
     attributes(To, B, St,
                Exists ? -1
-                      : (NoMode ? 0777 : int(St.permissions()) & 0777) &
+                      : (NoMode ? 0777 : int(St.permissions()) & 01777) &
                             ~int(S.Umask));
   return Ok;
 }
@@ -1367,13 +1376,15 @@ int doInstall(ShellState &S, const Strings &Args) {
       bool Old = fs::is_directory(P);
       // Everyone can reach what is installed, whatever the umask.
       std::error_code EC = makeDirectory(P, true, 022);
+      if (!EC && !setOwner(S, O, P)) {
+        RC = 1;
+        continue;
+      }
       if (!EC)
         EC = fs::setPermissions(P, static_cast<fs::perms>(Mode));
       if (EC)
         RC = S.fail("install", "cannot create directory " + quote(D) + ": " +
                                    EC.message());
-      else if (!setOwner(S, O, P))
-        RC = 1;
       else if (O.has('v') && !Old)
         S.out("install: creating directory " + quote(D) + "\n");
     }
@@ -1421,7 +1432,9 @@ int doInstall(ShellState &S, const Strings &Args) {
     C.KeepTimes = O.has('p');
     C.Replace = C.Force = true;
     C.Verbose = O.has('v');
-    C.Mode = Mode;
+    // A new owner takes setuid away, and a wrong one must not get it.
+    bool Late = O.has('s') || O.has('o') || O.has('g');
+    C.Mode = Late ? 0600 : Mode;
     if (!C.copy(From, T, true)) {
       RC = 1;
       continue;
@@ -1437,14 +1450,20 @@ int doInstall(ShellState &S, const Strings &Args) {
         RC = S.fail("install", "strip failed for " + quote(T), R);
         continue;
       }
-      fs::setPermissions(PT, static_cast<fs::perms>(Mode));
       fs::file_status St;
       if (O.has('p') && !fs::status(PA, St))
         setFileTimes(PT, St.getLastAccessedTime(),
                      St.getLastModificationTime());
     }
-    if (!setOwner(S, O, PT))
+    if (!setOwner(S, O, PT)) {
       RC = 1;
+      continue;
+    }
+    if (Late)
+      if (std::error_code EC =
+              fs::setPermissions(PT, static_cast<fs::perms>(Mode)))
+        RC = S.fail("install", "cannot change permissions of " + quote(T) +
+                                   ": " + EC.message());
   }
   return RC;
 }

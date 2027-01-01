@@ -328,9 +328,13 @@ int doGzip(ShellState &S, const Strings &Args) {
     if (Expand && F != "-" && !StringRef(F).ends_with(".gz") &&
         !fileExists(S.path(F), true))
       F += ".gz";
+    fs::file_status St;
+    if (!Stdout && !fs::status(S.path(F), St) && (St.permissions() & 06000)) {
+      RC = S.fail(O.Name, F + ": runs as its owner or group; ignored", 2);
+      continue;
+    }
     // The other names of the file would not be compressed.
-    if (fs::file_status St;
-        !Stdout && !O.has('f') && !fs::status(S.path(F), St, false)) {
+    if (!Stdout && !O.has('f') && !fs::status(S.path(F), St, false)) {
       if (isLink(S.path(F))) {
         RC = S.fail(O.Name, F + ": is a link; ignored");
         continue;
@@ -387,9 +391,9 @@ int doGzip(ShellState &S, const Strings &Args) {
       continue;
     }
     W.reset();
-    fs::file_status St;
     if (!fs::status(S.path(F), St)) {
-      fs::setPermissions(PT, St.permissions());
+      keepOwner(PT, St);
+      fs::setPermissions(PT, static_cast<fs::perms>(St.permissions() & 0777));
       setFileTimes(PT, St.getLastAccessedTime(), St.getLastModificationTime());
     }
     if (!O.has('k'))

@@ -67,6 +67,9 @@ struct FileTime {
   FileTime(Kind K) : K(K) {}
   FileTime(llvm::sys::TimePoint<> T) : K(Given), T(T) {}
 };
+/// Gives P the owner and the group of another file; false if it has not got
+/// both. Only root may give a file away.
+bool keepOwner(const std::string &P, const llvm::sys::fs::file_status &St);
 std::error_code setFileTimes(const std::string &P, FileTime Access,
                              FileTime Modified, bool Follow = true);
 

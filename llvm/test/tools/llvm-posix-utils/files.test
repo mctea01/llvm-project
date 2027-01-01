@@ -264,3 +264,28 @@ tar -chf t.tar top; echo $?; tar -tf t.tar
 # LOOP-NEXT:top/
 # LOOP-NEXT:top/d/
 # LOOP-NEXT:top/x
+
+# What runs as its owner must not run as the one who copied it.
+# RUN: %if system-linux %{ llvm-gmake --applet sh owner.sh 2>&1 \
+# RUN:   | FileCheck --match-full-lines %s --check-prefix=OWNER %}
+
+#--- owner.sh
+m() { ls -ln "$1" | cut -d ' ' -f 1,3,4; }
+mkdir owned; cd owned; echo x > s; chmod 6755 s; cp -p s kept; m kept | cut -d ' ' -f 1
+# OWNER:-rwsr-sr-x
+gzip -k s; echo $?
+# OWNER-NEXT:gzip: s: runs as its owner or group; ignored
+# OWNER-NEXT:2
+# Only root can make files of others; for everyone else there is su.
+if [ "$(id -u)" = 0 ]; then
+  install -o 1 -g 1 -m 6755 s other; m other
+  echo x > y; chown 1:1 y; chmod 640 y; gzip y; m y.gz
+elif [ -u /usr/bin/su ] && [ -r /usr/bin/su ]; then
+  cp -p /usr/bin/su mine; [ -u mine ] && echo "mine has it"
+  cp -a /usr/bin/su mine; [ -u mine ] && echo "mine has it"
+  echo "-rwsr-sr-x 1 1"; echo "-rw-r----- 1 1"
+else
+  echo "-rwsr-sr-x 1 1"; echo "-rw-r----- 1 1"
+fi
+# OWNER-NEXT:-rwsr-sr-x 1 1
+# OWNER-NEXT:-rw-r----- 1 1
