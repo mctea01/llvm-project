@@ -482,6 +482,7 @@ struct Copier {
   bool Force = false, NoClobber = false, Update = false, Verbose = false,
        Ask = false;
   bool Replace = false; // a new file takes the place of the old one
+  bool Lost = false;    // attributes could not be kept
   enum { Always, Operands, Never } Follow = Always;
   enum { Data, HardLinks, SymLinks } How = Data;
   int Mode = -1; // what install -m says
@@ -500,8 +501,10 @@ struct Copier {
                      const fs::file_status &St);
   bool copyFile(const std::string &From, const std::string &To,
                 const fs::file_status &St);
-  void attributes(const std::string &P, const fs::file_status &St,
-                  unsigned Default);
+  /// Default: the permissions where they are not to be kept, or -1 to leave
+  /// them.
+  void attributes(const std::string &To, const std::string &P,
+                  const fs::file_status &St, int Default);
   void report(StringRef From, StringRef To) {
     if (Verbose)
       S.out(quote(From) + " -> " + quote(To) + "\n");
@@ -522,8 +525,8 @@ static bool isInside(const std::string &P, fs::UniqueID Dir) {
   return false;
 }
 
-void Copier::attributes(const std::string &P, const fs::file_status &St,
-                        unsigned Default) {
+void Copier::attributes(const std::string &To, const std::string &P,
+                        const fs::file_status &St, int Default) {
 #ifndef _WIN32
   if (KeepOwner && ::lchown(P.c_str(), St.getUser(), St.getGroup()))
     (void)0; // only root may give a file away
@@ -531,12 +534,12 @@ void Copier::attributes(const std::string &P, const fs::file_status &St,
   if (KeepTimes)
     if (std::error_code EC = setFileTimes(P, St.getLastAccessedTime(),
                                           St.getLastModificationTime()))
-      fail("preserving times for " + quote(P) + ": " + EC.message());
-  unsigned M = Mode >= 0  ? Mode
-               : KeepMode ? unsigned(St.permissions()) & 07777
-                          : Default;
+      Lost = !fail("preserving times for " + quote(To) + ": " + EC.message());
+  int M = Mode >= 0 ? Mode : KeepMode ? int(St.permissions()) & 07777 : Default;
+  if (M < 0)
+    return;
   if (std::error_code EC = fs::setPermissions(P, static_cast<fs::perms>(M)))
-    fail("setting permissions for " + quote(P) + ": " + EC.message());
+    Lost = !fail("setting permissions for " + quote(To) + ": " + EC.message());
 }
 
 /// Copies what is in a file.
@@ -611,7 +614,7 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
         return Failed(EC);
       Out.reset();
       if (!Device && (KeepMode || KeepTimes || KeepOwner))
-        attributes(B, St, Old.permissions());
+        attributes(To, B, St, -1);
       return true;
     }
     if (!Force || Device)
@@ -631,7 +634,7 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
     sys::DontRemoveFileOnSignal(Tmp);
     return Failed(EC);
   }
-  attributes(Tmp, St, New);
+  attributes(To, Tmp, St, New);
   In.reset(); // To may be another name of it, which Windows then keeps
   EC = replaceEntry(Tmp, B);
   return EC ? Failed(EC) : true;
@@ -667,14 +670,11 @@ bool Copier::copyDirectory(const std::string &From, const std::string &To,
   for (const std::string &K : Kids)
     Ok &= copy(joinPath(From, K), joinPath(To, K), false);
   Above.pop_back();
-  if (!Exists || KeepMode || KeepTimes || KeepOwner) {
-    fs::file_status Now;
-    fs::status(B, Now);
-    attributes(B, St,
-               Exists ? unsigned(Now.permissions())
-                      : (NoMode ? 0777 : unsigned(St.permissions()) & 0777) &
-                            ~S.Umask);
-  }
+  if (!Exists || KeepMode || KeepTimes || KeepOwner)
+    attributes(To, B, St,
+               Exists ? -1
+                      : (NoMode ? 0777 : int(St.permissions()) & 0777) &
+                            ~int(S.Umask));
   return Ok;
 }
 
@@ -983,7 +983,7 @@ int doCp(ShellState &S, const Strings &Args) {
     }
     Ok &= C.copy(A, T, true);
   }
-  return !Ok;
+  return !Ok || C.Lost;
 }
 
 int doMv(ShellState &S, const Strings &Args) {

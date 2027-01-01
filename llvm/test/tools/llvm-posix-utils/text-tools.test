@@ -149,6 +149,8 @@ printf '%s\n' x a b x x | grep -on -A1 x; printf '%s\n' x a b x x | grep -on -A2
 # CHECK-NEXT:1:x
 # CHECK-NEXT:4:x
 # CHECK-NEXT:5:x
+printf 'aXa\0b\0' | grep -zob a | tr '\0' ,; echo
+# CHECK-NEXT:0:a,2:a,
 printf '%s\n' 2 1e3 1K 1k 1E 3m | sort -h | tr '\n' ' '; printf 'aX\naY\naZ\n' | uniq -Duw1 | tr '\n' ' '; echo
 # CHECK-NEXT:1e3 2 3m 1K 1k 1E aX aY
 for u in cat sort tr\ a\ b wc tee; do $u <&- > /dev/null 2>&1 && echo "$u reads nothing"; done

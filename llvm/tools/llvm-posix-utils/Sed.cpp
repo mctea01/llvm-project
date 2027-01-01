@@ -182,6 +182,7 @@ private:
   bool substitute(SedCmd &C);
   /// Forgets what must not go from one file to the next with -s and -i.
   void startInput();
+  std::error_code backupName(std::string &To);
   /// Runs the script for the lines of the open input; an exit status, or -1.
   int lines();
 };
@@ -1290,6 +1291,30 @@ int Sed::lines() {
   return Fatal ? Fatal : -1;
 }
 
+/// Sets To to the path that -i renames the file to.
+std::error_code Sed::backupName(std::string &To) {
+  if (!StringRef(Suffix).contains('*')) {
+    To = S.path(FileName + Suffix);
+    return std::error_code();
+  }
+  // "*" is the name as it was given, with its directories.
+  std::string Name;
+  for (char C : Suffix) {
+    if (C != '*') {
+      Name += C;
+      continue;
+    }
+#ifdef _WIN32
+    // Behind other text, a drive letter would name a stream of a file.
+    if (!Name.empty() && StringRef(FileName).contains(':'))
+      return std::make_error_code(std::errc::invalid_argument);
+#endif
+    Name += FileName;
+  }
+  To = S.path(Name);
+  return std::error_code();
+}
+
 int Sed::run(const Strings &L) {
   if (!finish())
     return BadScript;
@@ -1330,24 +1355,24 @@ int Sed::run(const Strings &L) {
     if (!EC)
       if (auto Perm = sys::fs::getPermissions(P))
         sys::fs::setPermissions(Tmp, *Perm);
+    std::string Backup;
     if (!EC && !Suffix.empty()) {
-      // "*" in the suffix is the name of the file.
-      auto [Dir, Base] = StringRef(P).rsplit('/');
-      std::string To = P + Suffix;
-      if (StringRef(Suffix).contains('*')) {
-        To.clear();
-        for (char C : Suffix)
-          To += C == '*' ? Base.str() : std::string(1, C);
-        if (!StringRef(To).contains('/'))
-          To = (Dir + "/" + To).str();
-        To = S.path(To);
+      EC = backupName(Backup);
+      if (!EC)
+        EC = sys::fs::rename(P, Backup);
+      if (EC) {
+        sys::fs::remove(Tmp);
+        return S.fail("sed", "cannot rename " + FileName + ": " + EC.message(),
+                      4);
       }
-      EC = sys::fs::rename(P, To);
     }
     if (!EC)
       EC = sys::fs::rename(Tmp, P);
     if (EC) {
       sys::fs::remove(Tmp);
+      // Better no backup than no file.
+      if (!Backup.empty() && !fileExists(P))
+        sys::fs::rename(Backup, P);
       return S.fail("sed", "couldn't write " + FileName + ": " + EC.message(),
                     4);
     }

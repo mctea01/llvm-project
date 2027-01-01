@@ -274,6 +274,98 @@ cp a t; sed -i --follow-symlinks 1d t; show < t; f sed --posix2 p a; f sed -i p;
 echo end
 # MORE-NEXT:end
 
+# The names of the files that -i keeps.
+# RUN: llvm-gmake --applet sh backup.sh 2>&1 | FileCheck --match-full-lines %s --check-prefix=BACKUP
+# RUN: %if system-windows %{ llvm-gmake --applet sh drive.sh %t 2>&1 \
+# RUN:   | FileCheck --match-full-lines %s --check-prefix=DRIVE %}
+
+#--- backup.sh
+# Runs sed on src/file and maybe others; prints the status and every file.
+t() {
+  rm -rf w; mkdir -p w/src w/d; cd w; echo a > src/file; echo a > d/g; echo a > f
+  eval "$1"; shift
+  sed "$@"; echo "$? $(find . -type f | sort | while read n; do echo "$n=$(cat "$n")"; done | tr '\n' ' ')."; cd ..
+}
+s=s/a/b/
+# "*" is the whole name as it was given; the directories must be there.
+t 'mkdir -p o/src' '-io/*' $s src/file
+#      BACKUP:0 ./d/g=a ./f=a ./o/src/file=a ./src/file=b .
+t 'mkdir o' '-io/*' $s src/file
+# BACKUP-NEXT:sed: cannot rename src/file: {{.*}}
+# BACKUP-NEXT:4 ./d/g=a ./f=a ./src/file=a .
+t 'mkdir o_src' '-io_*' $s src/file
+# BACKUP-NEXT:0 ./d/g=a ./f=a ./o_src/file=a ./src/file=b .
+t : '-io_*' $s src/file
+# BACKUP-NEXT:sed: cannot rename src/file: {{.*}}
+# BACKUP-NEXT:4 ./d/g=a ./f=a ./src/file=a .
+t 'mkdir -p .o/src/file-src' '-i.o/*-*' $s src/file
+# BACKUP-NEXT:0 ./.o/src/file-src/file=a ./d/g=a ./f=a ./src/file=b .
+t : '-i*.orig' $s src/file f
+# BACKUP-NEXT:0 ./d/g=a ./f=b ./f.orig=a ./src/file=b ./src/file.orig=a .
+t 'mkdir -p o/src' '-io/*' $s ./src/file
+# BACKUP-NEXT:0 ./d/g=a ./f=a ./o/src/file=a ./src/file=b .
+t : '-i../w/*.o' $s f
+# BACKUP-NEXT:0 ./d/g=a ./f=b ./f.o=a ./src/file=a .
+
+# Several files: an error ends it, and the later ones stay.
+t 'mkdir -p o/src o/d' '-io/*' $s src/file d/g f
+# BACKUP-NEXT:0 ./d/g=b ./f=b ./o/d/g=a ./o/f=a ./o/src/file=a ./src/file=b .
+t 'mkdir -p o/src' '-io/*' $s src/file d/g f
+# BACKUP-NEXT:sed: cannot rename d/g: {{.*}}
+# BACKUP-NEXT:4 ./d/g=a ./f=a ./o/src/file=a ./src/file=b .
+
+# Full paths.
+t : '-i*.orig' $s "$PWD/w/src/file"
+# BACKUP-NEXT:0 ./d/g=a ./f=a ./src/file=b ./src/file.orig=a .
+t 'mkdir -p o/src' "-i$PWD/w/o/*" $s src/file
+# BACKUP-NEXT:0 ./d/g=a ./f=a ./o/src/file=a ./src/file=b .
+t 'mkdir o' '-io/*' $s "$PWD/w/src/file" 2> err; grep -c 'cannot rename .*w/src/file: ' err
+# BACKUP-NEXT:4 ./d/g=a ./f=a ./src/file=a .
+# BACKUP-NEXT:1
+
+# No "*": the suffix goes behind the name.
+t : -i.orig $s src/file ./f
+# BACKUP-NEXT:0 ./d/g=a ./f=b ./f.orig=a ./src/file=b ./src/file.orig=a .
+t 'mkdir src/filex' -ix/y $s src/file
+# BACKUP-NEXT:0 ./d/g=a ./f=a ./src/file=b ./src/filex/y=a .
+t : -ix/y $s src/file
+# BACKUP-NEXT:sed: cannot rename src/file: {{.*}}
+# BACKUP-NEXT:4 ./d/g=a ./f=a ./src/file=a .
+
+# A backup that is there is replaced, but not a directory.
+t 'mkdir -p o/src; echo old > o/src/file' '-io/*' $s src/file
+# BACKUP-NEXT:0 ./d/g=a ./f=a ./o/src/file=a ./src/file=b .
+t 'echo old > f.orig' -i.orig $s f
+# BACKUP-NEXT:0 ./d/g=a ./f=b ./f.orig=a ./src/file=a .
+t 'mkdir -p f.orig/x' -i.orig $s f
+# BACKUP-NEXT:sed: cannot rename f: {{.*}}
+# BACKUP-NEXT:4 ./d/g=a ./f=a ./src/file=a .
+echo end
+# BACKUP-NEXT:end
+
+#--- drive.sh
+# $1 is this directory with its drive letter.  Behind other text the letter makes
+# no name of a file, and must not make one of a stream.
+t() {
+  rm -rf w; mkdir -p w/src w/o/src; cd w; echo a > src/file
+  sed "$@" s/a/b/ "$N"; echo "$? $(find . -type f | sort | while read n; do echo "$n=$(cat "$n")"; done | tr '\n' ' ')."; cd ..
+}
+N='src\file'; t '-i*.orig'; t '-io/*'; t '-io\*'; t -i.orig; t "-i$1\\w\\o\\*"
+#      DRIVE:0 ./src/file=b ./src/file.orig=a .
+# DRIVE-NEXT:0 ./o/src/file=a ./src/file=b .
+# DRIVE-NEXT:0 ./o/src/file=a ./src/file=b .
+# DRIVE-NEXT:0 ./src/file=b ./src/file.orig=a .
+# DRIVE-NEXT:0 ./o/src/file=a ./src/file=b .
+N="$1\\w\\src\\file"; t '-i*.orig'; t -i.orig; t '-io/*' 2> err; grep -c 'cannot rename .*file: ' err; t '-io_*' 2> err; grep -c 'cannot rename .*file: ' err
+# DRIVE-NEXT:0 ./src/file=b ./src/file.orig=a .
+# DRIVE-NEXT:0 ./src/file=b ./src/file.orig=a .
+# DRIVE-NEXT:4 ./src/file=a .
+# DRIVE-NEXT:1
+# DRIVE-NEXT:4 ./src/file=a .
+# DRIVE-NEXT:1
+echo end
+# DRIVE-NEXT:end
+
 # Files that fail when they are read or written.
 # RUN: %if system-linux %{ llvm-gmake --applet sh fail.sh 2>&1 \
 # RUN:   | FileCheck --match-full-lines %s --check-prefix=FAIL %}

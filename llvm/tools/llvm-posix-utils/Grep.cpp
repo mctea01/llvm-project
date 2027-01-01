@@ -195,7 +195,7 @@ void Grep::parts(StringRef F, StringRef L, size_t N, uint64_t At, char Sep) {
       return;
     prefix(F, N, At + (Best.data() - L.data()), Sep);
     W.put(Best);
-    W.put('\n');
+    W.put(O.has('z') ? '\0' : '\n');
     Pos = Best.end() - L.begin();
   }
 }

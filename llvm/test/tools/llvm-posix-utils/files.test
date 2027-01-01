@@ -215,3 +215,20 @@ cp -t e l/x d/x; echo $?; cp -l -t r l/x d/x; echo $?; cp -t e d/x ./d/x; echo $
 # CHECK-NEXT:0
 echo end
 # CHECK-NEXT:end
+
+# Attributes that cannot be kept make it fail, but the others count as well.
+# RUN: %if system-linux %{ llvm-gmake --applet sh keep.sh 2>&1 \
+# RUN:   | FileCheck --match-full-lines %s --check-prefix=KEEP %}
+
+#--- keep.sh
+# Nobody can change the permissions of this file.
+echo x > new
+for o in -p -a --preserve=mode --preserve=timestamps -f; do cp $o new /proc/self/comm; echo "$o $?"; done
+#      KEEP:cp: setting permissions for '/proc/self/comm': {{.*}}
+# KEEP-NEXT:-p 1
+# KEEP-NEXT:cp: setting permissions for '/proc/self/comm': {{.*}}
+# KEEP-NEXT:-a 1
+# KEEP-NEXT:cp: setting permissions for '/proc/self/comm': {{.*}}
+# KEEP-NEXT:--preserve=mode 1
+# KEEP-NEXT:--preserve=timestamps 0
+# KEEP-NEXT:-f 0

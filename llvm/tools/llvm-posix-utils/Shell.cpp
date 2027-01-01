@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Shell.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
@@ -15,6 +16,7 @@
 #include "llvm/Support/Path.h"
 #include "llvm/Support/Process.h"
 #include "llvm/Support/SaveAndRestore.h"
+#include "llvm/Support/Signals.h"
 #include <functional>
 #include <limits>
 #include <optional>
@@ -1083,6 +1085,8 @@ private:
     return V;
   }
   long long value(StringRef N) {
+    if (Off)
+      return 0;
     const std::string *P = S.get(N);
     if (!P || StringRef(*P).trim().empty())
       return 0;
@@ -1294,16 +1298,19 @@ private:
       return 0;
     }
     if (isDigit(W[0])) {
-      unsigned long long V = 0, Most = std::numeric_limits<long long>::max();
+      unsigned long long Most = std::numeric_limits<long long>::max();
+      APInt V;
       unsigned Radix = 0;
       if (W.size() > 1 && W[0] == '0' && isDigit(W[1]))
         Radix = 8;
       // The smallest number is one more than the largest.
-      if (W.getAsInteger(Radix, V) || V > Most + Negative) {
+      if (W.getAsInteger(Radix, V))
         Bad = true;
-        V = 0;
-      }
-      return static_cast<long long>(V);
+      else if (V.getActiveBits() <= 64 && V.getZExtValue() <= Most + Negative)
+        return static_cast<long long>(V.getZExtValue());
+      else
+        Bad |= !Off;
+      return 0;
     }
     return value(W);
   }
@@ -1332,6 +1339,22 @@ std::string Interp::arithmetic(StringRef Expr) {
 
 //===--- Commands ---------------------------------------------------------===//
 
+/// A file with the text that has no name any more; null if there is no room.
+static FileRef temporaryDocument(StringRef Text) {
+  int FD;
+  SmallString<128> Path;
+  if (sys::fs::createTemporaryFile("posix-utils", "doc", FD, Path))
+    return nullptr;
+  FileRef Out = std::make_shared<File>(FD), In;
+  sys::RemoveFileOnSignal(Path);
+  if (writeFD(FD, Text))
+    In = openFile(std::string(Path), OpenMode::Read, nullptr);
+  Out.reset();
+  sys::fs::remove(Path);
+  sys::DontRemoveFileOnSignal(Path);
+  return In;
+}
+
 bool Interp::redirect(const std::vector<Redirect> &Rs,
                       std::map<int, FileRef> *Saved) {
   for (const Redirect &R : Rs) {
@@ -1343,7 +1366,14 @@ bool Interp::redirect(const std::vector<Redirect> &Rs,
       std::string Body = R.Expand ? expandHereDoc(R.Body) : R.Body;
       if (ExpandError)
         return false;
+      // A program in the background may go on when this process has ended and
+      // nobody is left to write.
       FileRef Rd, Wr;
+      if (Body.size() > 4096 && !S.Process->Pid)
+        if (FileRef Document = temporaryDocument(Body)) {
+          S.FDs[R.FD] = Document;
+          continue;
+        }
       if (!makePipe(Rd, Wr))
         return false;
       if (Body.size() <= 4096) {
@@ -1923,6 +1953,8 @@ int Interp::command(const Strings &Args, bool SkipFunctions) {
     auto It = S.Functions.find(Args[0]);
     if (It != S.Functions.end()) {
       NodeRef Body = It->second;
+      // More may follow the first program of it.
+      ShellProcess::identify(S.Process);
       Strings Pos(Args.begin() + 1, Args.end());
       std::swap(Pos, S.Positional);
       S.Locals.emplace_back();
@@ -2019,6 +2051,12 @@ int Interp::script(const std::string &Path, const Strings &Args, bool Bash,
   if (!Buf)
     return notRun(Args[0] + ": " + Buf.getError().message(), 126);
   ShellState Sub;
+  if (!S.Process->Pid) {
+    // In the background, it is what $! stands for.
+    ShellProcess::identify(S.Process);
+    Sub.Process = S.Process;
+    Sub.Pid = S.Process->Pid;
+  }
   Sub.FDs = S.FDs;
   Sub.Cwd = S.Cwd;
   Sub.importEnvironment(S.envStrings());
@@ -2055,6 +2093,7 @@ int Interp::external(const Strings &Args) {
       if (Applet A = findApplet(Base)) {
         Strings B = Args;
         B[0] = Base.str();
+        ShellProcess::identify(S.Process);
         return A(S, B);
       }
     bool Slash = StringRef(Args[0]).contains('/');

@@ -1,6 +1,7 @@
 # The built-in POSIX shell: recipes need no sh on the PATH.
 # RUN: split-file %s %t && cd %t
 # RUN: not llvm-gmake --applet sh script.sh one 'two words' | FileCheck --match-full-lines --strict-whitespace %s
+# RUN: llvm-gmake --applet sh later.sh 2>&1 | FileCheck --check-prefix=LATER --match-full-lines %s
 # RUN: llvm-gmake -f recipe.mk | FileCheck --check-prefix=RECIPE --match-full-lines %s
 # RUN: not llvm-gmake --applet sh -c 'echo a; if then' 2>&1 | FileCheck --check-prefix=SYNTAX %s
 
@@ -91,6 +92,9 @@ for l in x:y: x:y:: 'x:y : ' x: x:: x:y:z:; do echo "$l" | { IFS=': ' read a b; 
 n=-9223372036854775808; echo $((n + 1)) $(($n)) $((-9223372036854775808 - -n)); (echo $((9223372036854775808))) 2> /dev/null; echo $?
 # CHECK-NEXT:-9223372036854775807 -9223372036854775808 0
 # CHECK-NEXT:2
+# What is not evaluated may hold anything that is a number.
+b=1/0 c='z=5'; echo $((1 ? 2 : 9223372036854775808)) $((0 && 99999999999999999999)) $((1 || b)) $((0 && c))$z
+# CHECK-NEXT:2 0 1 0
 # A here-document that is larger than a pipe may stay unread.
 L=$(printf '%070000d' 0)
 (exec 3<<EOF
@@ -106,6 +110,28 @@ exit 5
 # CHECK-NEXT:bye 5
 
 # SYNTAX: syntax error
+
+#--- script
+#!/bin/sh
+n=0
+while [ ! -e go ] && [ $n -lt 500 ]; do n=$((n + 1)); sleep 0.02; done
+[ -e go ]; echo "script $?"
+
+#--- later.sh
+# What runs in the background goes on after the shell: the rest of a function, a
+# script, which the shell does not wait for, and a program that reads much.
+f() { llvm-gmake --applet true; echo "function"; }
+f &
+rm -f go; chmod +x script
+./script &
+echo > go
+L=$(printf '%070000d' 0)
+llvm-gmake --applet sh -c 'sleep 0.3; wc -c' <<E &
+$L$L
+E
+# LATER-DAG:function
+# LATER-DAG:script 0
+# LATER-DAG:{{ *}}140001
 
 #--- recipe.mk
 all:
