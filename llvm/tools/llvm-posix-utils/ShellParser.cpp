@@ -62,13 +62,74 @@ static size_t skipDouble(StringRef S, size_t I) {
   return StringRef::npos;
 }
 
+/// The delimiter of a here-document, with its quotes removed; Quoted: there
+/// were some, so the body is not expanded.
+static std::string delimiter(StringRef W, bool &Quoted) {
+  std::string D;
+  for (size_t I = 0; I < W.size(); ++I) {
+    if (W[I] != '\'' && W[I] != '"' && W[I] != '\\') {
+      D += W[I];
+      continue;
+    }
+    Quoted = true;
+    if (W[I] == '\\' && I + 1 < W.size())
+      D += W[++I];
+  }
+  return D;
+}
+
+/// L is the line that ends a here-document; its own end may be that of Windows,
+/// where the delimiter has lost it as a blank.
+static bool isEnd(StringRef L, StringRef Delimiter) {
+  return L.consume_front(Delimiter) && (L.empty() || L == "\r");
+}
+
 /// $( ... ): scans tokens far enough to find the closing parenthesis, taking
-/// quotes, comments, nested parentheses and case patterns into account.
+/// quotes, comments, nested parentheses, case patterns and here-documents into
+/// account.
 static size_t skipCommand(StringRef S, size_t I) {
   unsigned Depth = 1, Cases = 0;
   bool WordStart = true;
+  SmallVector<std::pair<std::string, bool>, 1> HereDocs; // true for <<-
   while (I < S.size()) {
     char C = S[I];
+    if (C == '<' && S.substr(I).starts_with("<<") &&
+        !S.substr(I).starts_with("<<<")) {
+      I += 2;
+      bool Strip = S.substr(I).starts_with("-"), Quoted = false;
+      I = S.find_first_not_of(" \t", I + Strip);
+      size_t B = I;
+      while (I < S.size() && !isSpace(S[I]) &&
+             !StringRef(";&|()<>").contains(S[I]))
+        I = skipQuoted(S, I);
+      if (I == StringRef::npos)
+        return I;
+      HereDocs.push_back({delimiter(S.slice(B, I), Quoted), Strip});
+      WordStart = false;
+      continue;
+    }
+    if (C == '\n' && !HereDocs.empty()) {
+      ++I;
+      for (const auto &[End, Strip] : HereDocs)
+        for (bool Done = false; !Done;) {
+          size_t B = I, E = S.find('\n', I);
+          if (I >= S.size())
+            return StringRef::npos;
+          StringRef L = S.slice(B, E);
+          if (Strip)
+            L = L.ltrim('\t');
+          Done = isEnd(L, End);
+          I = E == StringRef::npos ? S.size() : E + 1;
+          // The parenthesis may come right after it.
+          if (!Done && L.consume_front(End) && L.starts_with(")")) {
+            Done = true;
+            I = L.data() - S.data();
+          }
+        }
+      HereDocs.clear();
+      WordStart = true;
+      continue;
+    }
     if (C == '#' && WordStart) {
       while (I < S.size() && S[I] != '\n')
         ++I;
@@ -233,7 +294,17 @@ public:
        const std::map<std::string, std::string> *Aliases)
       : S(S), Bash(Bash), Aliases(Aliases) {}
 
+  /// The text comes line by line from More.
+  Impl(std::function<bool(std::string &)> More, bool Bash,
+       const std::map<std::string, std::string> *Aliases)
+      : Bash(Bash), More(std::move(More)), Aliases(Aliases) {}
+
   NodeRef next(std::string *Err) {
+    if (More && I >= S.size()) {
+      Texts.clear();
+      S = "";
+      I = 0;
+    }
     next();
     newlines();
     if (T.K == Token::End && Error.empty())
@@ -255,6 +326,7 @@ private:
   Token T;
   std::string Error;
   bool Bash;
+  std::function<bool(std::string &)> More;
   struct Pending {
     Node *N;
     size_t Index;
@@ -267,6 +339,19 @@ private:
   const std::map<std::string, std::string> *Aliases;
   std::vector<std::pair<std::string, size_t>> Expanding;
   std::vector<std::unique_ptr<std::string>> Texts;
+
+  /// Adds the next line to the text; false if there is none.
+  bool more() {
+    std::string L;
+    if (!More || !More(L))
+      return false;
+    Expanding.clear(); // none reaches beyond its line
+    if (Texts.empty())
+      Texts.push_back(std::make_unique<std::string>());
+    *Texts.back() += L;
+    S = *Texts.back();
+    return true;
+  }
 
   /// Puts the text of an alias in the place of the word; true if it is one.
   /// *Next says if the word after it may be one as well.
@@ -314,14 +399,14 @@ private:
     for (Pending &P : HereDocs) {
       std::string Body;
       bool Done = false;
-      while (I < S.size()) {
+      while (I < S.size() || more()) {
         size_t E = S.find('\n', I);
         StringRef L = S.slice(I, E);
         I = E == StringRef::npos ? S.size() : E + 1;
         ++Line;
         if (P.Strip)
           L = L.ltrim('\t');
-        if (L == P.Delimiter) {
+        if (isEnd(L, P.Delimiter)) {
           Done = true;
           break;
         }
@@ -336,7 +421,7 @@ private:
 
   void next() {
     T = Token();
-    while (I < S.size()) {
+    while (I < S.size() || more()) {
       if (S[I] == ' ' || S[I] == '\t' || S[I] == '\r')
         ++I;
       else if (S[I] == '\\' && S.substr(I + 1).starts_with("\n")) {
@@ -372,7 +457,7 @@ private:
         return;
       }
     std::string Raw;
-    while (I < S.size()) {
+    while (I < S.size() || more()) {
       char C = S[I];
       if (isSpace(C) || StringRef(";&|()<>").contains(C))
         break;
@@ -382,6 +467,16 @@ private:
         continue;
       }
       size_t E = skipQuoted(S, I);
+      while (E == StringRef::npos) {
+        // It can only end in a line that holds what ends it.
+        char End = C != '$' ? C : S.substr(I + 1).starts_with("{") ? '}' : ')';
+        size_t From = S.size();
+        while (more() && S.find(End, From) == StringRef::npos)
+          ;
+        if (From == S.size())
+          break;
+        E = skipQuoted(S, I);
+      }
       if (E == StringRef::npos) {
         fail(C == '\'' || C == '"' || C == '`'
                  ? Twine("syntax error: unterminated quoted string")
@@ -547,19 +642,9 @@ private:
       next();
       return true;
     }
-    std::string D;
-    for (size_t J = 0; J < T.Text.size(); ++J) {
-      char C = T.Text[J];
-      if (C == '\'' || C == '"') {
-        R.Expand = false;
-      } else if (C == '\\') {
-        R.Expand = false;
-        if (J + 1 < T.Text.size())
-          D += T.Text[++J];
-      } else {
-        D += C;
-      }
-    }
+    bool Quoted = false;
+    std::string D = delimiter(T.Text, Quoted);
+    R.Expand = !Quoted;
     // The body is read at the next newline, which next() may reach already.
     N.Redirs.push_back(R);
     HereDocs.push_back({&N, N.Redirs.size() - 1, D, Strip});
@@ -801,6 +886,9 @@ private:
 ShellParser::ShellParser(StringRef Text, bool Bash,
                          const std::map<std::string, std::string> *Aliases)
     : I(std::make_unique<Impl>(Text, Bash, Aliases)) {}
+ShellParser::ShellParser(std::function<bool(std::string &)> More, bool Bash,
+                         const std::map<std::string, std::string> *Aliases)
+    : I(std::make_unique<Impl>(std::move(More), Bash, Aliases)) {}
 ShellParser::~ShellParser() = default;
 NodeRef ShellParser::next(std::string *Err) { return I->next(Err); }
 

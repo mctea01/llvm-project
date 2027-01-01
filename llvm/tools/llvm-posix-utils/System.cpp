@@ -176,12 +176,12 @@ static bool writeConsole(HANDLE H, StringRef S) {
   return true;
 }
 
-void unreadFD(int FD, size_t N) {
+bool unreadFD(int FD, size_t N) {
   HANDLE H = reinterpret_cast<HANDLE>(::_get_osfhandle(FD));
   LARGE_INTEGER By;
   By.QuadPart = -static_cast<LONGLONG>(N);
-  if (::GetFileType(H) == FILE_TYPE_DISK)
-    ::SetFilePointerEx(H, By, nullptr, FILE_CURRENT);
+  return ::GetFileType(H) == FILE_TYPE_DISK &&
+         ::SetFilePointerEx(H, By, nullptr, FILE_CURRENT);
 }
 
 bool writeFD(int FD, StringRef S, std::error_code *EC) {
@@ -293,8 +293,8 @@ long readFD(int FD, char *Buf, size_t N) {
   return R;
 }
 
-void unreadFD(int FD, size_t N) {
-  ::lseek(FD, -static_cast<off_t>(N), SEEK_CUR);
+bool unreadFD(int FD, size_t N) {
+  return ::lseek(FD, -static_cast<off_t>(N), SEEK_CUR) >= 0;
 }
 
 bool writeFD(int FD, StringRef S, std::error_code *EC) {

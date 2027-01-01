@@ -535,45 +535,90 @@ int doCmp(ShellState &S, const Strings &Args) {
                 {"ignore-initial", 'i'}}))
     return 2;
   if (O.Rest.empty() || O.Rest.size() > 4)
-    return S.fail("cmp", O.Rest.empty() ? "missing operand" : "extra operand",
+    return S.fail("cmp",
+                  O.Rest.empty() ? "missing operand"
+                                 : "extra operand '" + O.Rest[4] + "'",
                   2);
   if (O.Rest.size() == 1)
     O.Rest.push_back("-");
-  size_t Skip[2] = {0, 0}, Max = StringRef::npos;
-  auto Number = [&](StringRef V, size_t &N) {
-    if (!V.getAsInteger(0, N))
+  if (O.has('s') && O.has('l'))
+    return S.fail("cmp", "options -l and -s are incompatible", 2);
+  uint64_t Skip[2] = {0, 0}, Max = UINT64_MAX;
+  auto Number = [&](StringRef V, uint64_t &N, StringRef Option) {
+    StringRef Unit = V;
+    N = 0;
+    // A unit alone is one of it.
+    bool Bad = Unit.empty() ||
+               (isDigit(Unit[0]) ? Unit.consumeInteger(0, N) : (N = 1, false));
+    uint64_t By = Unit == "b" ? 0 : unitOf(Unit);
+    if (!Bad && By && N <= UINT64_MAX / By) {
+      N *= By;
       return true;
-    S.fail("cmp", "invalid number '" + V.str() + "'", 2);
+    }
+    S.fail("cmp", ("invalid " + Option + " value '" + V + "'").str(), 2);
     return false;
   };
   if (O.has('i')) {
     auto [A, B] = O.value('i').split(':');
-    if (!Number(A, Skip[0]) || !Number(B.empty() ? A : B, Skip[1]))
+    if (!Number(A, Skip[0], "--ignore-initial") ||
+        !Number(B.empty() ? A : B, Skip[1], "--ignore-initial"))
       return 2;
   }
   for (size_t I = 2; I < O.Rest.size(); ++I)
-    if (!Number(O.Rest[I], Skip[I - 2]))
+    if (!Number(O.Rest[I], Skip[I - 2], "--ignore-initial"))
       return 2;
-  if (O.has('n') && !Number(O.value('n'), Max))
+  if (O.has('n') && !Number(O.value('n'), Max, "--bytes"))
     return 2;
-  std::string T[2], Err;
-  StringRef V[2];
-  for (int I = 0; I < 2; ++I) {
-    if (!slurp(S, O.Rest[I], T[I], &Err)) {
-      if (!O.has('s'))
-        S.fail("cmp", O.Rest[I] + ": " + Err);
-      return 2;
-    }
-    V[I] = StringRef(T[I]).substr(Skip[I]).take_front(Max);
-  }
-  if (V[0] == V[1])
+  // What is compared comes as it is there: an input may stay open after the
+  // last byte that counts.
+  struct Input {
+    FileRef F;
+    std::vector<char> Buf = std::vector<char>(65536);
+    StringRef Have;
+    bool AtEnd = false;
+  } In[2];
+  std::string Err;
+  auto Fail = [&](int I) {
+    if (!O.has('s') || In[I].F || Err == "Is a directory")
+      S.fail("cmp", O.Rest[I] + ": " + Err);
+    return 2;
+  };
+  for (int I = 0; I < 2; ++I)
+    if (!(In[I].F = openInput(S, O.Rest[I], &Err)))
+      return Fail(I);
+  if (O.Rest[0] == "-" && O.Rest[1] == "-" && Skip[0] == Skip[1])
     return 0;
-  if (O.has('s'))
-    return 1;
-  size_t Common = std::min(V[0].size(), V[1].size());
-  size_t P =
-      std::mismatch(V[0].begin(), V[0].begin() + Common, V[1].begin()).first -
-      V[0].begin();
+  // -l aligns the numbers for the smaller of the two, if that is known.
+  uint64_t Size = std::min<uint64_t>(Max, INT64_MAX);
+  for (int I = 0; I < 2 && O.has('l'); ++I) {
+    sys::fs::file_status St;
+    if (!sys::fs::status(In[I].F->fd(), St) &&
+        St.type() == sys::fs::file_type::regular_file)
+      Size = std::min(Size, St.getSize() - std::min(St.getSize(), Skip[I]));
+  }
+  int Width = static_cast<int>(std::to_string(Size).size());
+  // Gets more of input I, at most N bytes; false after an error.
+  auto Fill = [&](int I, uint64_t N) {
+    Input &X = In[I];
+    if (!X.Have.empty() || X.AtEnd || !N)
+      return true;
+    long Got =
+        readFD(X.F->fd(), X.Buf.data(), std::min<uint64_t>(N, X.Buf.size()));
+    if (Got < 0) {
+      Err = takeReadError().message();
+      return false;
+    }
+    X.AtEnd = !Got;
+    X.Have = StringRef(X.Buf.data(), Got);
+    return true;
+  };
+  for (int I = 0; I < 2; ++I)
+    while (Skip[I] && !In[I].AtEnd) {
+      if (!Fill(I, Skip[I]))
+        return Fail(I);
+      Skip[I] -= In[I].Have.size();
+      In[I].Have = "";
+    }
   // -b: a byte as "cat -v" shows it.
   auto Visible = [](unsigned char C) {
     std::string R;
@@ -584,49 +629,68 @@ int doCmp(ShellState &S, const Strings &Args) {
       return R + '^' + char(C ^ 64);
     return R + char(C);
   };
-  if (O.has('l')) {
-    Writer W(S);
-    size_t Width = std::to_string(std::max(V[0].size(), V[1].size())).size();
-    for (; P < Common; ++P)
-      if (V[0][P] != V[1][P]) {
-        char Buf[64];
-        unsigned char X = V[0][P], Y = V[1][P];
-        if (O.has('b'))
-          snprintf(Buf, sizeof(Buf), "%*zu %3o %-4s %3o %s\n",
-                   static_cast<int>(Width), P + 1, X, Visible(X).c_str(), Y,
-                   Visible(Y).c_str());
-        else
-          snprintf(Buf, sizeof(Buf), "%*zu %3o %3o\n", static_cast<int>(Width),
-                   P + 1, X, Y);
-        W.put(Buf);
-      }
-  }
-  if (P < Common) {
-    std::string Bytes;
-    if (O.has('b')) {
+  Writer W(S);
+  uint64_t Done = 0, Lines = 0;
+  bool Differ = false, Whole = false;
+  while (Done < Max && W.ok()) {
+    for (int I = 0; I < 2; ++I)
+      if (!Fill(I, Max - Done))
+        return Fail(I);
+    StringRef &A = In[0].Have, &B = In[1].Have;
+    if (A.empty() || B.empty())
+      break;
+    size_t Common = std::min(A.size(), B.size());
+    for (size_t P = 0;; ++P) {
+      P = std::mismatch(A.begin() + P, A.begin() + Common, B.begin() + P)
+              .first -
+          A.begin();
+      if (P == Common)
+        break;
+      if (O.has('s'))
+        return 1;
+      Differ = true;
+      unsigned char X = A[P], Y = B[P];
       char Buf[64];
-      unsigned char X = V[0][P], Y = V[1][P];
-      snprintf(Buf, sizeof(Buf), " is %3o %s %3o %s", X, Visible(X).c_str(), Y,
-               Visible(Y).c_str());
-      Bytes = Buf;
+      if (O.has('l')) {
+        if (O.has('b'))
+          snprintf(Buf, sizeof(Buf), "%*llu %3o %-4s %3o %s\n", Width,
+                   static_cast<unsigned long long>(Done + P + 1), X,
+                   Visible(X).c_str(), Y, Visible(Y).c_str());
+        else
+          snprintf(Buf, sizeof(Buf), "%*llu %3o %3o\n", Width,
+                   static_cast<unsigned long long>(Done + P + 1), X, Y);
+        W.put(Buf);
+        continue;
+      }
+      Buf[0] = 0;
+      if (O.has('b'))
+        snprintf(Buf, sizeof(Buf), " is %3o %s %3o %s", X, Visible(X).c_str(),
+                 Y, Visible(Y).c_str());
+      W.put(O.Rest[0] + " " + O.Rest[1] +
+            " differ: " + (O.has('b') ? "byte " : "char ") +
+            std::to_string(Done + P + 1) + ", line " +
+            std::to_string(Lines + A.take_front(P).count('\n') + 1) + Buf +
+            "\n");
+      return 1;
     }
-    S.out(O.Rest[0] + " " + O.Rest[1] + " differ: " +
-          (O.has('b') ? "byte " : "char ") + std::to_string(P + 1) + ", line " +
-          std::to_string(V[0].take_front(P).count('\n') + 1) + Bytes + "\n");
-    return 1;
+    Lines += A.take_front(Common).count('\n');
+    Whole = A[Common - 1] == '\n';
+    Done += Common;
+    A = A.drop_front(Common);
+    B = B.drop_front(Common);
   }
-  if (V[0].size() != V[1].size()) {
-    std::string M = "EOF on " + O.Rest[V[0].size() < V[1].size() ? 0 : 1];
-    if (!Common)
+  if (Done == Max || (In[0].Have.empty() && In[1].Have.empty()))
+    return Differ;
+  if (!O.has('s')) {
+    W.flush();
+    std::string M = "EOF on " + O.Rest[In[0].Have.empty() ? 0 : 1];
+    if (!Done)
       M += " which is empty";
     else {
-      M += " after byte " + std::to_string(Common);
-      if (!O.has('l')) {
-        bool Whole = V[0][Common - 1] == '\n';
-        size_t N = V[0].take_front(Common).count('\n');
-        M += Whole ? ", line " + std::to_string(N)
-                   : ", in line " + std::to_string(N + 1);
-      }
+      M += " after byte " + std::to_string(Done);
+      if (!O.has('l'))
+        M += Whole ? ", line " + std::to_string(Lines)
+                   : ", in line " + std::to_string(Lines + 1);
     }
     S.fail("cmp", M);
   }

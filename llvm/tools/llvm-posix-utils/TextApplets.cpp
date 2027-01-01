@@ -1079,6 +1079,29 @@ static bool copyHead(ShellState &S, const FileRef &In, size_t N, bool Bytes) {
   return W.ok();
 }
 
+uint64_t unitOf(StringRef Suffix) {
+  uint64_t Base = 1024;
+  if (Suffix.size() == 2 && Suffix[1] == 'B')
+    Base = 1000;
+  else if (Suffix.size() == 3 && Suffix.ends_with("iB"))
+    Base = 1024;
+  else if (Suffix.size() > 1)
+    return 0;
+  if (Suffix.empty())
+    return 1;
+  if (Suffix == "b")
+    return 512;
+  size_t Power = StringRef("kMGTPE").find(Suffix[0] == 'K'   ? 'k'
+                                          : Suffix[0] == 'm' ? 'M'
+                                                             : Suffix[0]);
+  if (Power == StringRef::npos)
+    return 0;
+  uint64_t R = Base;
+  while (Power--)
+    R *= Base;
+  return R;
+}
+
 static int doHeadTail(ShellState &S, const Strings &Args) {
   bool Tail = Args[0] == "tail";
   Strings A = Args;
@@ -1105,17 +1128,8 @@ static int doHeadTail(ShellState &S, const Strings &Args) {
   bool Plus = V.consume_front("+"), Minus = !Plus && V.consume_front("-");
   size_t N = 0;
   bool Bad = V.consumeInteger(10, N);
-  uint64_t Unit = StringSwitch<uint64_t>(V)
-                      .Case("", 1)
-                      .Case("b", 512)
-                      .Case("kB", 1000)
-                      .Cases({"k", "K", "KiB"}, 1024)
-                      .Case("MB", 1000000)
-                      .Cases({"M", "MiB"}, 1024 * 1024)
-                      .Case("GB", 1000000000)
-                      .Cases({"G", "GiB"}, 1024 * 1024 * 1024)
-                      .Default(0);
-  if (Bad || !Unit)
+  uint64_t Unit = unitOf(V);
+  if (Bad || !Unit || N > SIZE_MAX / Unit)
     return S.fail(Args[0], "invalid number: '" + Given.str() + "'");
   N *= Unit;
   if (Tail && !Plus && !N)
@@ -1383,6 +1397,59 @@ static int doCut(ShellState &S, const Strings &Args) {
   });
 }
 
+namespace {
+struct SeqOperand {
+  long double V = 1;
+  /// The digits after the point that show it in full; -1 if it is no decimal
+  /// number.
+  int Digits = 0;
+  /// The characters before the point with no exponent, as it was written; 0 if
+  /// it is no decimal number.
+  int Front = 1;
+  /// Of a natural number the digits with no zeros in front.
+  std::string Whole = "1";
+
+  bool parse(const std::string &Arg) {
+    char *End;
+    V = std::strtold(Arg.c_str(), &End);
+    if (End == Arg.c_str() || *End || std::isnan(V))
+      return false;
+    StringRef A = StringRef(Arg).ltrim();
+    A.consume_front("+");
+    Whole.clear();
+    Digits = -1;
+    if (A.find_first_not_of("+-.0123456789eE") != StringRef::npos) {
+      // Hexadecimal or infinite.
+      if (A.contains_insensitive("0x") && A.find_first_of(".pP") == A.npos)
+        Digits = Front = 0;
+      return true;
+    }
+    size_t E = A.find_first_of("eE");
+    StringRef Number = A.take_front(E);
+    // Too large, or so small that nothing is left of it.
+    if (std::isinf(V) ||
+        (V == 0 && Number.find_first_of("123456789") != StringRef::npos))
+      return false;
+    int64_t Exponent = 0;
+    if (E != StringRef::npos) {
+      StringRef X = A.substr(E + 1);
+      X.consume_front("+");
+      if (X.getAsInteger(10, Exponent) || std::abs(Exponent) > 20000)
+        return false;
+    }
+    auto [Before, After] = Number.split('.');
+    Digits = std::max<int64_t>(0, int64_t(After.size()) - Exponent);
+    Front = Before.size() + (Before.empty() || Before == "-") +
+            std::max<int64_t>(0, Exponent);
+    if (llvm::all_of(A, isDigit)) {
+      StringRef W = A.ltrim('0');
+      Whole = W.empty() ? "0" : W.str();
+    }
+    return true;
+  }
+};
+} // namespace
+
 static int doSeq(ShellState &S, const Strings &Args) {
   std::string Sep = "\n", Format;
   bool Equal = false;
@@ -1421,34 +1488,60 @@ static int doSeq(ShellState &S, const Strings &Args) {
   if (N < 1 || N > 3)
     return S.fail("seq", N ? "extra operand '" + Args[I + 3] + "'"
                            : "missing operand");
-  long double X[3] = {1, 1, 1};
-  int Digits = 0;
-  size_t Whole = 0; // the longest part before a point, as it was given
-  for (size_t K = 0; K < N; ++K) {
-    const std::string &A = Args[I + K];
-    char *End;
-    size_t To = N == 1 ? 2 : N == 2 ? K * 2 : K;
-    X[To] = std::strtold(A.c_str(), &End);
-    if (End == A.c_str() || *End || !std::isfinite(X[To]))
-      return S.fail("seq", "invalid argument '" + A + "'");
-    size_t Dot = A.find('.');
-    if (Dot != std::string::npos && To != 2)
-      Digits = std::max(Digits, static_cast<int>(A.size() - Dot - 1));
-    StringRef Front =
-        StringRef(A).ltrim('+').take_until([](char C) { return C == '.'; });
-    if (To != 1 && Front.find_first_of("eExXpP") == StringRef::npos)
-      Whole = std::max(Whole, Front.size());
-  }
-  if (X[1] == 0)
+  SeqOperand X[3]; // the first, the step and the last
+  for (size_t K = 0; K < N; ++K)
+    if (!X[N == 1 ? 2 : N == 2 ? K * 2 : K].parse(Args[I + K]))
+      return S.fail("seq", "invalid argument '" + Args[I + K] + "'");
+  if (X[1].V == 0)
     return S.fail("seq", "invalid zero increment");
-  std::string Spec = "%0*.*Lf";
+  if (Equal && !Format.empty())
+    return S.fail("seq", "a format and -w do not go together");
+  // Fixed point only if that shows the first and the step as they are.
+  bool Fixed = X[0].Digits >= 0 && X[1].Digits >= 0;
+  int Digits = std::max({X[0].Digits, X[1].Digits, 0});
+  int Width = 0;
+  if (Equal && Fixed && X[2].Digits >= 0)
+    Width = std::max(X[0].Front, X[2].Front) + (Digits ? Digits + 1 : 0);
+  Writer W(S);
+  if (Format.empty() && !X[0].Whole.empty() && !X[1].Whole.empty() &&
+      X[1].Whole.size() < 19 && (!X[2].Whole.empty() || X[2].V == HUGE_VALL)) {
+    // Natural numbers of any size.
+    std::string V = X[0].Whole;
+    const std::string &Last = X[2].Whole;
+    uint64_t Step = std::stoull(X[1].Whole);
+    bool Any = false;
+    while (W.ok() && (Last.empty() || V.size() < Last.size() ||
+                      (V.size() == Last.size() && V <= Last))) {
+      if (Any)
+        W.put(Sep);
+      Any = true;
+      if (V.size() < static_cast<size_t>(Width))
+        W.put(std::string(Width - V.size(), '0'));
+      W.put(V);
+      uint64_t Carry = Step;
+      for (size_t P = V.size(); Carry && P--; Carry /= 10) {
+        Carry += V[P] - '0';
+        V[P] = '0' + Carry % 10;
+      }
+      if (Carry)
+        V.insert(0, std::to_string(Carry));
+    }
+    if (Any)
+      W.put('\n');
+    return 0;
+  }
+  std::string Spec = Fixed ? "%0*.*Lf" : "%Lg";
+  size_t Before = 0; // what a format prints before the number
   if (!Format.empty()) {
     // One directive for a number, and nothing else.
     size_t P = 0, Count = 0, At = 0;
     while (P < Format.size()) {
-      if (Format[P++] != '%')
+      if (Format[P++] != '%') {
+        Before += !Count;
         continue;
+      }
       if (P < Format.size() && Format[P] == '%') {
+        Before += !Count;
         ++P;
         continue;
       }
@@ -1463,30 +1556,39 @@ static int doSeq(ShellState &S, const Strings &Args) {
     Spec = Format;
     Spec.insert(At, "L");
   }
-  int Width = 0;
+  std::vector<char> Buf(512);
   auto Text = [&](long double V) {
-    char Buf[512];
-    if (Format.empty())
-      snprintf(Buf, sizeof(Buf), Spec.c_str(), Width, Digits, V);
-    else
-      snprintf(Buf, sizeof(Buf), Spec.c_str(), V);
-    return std::string(Buf);
+    for (;;) {
+      size_t Need =
+          Format.empty() && Fixed
+              ? snprintf(Buf.data(), Buf.size(), Spec.c_str(), Width, Digits, V)
+              : snprintf(Buf.data(), Buf.size(), Spec.c_str(), V);
+      if (Need < Buf.size())
+        return StringRef(Buf.data(), Need);
+      Buf.resize(Need + 1);
+    }
   };
-  if (Equal && Format.empty())
-    Width = static_cast<int>(std::max({Text(X[0]).size(), Text(X[2]).size(),
-                                       Whole + (Digits ? Digits + 1 : 0)}));
-  Writer W(S);
   bool Any = false;
-  // Half a step of tolerance in the last digit, as 0.1 is not exact.
-  long double Slack = Digits ? std::fabs(X[1]) * 1e-9L : 0;
-  for (uint64_t K = 0; W.ok(); ++K) {
-    long double V = X[0] + K * X[1];
-    if (X[1] > 0 ? V > X[2] + Slack : V < X[2] - Slack)
+  auto Beyond = [&](long double V) {
+    return X[1].V > 0 ? V > X[2].V : V < X[2].V;
+  };
+  std::string T, Old;
+  for (uint64_t K = 0; W.ok(); ++K, Old = std::move(T)) {
+    long double V = K ? X[0].V + K * X[1].V : X[0].V; // which may be -0
+    if (K && X[0].V == X[2].V)
+      break; // where a step is too small to count
+    T = Text(V).str();
+    bool Last = Beyond(V);
+    // As 0.1 is not exact, what is shown decides if that is beyond the last.
+    if (Last && (!K || T == Old || Before >= T.size() ||
+                 Beyond(std::strtold(T.c_str() + Before, nullptr))))
       break;
     if (Any)
       W.put(Sep);
-    W.put(Text(V));
+    W.put(T);
     Any = true;
+    if (Last)
+      break;
   }
   if (Any)
     W.put('\n');

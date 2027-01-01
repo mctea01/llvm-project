@@ -69,6 +69,9 @@ private:
   std::string Buf;
 };
 
+/// What a unit after a number stands for, as in 2kB or 1M; 0 if it is none.
+uint64_t unitOf(StringRef Suffix);
+
 /// Reads lines as they come, so that a program that writes to a pipe need not
 /// end first.  What was read too much goes back to a file.
 class LineReader {

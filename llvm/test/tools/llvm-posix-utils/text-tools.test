@@ -188,6 +188,43 @@ mkdir own; echo hit > own/a; grep -r hit own > own/b; echo $?; cat own/b; echo h
 # CHECK-NEXT:2
 # CHECK-NEXT:own/a:hit
 # CHECK-NEXT:0
+# cmp takes no more of its input than the bytes that count, and adds up over
+# many reads.
+echo abc > c1; echo abx > c2; echo 'abrest' | (cmp -n 2 - c1; echo $?; cat); echo 'xabrest' | (cmp -i 1:0 -n 2 - c1; echo $?; cat)
+# CHECK-NEXT:0
+# CHECK-NEXT:rest
+# CHECK-NEXT:0
+# CHECK-NEXT:rest
+(seq 30000; echo a) > c3; (seq 30000; echo b; echo) > c4; cat c3 | cmp - c4; cmp -l c3 c4 2>&1; cmp -n 1kB c3 c4; echo $?; cmp -s -n 168895 c3 c4; echo $?; cmp c1 c2 1x; cmp -s -l c1 c2; echo $?
+# CHECK-NEXT:- c4 differ: char 168895, line 30001
+# CHECK-NEXT:168895 141 142
+# CHECK-NEXT:cmp: EOF on c3 after byte 168896
+# CHECK-NEXT:0
+# CHECK-NEXT:1
+# CHECK-NEXT:cmp: invalid --ignore-initial value '1x'
+# CHECK-NEXT:cmp: options -l and -s are incompatible
+# CHECK-NEXT:2
+# How seq shows a number follows from how the first and the step are written.
+q() { seq "$@" | head -n 4 | tr '\n' ' '; echo; }
+q 1e-1 1e-1 3e-1; q 1.5e1 17; q 1 1.25e1 30; q -w 1 .5e0 1e1; q -w 1e0 1e2; q 1 0x1p-1 2; q -w 0x8 10; q -w -- -.5 .5 1; q -0 1
+# CHECK-NEXT:0.1 0.2 0.3 {{$}}
+# CHECK-NEXT:15 16 17 {{$}}
+# CHECK-NEXT:1.0 13.5 26.0 {{$}}
+# CHECK-NEXT:01.0 01.5 02.0 02.5 {{$}}
+# CHECK-NEXT:001 002 003 004 {{$}}
+# CHECK-NEXT:1 1.5 2 {{$}}
+# CHECK-NEXT:08 09 10 {{$}}
+# CHECK-NEXT:-0.5 00.0 00.5 01.0 {{$}}
+# CHECK-NEXT:-0 1 {{$}}
+q 123456789012345678901234 123456789012345678901236; q 9007199254740992 9007199254740994; q 1 inf; q -f %.1f .01 1; q -w -f %g 1 2; q 1 nan
+# CHECK-NEXT:123456789012345678901234 123456789012345678901235 123456789012345678901236 {{$}}
+# CHECK-NEXT:9007199254740992 9007199254740993 9007199254740994 {{$}}
+# CHECK-NEXT:1 2 3 4 {{$}}
+# CHECK-NEXT:0.0 1.0 {{$}}
+# CHECK-NEXT:seq: a format and -w do not go together
+# CHECK-EMPTY:
+# CHECK-NEXT:seq: invalid argument 'nan'
+# CHECK-EMPTY:
 echo end
 # CHECK-NEXT:end
 

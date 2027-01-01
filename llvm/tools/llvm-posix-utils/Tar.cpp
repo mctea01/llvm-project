@@ -468,6 +468,8 @@ private:
 
   // Writing.
   void put(StringRef D);
+  uint64_t Passed = 0;                      // the bytes of the archive so far
+  static constexpr unsigned Record = 10240; // what it is a multiple of
   void data(StringRef D) {
     put(D);
     if (size_t R = D.size() % 512)
@@ -529,6 +531,7 @@ bool Tar::excluded(StringRef Name) const {
 //===--- Writing ----------------------------------------------------------===//
 
 void Tar::put(StringRef D) {
+  Passed += D.size();
   if (InMemory) {
     Data += D;
     return;
@@ -731,7 +734,7 @@ int Tar::create() {
   InMemory = Compression == Gzip;
   for (const auto &W : Work)
     add(W.first, W.second);
-  put(std::string(1024, '\0'));
+  put(std::string(alignTo(Passed + 1024, Record) - Passed, '\0'));
   if (InMemory) {
     InMemory = false;
     put(gzipCompress(Data, 6));
@@ -757,6 +760,7 @@ bool Tar::get(char *P, size_t N) {
     if (R <= 0)
       return false;
     Got += R;
+    Passed += R;
   }
   return true;
 }
@@ -881,6 +885,7 @@ int Tar::extract() {
   for (long N; Got < 6 && (N = readFD(F->fd(), H + Got, 512 - Got)) > 0;)
     Got += N;
   Data.assign(H, Got);
+  Passed = Got;
   if (StringRef(Data).starts_with("\x1f\x8b")) {
     std::string Packed = std::move(Data);
     std::vector<char> Buf(1 << 16);
@@ -1171,10 +1176,16 @@ int Tar::extract() {
   for (size_t I = 0; I < Names.size(); ++I)
     if (!Seen[I])
       fail(Names[I] + ": Not found in archive");
-  // Take the padding, so that the writer does not see a closed pipe.
-  if (File == "-")
-    while (readFD(F->fd(), H, sizeof(H)) > 0)
-      ;
+  // Take the padding, so that the writer does not see a closed pipe; but what
+  // comes after the last record is not for this.
+  if (File == "-" && !InMemory)
+    while (Passed % Record) {
+      long N = readFD(F->fd(), H,
+                      std::min<uint64_t>(sizeof(H), Record - Passed % Record));
+      if (N <= 0)
+        break;
+      Passed += N;
+    }
   return RC;
 }
 

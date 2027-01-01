@@ -1081,13 +1081,17 @@ static int runShell(ShellState &S, const Strings &Args, bool Alone) {
   bool C = false, Stdin = false;
   if (!Sub.parseOptions(Args, I, C, Stdin))
     return 2;
-  std::string Text, Err;
+  std::string Text;
+  bool Input = false;
   if (C) {
     if (I >= Args.size())
       return S.fail(Args[0], "-c requires an argument", 2);
     Text = Args[I++];
     if (I < Args.size())
       Sub.Arg0 = Args[I++];
+  } else if (I < Args.size() && !Stdin && Args[I] == "/dev/stdin") {
+    Input = true;
+    Sub.Arg0 = Args[I++];
   } else if (I < Args.size() && !Stdin) {
     Sub.Arg0 = Args[I];
     ErrorOr<std::string> Buf = readText(S.path(Args[I++]));
@@ -1095,11 +1099,10 @@ static int runShell(ShellState &S, const Strings &Args, bool Alone) {
       return S.fail(Args[0], Sub.Arg0 + ": " + Buf.getError().message(), 127);
     Text = std::move(*Buf);
   } else {
-    if (!slurp(S, "-", Text, &Err))
-      return S.fail(Args[0], "standard input: " + Err, 2);
+    Input = true;
   }
   Sub.Positional.assign(Args.begin() + std::min(I, Args.size()), Args.end());
-  int RC = Sub.run(Text);
+  int RC = Input ? Sub.runInput() : Sub.run(Text);
   S.Signaled = Sub.Signaled;
   return RC;
 }

@@ -87,8 +87,8 @@ bool writeFD(int FD, StringRef S, std::error_code *EC = nullptr);
 /// but by lostOutput(), once.
 void writeOutput(StringRef S);
 std::error_code lostOutput();
-/// Gives back the last N bytes read, if FD is a file.
-void unreadFD(int FD, size_t N);
+/// Gives back the last N bytes read; false if FD is no file.
+bool unreadFD(int FD, size_t N);
 /// Null if this process has no such descriptor.
 FileRef stdFile(int N);
 #ifndef _WIN32
@@ -271,6 +271,10 @@ public:
   /// an error.
   ShellParser(StringRef Text, bool Bash,
               const std::map<std::string, std::string> *Aliases = nullptr);
+  /// The same with a text that More gives line by line, each with its end;
+  /// only what the next commands need is asked for.
+  ShellParser(std::function<bool(std::string &)> More, bool Bash,
+              const std::map<std::string, std::string> *Aliases = nullptr);
   ~ShellParser();
   /// The commands of the next line; null at the end, or with *Err set after a
   /// syntax error.
@@ -306,6 +310,9 @@ public:
 
   /// Runs a script and returns its exit status.
   int run(StringRef Script);
+  /// Runs what descriptor 0 holds.  As POSIX has it, a line is taken only when
+  /// its turn comes: the commands read on from there.
+  int runInput();
   /// Runs a command with this state's variables, directory and descriptors.
   int runCommand(const Strings &Args);
 

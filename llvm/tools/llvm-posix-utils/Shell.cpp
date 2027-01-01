@@ -394,7 +394,9 @@ public:
   ~Interp() { endHelpers(); }
 
   int runText(StringRef Text);
+  int runParser(ShellParser &P);
   int runTop(StringRef Text);
+  int finish();
   int exec(const NodeRef &N);
   int command(const Strings &Args, bool SkipFunctions = false);
 
@@ -2438,7 +2440,14 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
           break;
         }
     }
-    ErrorOr<std::string> Buf = readText(P);
+    ErrorOr<std::string> Buf = std::string();
+    std::string Err;
+    if (!StringRef(Args[1]).starts_with("/dev/"))
+      Buf = readText(P);
+    else if (slurp(S, Args[1], *Buf, &Err)) // a descriptor of this shell
+      Buf = decodeText(*Buf, /*Console=*/false);
+    else
+      Buf = std::make_error_code(std::errc::no_such_file_or_directory);
     if (!Buf) {
       S.fail(S.Arg0, ".: cannot open " + Args[1], 2);
       if (!Mild)
@@ -2848,6 +2857,10 @@ int Interp::runText(StringRef Text) {
   // eval and "." take more of the stack than other commands.
   SaveAndRestore<unsigned> Level(S.Depth, S.Depth + 5);
   ShellParser P(Text, S.Bash, &S.Aliases);
+  return runParser(P);
+}
+
+int Interp::runParser(ShellParser &P) {
   bool Any = false;
   while (F == None) {
     std::string Err;
@@ -2871,6 +2884,10 @@ int Interp::runText(StringRef Text) {
 
 int Interp::runTop(StringRef Text) {
   runText(Text);
+  return finish();
+}
+
+int Interp::finish() {
   checkSignals();
   int RC = runExitTrap(S.Status);
   endHelpers();
@@ -2881,6 +2898,42 @@ int ShellState::run(StringRef Script) {
   Interp I(*this, true);
   Status = I.runTop(Script);
   // Another shell may use the state.
+  Process->Trapped = 0;
+  return Status;
+}
+
+int ShellState::runInput() {
+  Interp I(*this, true);
+  std::error_code Error;
+  ShellParser P(
+      [&](std::string &Line) {
+        // "exec <file" makes that the script.
+        FileRef F = fdOf(*this, 0);
+        if (!F)
+          return false;
+        bool IsFile = unreadFD(F->fd(), 0);
+        char Buf[4096];
+        long N;
+        while ((N = readFD(F->fd(), Buf, IsFile ? sizeof(Buf) : 1)) > 0) {
+          StringRef B(Buf, N);
+          size_t E = B.find('\n');
+          if (E == StringRef::npos) {
+            Line += B;
+            continue;
+          }
+          Line += B.take_front(E + 1);
+          unreadFD(F->fd(), N - E - 1);
+          return true;
+        }
+        if (N < 0)
+          Error = takeReadError();
+        return !Line.empty();
+      },
+      Bash, &Aliases);
+  I.runParser(P);
+  if (Error)
+    Status = fail(Arg0, "standard input: " + Error.message(), 2);
+  Status = I.finish();
   Process->Trapped = 0;
   return Status;
 }

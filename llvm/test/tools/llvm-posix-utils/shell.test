@@ -2,6 +2,8 @@
 # RUN: split-file %s %t && cd %t
 # RUN: not llvm-gmake --applet sh script.sh one 'two words' | FileCheck --match-full-lines --strict-whitespace %s
 # RUN: llvm-gmake --applet sh later.sh 2>&1 | FileCheck --check-prefix=LATER --match-full-lines %s
+# RUN: cat input.sh | llvm-gmake --applet sh 2>&1 | FileCheck --check-prefix=INPUT --match-full-lines %s
+# RUN: llvm-gmake --applet sh < input.sh 2>&1 | FileCheck --check-prefix=INPUT --match-full-lines %s
 # RUN: llvm-gmake -f recipe.mk | FileCheck --check-prefix=RECIPE --match-full-lines %s
 # RUN: not llvm-gmake --applet sh -c 'echo a; if then' 2>&1 | FileCheck --check-prefix=SYNTAX %s
 
@@ -132,6 +134,68 @@ E
 # LATER-DAG:function
 # LATER-DAG:script 0
 # LATER-DAG:{{ *}}140001
+
+#--- input.sh
+# A line of a script from the standard input is taken when its turn comes, so
+# the commands can read what follows.
+read a b
+for no command
+echo "$b $a"; (read c; echo "<$c>")
+sub  shell
+if true; then
+  cat <<E; echo 'one
+    two' $(echo "three )" # )
+  ) \
+    four
+body $a
+E
+fi
+alias say='echo said'
+say 1
+say 2
+. /dev/stdin <<E
+echo dot
+E
+echo "$(cat <<'E'
+it's (
+E
+cat <<-E; cat <<\E
+	a) $a
+	E
+b )' "
+E
+)" end
+printf 'cat <<E\r\nc\r\nE\r\necho d\r\n' | sh | tr -d '\r'
+while read l && [ "$l" != . ]; do echo "l $l"; done
+5
+6
+.
+sh -c 'read x; echo "x $x"'
+7
+exec < last.sh
+echo never
+#      INPUT:no command for
+# INPUT-NEXT:<sub  shell>
+# INPUT-NEXT:body for
+# INPUT-NEXT:one
+# INPUT-NEXT:{{ *}}two three ) four
+# INPUT-NEXT:said 1
+# INPUT-NEXT:said 2
+# INPUT-NEXT:dot
+# INPUT-NEXT:it's (
+# INPUT-NEXT:a) for
+# INPUT-NEXT:b )' " end
+# INPUT-NEXT:c
+# INPUT-NEXT:d
+# INPUT-NEXT:l 5
+# INPUT-NEXT:l 6
+# INPUT-NEXT:x 7
+# INPUT-NEXT:last
+#  INPUT-NOT:{{.}}
+
+#--- last.sh
+echo last; exit
+if then (
 
 #--- recipe.mk
 all:
