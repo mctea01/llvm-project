@@ -11,6 +11,7 @@
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/Signals.h"
 #include <array>
 #include <set>
 
@@ -345,7 +346,9 @@ int doGzip(ShellState &S, const Strings &Args) {
       }
     }
     if (!slurp(S, F, In, &Err)) {
-      RC = S.fail(O.Name, F + ": " + Err);
+      RC = Err == "Is a directory"
+               ? S.fail(O.Name, F + " is a directory -- ignored", 2)
+               : S.fail(O.Name, F + ": " + Err);
       continue;
     }
     std::string To;
@@ -380,21 +383,30 @@ int doGzip(ShellState &S, const Strings &Args) {
       RC = S.fail(O.Name, To + " already exists", 2);
       continue;
     }
+    // Another name until all is there: what has this one, which may be a link
+    // to the input, is replaced and not written to.
     std::error_code EC;
-    FileRef W = openFile(PT, OpenMode::Write, &Err, S.Umask);
-    if (!W || !writeFD(W->fd(), Out, &EC)) {
-      RC = S.fail(O.Name, To + ": " + (W ? EC.message() : Err));
-      if (W) {
-        W.reset();
-        removeEntry(PT);
+    std::string Tmp;
+    FileRef W = openTemporary(PT, Tmp, &Err, S.Umask);
+    if (W && writeFD(W->fd(), Out, &EC)) {
+      W.reset();
+      if (!fs::status(S.path(F), St)) {
+        keepOwner(Tmp, St);
+        keepMode(S.path(F), -1, Tmp, St.permissions() & 0777);
+        setFileTimes(Tmp, St.getLastAccessedTime(),
+                     St.getLastModificationTime());
       }
+      EC = replaceEntry(Tmp, PT);
+    } else if (!W) {
+      RC = S.fail(O.Name, To + ": " + Err);
       continue;
     }
-    W.reset();
-    if (!fs::status(S.path(F), St)) {
-      keepOwner(PT, St);
-      keepMode(S.path(F), -1, PT, St.permissions() & 0777);
-      setFileTimes(PT, St.getLastAccessedTime(), St.getLastModificationTime());
+    if (EC) {
+      W.reset();
+      removeEntry(Tmp);
+      sys::DontRemoveFileOnSignal(Tmp);
+      RC = S.fail(O.Name, To + ": " + EC.message());
+      continue;
     }
     if (!O.has('k'))
       removeEntry(S.path(F));

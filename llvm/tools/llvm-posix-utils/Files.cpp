@@ -807,6 +807,13 @@ static bool sameEntry(const std::string &P, const std::string &Q) {
          !realPath(Q, MissingParts::None, Y) && X == Y;
 }
 
+/// The same, where a link that is the last part stands for itself.
+static bool sameName(const std::string &P, const std::string &Q) {
+  return baseName(P) == baseName(Q) &&
+         sameEntry(sys::path::parent_path(P).str(),
+                   sys::path::parent_path(Q).str());
+}
+
 FileRef openTemporary(const std::string &P, std::string &Name, std::string *Err,
                       unsigned Umask) {
   // Whoever may write to the directory can guess the name: what is there
@@ -840,9 +847,10 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
     return fail("error writing " + quote(To) + ": " + EC.message());
   };
   bool Device = Exists && Old.type() != fs::file_type::regular_file;
-  // What keeps links apart must not write to the other names of the file.
-  bool Anew = Replace || (KeepLinks && Exists && !Device && !isLink(B) &&
-                          Old.getLinkCount() > 1);
+  // What keeps links apart must not write to the other names of the file, not
+  // even through a symbolic link.
+  bool Anew =
+      Replace || (KeepLinks && Exists && !Device && Old.getLinkCount() > 1);
   if (Device || (Exists && !Anew)) {
     // The file that is there keeps its permissions.
     if (FileRef Out = S.open(To, OpenMode::Write, &Err)) {
@@ -936,6 +944,12 @@ bool Copier::copy(const std::string &From, const std::string &To,
     return fail("cannot create link " + quote(To) +
                 ": a relative source needs a target in this directory");
 
+  // A hard link to what a link leads to.
+  std::string Source = A;
+  if (How == HardLinks && !Link && isLink(A))
+    if (std::error_code EC = realPath(A, MissingParts::None, Source))
+      return fail("cannot stat " + quote(From) + ": " + EC.message());
+
   fs::file_status Old;
   if (fileExists(B)) {
     if (isRealDirectory(B) || (fs::is_directory(B) && !Link && !Replace))
@@ -946,9 +960,11 @@ bool Copier::copy(const std::string &From, const std::string &To,
     if (NoClobber && !(How == Data && !Link && OldLink && !Known))
       return true;
     bool Same = Known && Old.getUniqueID() == St.getUniqueID();
-    if (Same && How == HardLinks)
+    if (Same && How == HardLinks && (Link || !OldLink))
       return true; // that is what was asked for
-    if (Same && !(Replace && !Link && (OldLink || !sameEntry(A, B))))
+    // A symbolic link that led to the file already can become another one.
+    bool Other = How != Data && OldLink && (How == HardLinks || !isLink(A));
+    if (Same && !Other && !(Replace && !Link && (OldLink || !sameEntry(A, B))))
       return fail(quote(From) + " and " + quote(To) + " are the same file");
     // A link must not replace the file it leads to.
     fs::file_status Behind;
@@ -970,7 +986,7 @@ bool Copier::copy(const std::string &From, const std::string &To,
 
   std::error_code EC;
   if (How == HardLinks) {
-    EC = fs::create_hard_link(A, B);
+    EC = fs::create_hard_link(Source, B);
   } else if (How == SymLinks) {
     EC = makeSymbolicLink(isAbsolute(From) ? A : From, B);
     if (isLinkRefused(EC)) {
@@ -1001,8 +1017,11 @@ bool Copier::copy(const std::string &From, const std::string &To,
   } else {
     if (!Through && St.type() != fs::file_type::regular_file)
       return fail("cannot copy special file " + quote(From));
-    if (KeepLinks && St.getLinkCount() > 1) {
-      std::string &First = Links[St.getUniqueID()];
+    // The last name has no other left when mv has removed those.
+    if (KeepLinks && (St.getLinkCount() > 1 || Links.count(St.getUniqueID()))) {
+      std::string First = std::exchange(Links[St.getUniqueID()], B);
+      if (St.getLinkCount() < 2)
+        Links.erase(St.getUniqueID());
       if (!First.empty()) {
         if (fileExists(B))
           removeEntry(B);
@@ -1011,7 +1030,6 @@ bool Copier::copy(const std::string &From, const std::string &To,
           return true;
         }
       }
-      First = B;
     }
     if (!copyFile(From, To, St))
       return false;
@@ -1253,6 +1271,11 @@ int doMv(ShellState &S, const Strings &Args) {
       fs::equivalent(S.path(O.Rest[0]), S.path(To)))
     Into = false;
 #endif
+  // For another file system; names of one file stay so across the operands.
+  Copier C{S, "mv"};
+  C.Recursive = C.KeepMode = C.KeepTimes = C.KeepOwner = C.KeepLinks = true;
+  C.KeepExtended = Copier::Try;
+  C.Follow = Copier::Never;
   int RC = 0;
   std::set<std::string> Made;
   for (const std::string &A : O.Rest) {
@@ -1296,10 +1319,12 @@ int doMv(ShellState &S, const Strings &Args) {
         continue;
       }
 #endif
-      // A link must not replace the file it leads to.
+      // A link must not replace the file it leads to, unless that has another
+      // name.
       fs::file_status Behind;
       Same = Same || (isLink(PA) && !fs::status(PA, Behind) &&
-                      Behind.getUniqueID() == Old.getUniqueID());
+                      Behind.getUniqueID() == Old.getUniqueID() &&
+                      (Old.getLinkCount() < 2 || sameEntry(PA, PT)));
       if (Same) {
         Fail(quote(A) + " and " + quote(T) + " are the same file");
         continue;
@@ -1343,11 +1368,6 @@ int doMv(ShellState &S, const Strings &Args) {
       else
         EC = std::error_code();
       if (!EC) {
-        Copier C{S, "mv"};
-        C.Recursive = C.KeepMode = C.KeepTimes = C.KeepOwner = C.KeepLinks =
-            true;
-        C.KeepExtended = Copier::Try;
-        C.Follow = Copier::Never;
         if (!C.copy(A, T, true)) {
           RC = 1; // the source stays
           continue;
@@ -1457,6 +1477,10 @@ int doLn(ShellState &S, const Strings &Args) {
     std::string Old = O.has('s') && !isAbsolute(A) && !O.has('r')
                           ? S.path(joinPath(sys::path::parent_path(T), A))
                           : S.path(A);
+    if (!O.has('s') && !fileExists(Old, O.has('L'))) {
+      Fail("failed to access " + quote(A) + ": No such file or directory");
+      continue;
+    }
     if (!O.has('s') &&
         (O.has('L') ? fs::is_directory(Old) : isRealDirectory(Old))) {
       Fail(A + ": hard link not allowed for directory");
@@ -1468,8 +1492,8 @@ int doLn(ShellState &S, const Strings &Args) {
     if (fileExists(PT)) {
       // A symbolic link in place of what it leads to would lead to itself.  Its
       // source counts from where it is, but may be meant from here.
-      bool Itself =
-          !isLink(PT) && (sameEntry(Old, PT) || sameEntry(S.path(A), PT));
+      bool Itself = isLink(PT) ? !O.has('s') && !O.has('L') && sameName(Old, PT)
+                               : sameEntry(Old, PT) || sameEntry(S.path(A), PT);
       if (Itself || (!O.has('s') && SameFile(Old, PT))) {
         // Two names of one file are what was asked for.
         if (Itself || !O.has('f'))

@@ -172,7 +172,7 @@ ln -sf k/x k; echo $? $(cat k/x); ln -sf kl/x k; echo $?; (cd k && ln -sf ../k/x
 # CHECK-NEXT:1
 ln -sf x k/y; readlink k/y; ln -f nofile k/x; echo $? $(ls k)
 # CHECK-NEXT:x
-# CHECK-NEXT:ln: failed to create hard link 'k/x': No such file or directory
+# CHECK-NEXT:ln: failed to access 'nofile': No such file or directory
 # CHECK-NEXT:1 x y
 # "link/" is the directory.
 cp -r kl/ kc; cat kc/x; ls -d kc/kl 2> /dev/null; cp -s k/x kc; echo $?
@@ -213,6 +213,40 @@ cp -t e l/x d/x; echo $?; cp -l -t r l/x d/x; echo $?; cp -t e d/x ./d/x; echo $
 # CHECK-NEXT:0
 # CHECK-NEXT:cp: warning: './d/x' is named more than once
 # CHECK-NEXT:0
+# gzip replaces an output that is there and does not write through it, least of
+# all to its input.
+mkdir gz; cd gz; echo data > in; ln -s in in.gz; gzip in; echo $?; gzip -f in; echo $? $(ls); test -L in.gz || gzip -dc in.gz
+# CHECK-NEXT:gzip: in.gz already exists
+# CHECK-NEXT:2
+# CHECK-NEXT:0 in.gz
+# CHECK-NEXT:data
+ln -s in.gz in; gzip -df in.gz; echo $? $(ls); cat in; echo other > o; ln o p; ln -s o x; echo x > y; gzip y; mv y.gz x.gz; gzip -df x.gz; cat o x
+# CHECK-NEXT:0 in
+# CHECK-NEXT:data
+# CHECK-NEXT:other
+# CHECK-NEXT:x
+gzip -f ../gz; echo $?
+# CHECK-NEXT:gzip: ../gz is a directory -- ignored
+# CHECK-NEXT:2
+# cp -a does not write through a link to a file with more names; without -a it
+# does.
+ln -sf o x; echo new > n; cp -a n x; cat o; ln -sf o x; cp n x; cat o p
+# CHECK-NEXT:other
+# CHECK-NEXT:new
+# CHECK-NEXT:new
+# A hard link is made to what a link leads to, which must be there.
+ln -sf o x; cp -l x hx; cp -l n x; echo $?; cp -lf n x; ln -sf none d; ln -Lf d n; echo $?; test hx -ef o && test x -ef n && cat n
+# CHECK-NEXT:cp: cannot create link 'x': File exists
+# CHECK-NEXT:1
+# CHECK-NEXT:ln: failed to access 'd': No such file or directory
+# CHECK-NEXT:1
+# CHECK-NEXT:new
+ln -s o s; cp -sf n s; cat s; ln -f s s; echo $?; mv s p; cat p; test -L p && echo link; cd ..
+# CHECK-NEXT:new
+# CHECK-NEXT:ln: 's' and 's' are the same file
+# CHECK-NEXT:1
+# CHECK-NEXT:new
+# CHECK-NEXT:link
 echo end
 # CHECK-NEXT:end
 
