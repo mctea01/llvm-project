@@ -47,6 +47,18 @@ std::error_code realPath(const std::string &P, MissingParts Missing,
 /// The way from the directory Dir to To; both are clean absolute paths.
 std::string relativePath(StringRef To, StringRef Dir);
 
+/// The directories from where a walk starts to where it is.
+class DirectoryChain {
+public:
+  /// False if P is one of them, which a link makes possible: it has no end
+  /// then.
+  bool enter(const std::string &P);
+  void leave() { Ids.pop_back(); }
+
+private:
+  std::vector<llvm::sys::fs::UniqueID> Ids;
+};
+
 /// Time for one of the two times of a file.
 struct FileTime {
   enum Kind { Now, Keep, Given } K = Now;

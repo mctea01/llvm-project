@@ -170,6 +170,24 @@ done 2>&1 | sed 's/^\([a-z]*\): .*nosuch.*/\1/'
 # CHECK-NEXT:awk
 # CHECK-NEXT:find
 # CHECK-NEXT:xargs
+# fflush() also writes what is for files and for commands, and a command that
+# ends early stops a program that would write forever.
+awk 'BEGIN { print "x" > "f1"; r = fflush("f1"); getline x < "f1"; print x, r, fflush("nosuch") }'
+# CHECK-NEXT:x 0 -1
+awk 'BEGIN { print "x" > "f2"; fflush(); getline x < "f2"; print x }'
+# CHECK-NEXT:x
+awk 'BEGIN { printf "a" | "cat > f3"; fflush("cat > f3"); while ((getline x < "f3") < 1) close("f3"); printf "b" | "cat > f3"; print x, close("cat > f3") }'; cat f3; echo
+# CHECK-NEXT:a 0
+# CHECK-NEXT:ab
+awk 'BEGIN { while (1) print "line" | "head -n 1" }' 2>&1 | sed 's/^.*awk: //'
+# CHECK-NEXT:line
+# CHECK-NEXT:can't write to "head -n 1": broken pipe
+# What grep writes into a file that it reads as well is not found again.
+mkdir own; echo hit > own/a; grep -r hit own > own/b; echo $?; cat own/b; echo hit >> own/b; grep -c hit own/b >> own/b; echo $?
+# CHECK-NEXT:grep: own/b: input file is also the output
+# CHECK-NEXT:2
+# CHECK-NEXT:own/a:hit
+# CHECK-NEXT:0
 echo end
 # CHECK-NEXT:end
 

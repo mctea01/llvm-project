@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Files.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/CRC.h"
 #include "llvm/Support/Compression.h"
 #include "llvm/Support/Path.h"
@@ -431,6 +432,7 @@ private:
   std::string OwnerName, GroupName;
   std::optional<sys::TimePoint<>> Time;
   std::map<fs::UniqueID, std::string> Linked;
+  DirectoryChain Above;
   std::optional<fs::UniqueID> Archive; // which file F is
 
   void noteArchive() {
@@ -655,9 +657,16 @@ void Tar::add(const std::string &Base, const std::string &Name) {
   }
 #endif
   if (St.type() == fs::file_type::directory_file) {
-    header((Member.rtrim('/') + "/").str(), '5', Perm, 0, T, "", &St);
-    if (NoRecursion || Link)
+    if (NoRecursion || Link) {
+      header((Member.rtrim('/') + "/").str(), '5', Perm, 0, T, "", &St);
       return;
+    }
+    if (!Above.enter(P)) {
+      fail(Name + ": recursive directory loop; not dumped");
+      return;
+    }
+    llvm::scope_exit Leave([&] { Above.leave(); });
+    header((Member.rtrim('/') + "/").str(), '5', Perm, 0, T, "", &St);
     Strings Kids;
     if (std::error_code EC = listDirectory(P, Kids))
       fail(Name + ": Cannot open: " + EC.message());

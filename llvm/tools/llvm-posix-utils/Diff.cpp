@@ -7,6 +7,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "Applets.h"
+#include "Files.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/Support/Chrono.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/FormatVariadic.h"
@@ -50,6 +52,7 @@ private:
   std::string normalize(StringRef L) const;
   std::vector<Change> compare(ArrayRef<StringRef> A, ArrayRef<StringRef> B);
   int files(const std::string &A, const std::string &B, bool Inside);
+  DirectoryChain Above[2];
   int directories(const std::string &A, const std::string &B);
   void header(StringRef Mark, const std::string &F, size_t N);
 };
@@ -390,6 +393,17 @@ int Diff::files(const std::string &A, const std::string &B, bool Inside) {
 }
 
 int Diff::directories(const std::string &A, const std::string &B) {
+  if (sys::fs::equivalent(S.path(A), S.path(B)))
+    return 0;
+  auto Loop = [&](const std::string &D) {
+    return fail(D + ": recursive directory loop");
+  };
+  if (!Above[0].enter(S.path(A)))
+    return Loop(A);
+  llvm::scope_exit LeaveA([&] { Above[0].leave(); });
+  if (!Above[1].enter(S.path(B)))
+    return Loop(B);
+  llvm::scope_exit LeaveB([&] { Above[1].leave(); });
   std::set<std::string> Names[2];
   for (int I = 0; I < 2; ++I) {
     const std::string &D = I ? B : A;

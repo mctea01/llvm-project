@@ -86,6 +86,15 @@ bool isRealDirectory(const std::string &P) {
   return fs::is_directory(P) && !isLink(P);
 }
 
+bool DirectoryChain::enter(const std::string &P) {
+  fs::file_status St;
+  bool Known = !fs::status(P, St);
+  if (Known && is_contained(Ids, St.getUniqueID()))
+    return false;
+  Ids.push_back(St.getUniqueID());
+  return true;
+}
+
 std::error_code listDirectory(const std::string &P, Strings &Names) {
   std::error_code EC;
   for (fs::directory_iterator D(P, EC, false), E; D != E && !EC;

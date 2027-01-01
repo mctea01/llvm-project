@@ -1092,7 +1092,14 @@ private:
   bool UsedFile = false;
   std::map<std::string, Stream> Readers;                  // files and commands
   std::map<std::string, std::unique_ptr<Writer>> Writers; // files
-  std::map<std::string, std::string> Pipes;               // output for commands
+  /// A command that gets output: it starts when there is enough for it, or when
+  /// the program says so.
+  struct Consumer {
+    std::string Text;
+    FileRef To;
+    Producer Command;
+  };
+  std::map<std::string, Consumer> Pipes;
   std::map<std::string, std::shared_ptr<PosixRegex>> Compiled;
   const bool Bytes = byteLocale(S);
   std::string Out;
@@ -1504,39 +1511,48 @@ private:
         FDs[I] = It->second;
     }
   }
-  int runCommand(const std::string &Cmd, const std::string *In) {
+  int runCommand(const std::string &Cmd) {
+    feedAll();
     FileRef FDs[3];
     commandFiles(FDs);
-    llvm::thread Feed;
-    FileRef R, W;
-    if (In) {
-      makePipe(R, W);
-      FDs[0] = std::move(R);
-      Feed = llvm::thread([W = std::move(W), In]() mutable {
-        writeFD(W->fd(), *In);
-        W.reset();
-      });
+    return runShellScript(Cmd, S.Cwd, S.envStrings(), FDs);
+  }
+  void run(const std::string &Cmd, FileRef (&FDs)[3], Producer &P) {
+    P.T = llvm::thread([Cmd, &RC = P.RC, Cwd = S.Cwd, Env = S.envStrings(),
+                        In = std::move(FDs[0]), Out = std::move(FDs[1]),
+                        Err = std::move(FDs[2])]() mutable {
+      FileRef FDs[3] = {std::move(In), std::move(Out), std::move(Err)};
+      RC = runShellScript(Cmd, Cwd, Env, FDs);
+    });
+  }
+  /// Gives a command what there is for it; false if it takes no more.
+  bool feed(const std::string &Cmd, Consumer &C) {
+    if (!C.Command.T.joinable()) {
+      FileRef FDs[3];
+      commandFiles(FDs);
+      if (!makePipe(FDs[0], C.To)) {
+        die("can't redirect to " + Cmd);
+        return false;
+      }
+      run(Cmd, FDs, C.Command);
     }
-    int RC = runShellScript(Cmd, S.Cwd, S.envStrings(), FDs);
-    FDs[0].reset();
-    if (Feed.joinable())
-      Feed.join();
-    return RC;
+    bool Ok = writeFD(C.To->fd(), C.Text);
+    C.Text.clear();
+    return Ok;
+  }
+  void feedAll() {
+    for (auto &C : Pipes)
+      feed(C.first, C.second);
   }
   /// Starts a command whose output is read.
   Stream startCommand(const std::string &Cmd) {
+    feedAll();
     FileRef FDs[3];
     commandFiles(FDs);
     Stream St;
     makePipe(St.In, FDs[1]);
     St.Command = std::make_unique<Producer>();
-    St.Command->T = llvm::thread([Cmd, &RC = St.Command->RC, Cwd = S.Cwd,
-                                  Env = S.envStrings(), In = std::move(FDs[0]),
-                                  Out = std::move(FDs[1]),
-                                  Err = std::move(FDs[2])]() mutable {
-      FileRef FDs[3] = {std::move(In), std::move(Out), std::move(Err)};
-      RC = runShellScript(Cmd, Cwd, Env, FDs);
-    });
+    run(Cmd, FDs, *St.Command);
     return St;
   }
   void write(const std::string &Redir, const std::string &To,
@@ -1548,7 +1564,11 @@ private:
       return;
     }
     if (Redir == "|") {
-      Pipes[To] += Text;
+      Consumer &C = Pipes[To];
+      C.Text += Text;
+      // Who writes without an end must not go on.
+      if (C.Text.size() > 65536 && !feed(To, C))
+        die("can't write to \"" + To + "\": broken pipe");
       return;
     }
     if (To == "/dev/stderr") {
@@ -1591,11 +1611,34 @@ private:
     }
     auto It = Pipes.find(N);
     if (It != Pipes.end()) {
-      std::string In = std::move(It->second);
+      flush();
+      feed(N, It->second);
+      It->second.To.reset();
+      if (It->second.Command.T.joinable())
+        It->second.Command.T.join();
+      RC = It->second.Command.RC;
       Pipes.erase(It);
-      RC = runCommand(N, &In);
     }
     return RC;
+  }
+  /// N: a file or command, or all if it is empty.
+  int flushOutput(const std::string &N) {
+    if (N.empty() || N == "/dev/stdout")
+      flush();
+    if (N.empty())
+      feedAll();
+    for (auto &W : Writers)
+      if (N.empty() || W.first == N) {
+        W.second->flush();
+        checkWriter(W.first, *W.second);
+      }
+    auto It = Pipes.find(N);
+    if (It != Pipes.end())
+      feed(N, It->second);
+    return N.empty() || Writers.count(N) || It != Pipes.end() ||
+                   N == "/dev/stdout" || N == "/dev/stderr"
+               ? 0
+               : -1;
   }
 
   //===--- printf ---===//
@@ -2120,11 +2163,11 @@ private:
       return Value(Old);
     }
     if (N == "system")
-      return Value(static_cast<double>(runCommand(str(Arg(0)), nullptr)));
+      return Value(static_cast<double>(runCommand(str(Arg(0)))));
     if (N == "close")
       return Value(static_cast<double>(close(str(Arg(0)))));
     if (N == "fflush")
-      flush();
+      return Value(static_cast<double>(flushOutput(str(Arg(0)))));
     return Value(0.0);
   }
 

@@ -232,3 +232,35 @@ for o in -p -a --preserve=mode --preserve=timestamps -f; do cp $o new /proc/self
 # KEEP-NEXT:--preserve=mode 1
 # KEEP-NEXT:--preserve=timestamps 0
 # KEEP-NEXT:-f 0
+
+# A link to a directory above is not followed again.
+# RUN: %if system-linux %{ llvm-gmake --applet sh loop.sh 2>&1 \
+# RUN:   | FileCheck --match-full-lines %s --check-prefix=LOOP %}
+
+#--- loop.sh
+mkdir -p top/d; echo hit > top/x; ln -s .. top/d/up; cp -r top top2; echo more >> top2/x
+grep -R hit top; echo $?
+#      LOOP:grep: top/d/up: warning: recursive directory loop
+# LOOP-NEXT:top/x:hit
+# LOOP-NEXT:0
+ls -RL top > list; echo $?; cat list
+# LOOP-NEXT:ls: top/d/up: not listing already-listed directory
+# LOOP-NEXT:2
+# LOOP-NEXT:top:
+# LOOP-NEXT:d
+# LOOP-NEXT:x
+# LOOP-EMPTY:
+# LOOP-NEXT:top/d:
+# LOOP-NEXT:up
+diff -r top top2; echo $?
+# LOOP-NEXT:diff: top/d/up: recursive directory loop
+# LOOP-NEXT:diff -r top/x top2/x
+# LOOP-NEXT:1a2
+# LOOP-NEXT:> more
+# LOOP-NEXT:2
+tar -chf t.tar top; echo $?; tar -tf t.tar
+# LOOP-NEXT:tar: top/d/up: recursive directory loop; not dumped
+# LOOP-NEXT:2
+# LOOP-NEXT:top/
+# LOOP-NEXT:top/d/
+# LOOP-NEXT:top/x

@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Files.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/Path.h"
@@ -870,6 +871,7 @@ private:
            Item &It);
   void show(std::vector<Item> &Items, bool Total);
   void directory(const std::string &D);
+  DirectoryChain Above;
   bool First = true, Many = false;
 };
 } // namespace
@@ -1009,13 +1011,18 @@ void List::show(std::vector<Item> &Items, bool Total) {
 }
 
 void List::directory(const std::string &D) {
+  std::string P = S.path(D);
+  if (!Above.enter(P)) {
+    RC = S.fail("ls", D + ": not listing already-listed directory", 2);
+    return;
+  }
+  llvm::scope_exit Leave([&] { Above.leave(); });
   if (Many) {
     if (!First)
       W.put('\n');
     W.put(D + ":\n");
   }
   First = false;
-  std::string P = S.path(D);
   Strings Kids;
   if (std::error_code EC = listDirectory(P, Kids)) {
     RC = S.fail("ls", "cannot open directory '" + D + "': " + EC.message(), 2);

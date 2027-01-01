@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Applets.h"
+#include "Files.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Path.h"
@@ -34,6 +35,7 @@ private:
   Writer W;
   std::vector<std::shared_ptr<PosixRegex>> Ps;
   Strings Files;
+  DirectoryChain Above;
   Strings Include, Exclude, ExcludeDir;
   size_t Max = ~size_t(0), Before = 0, After = 0;
   bool Names = false, AnyMatch = false, Printed = false;
@@ -134,6 +136,11 @@ void Grep::collect(const std::string &F, bool Top) {
     if (!Top && (anyGlob(ExcludeDir, Base) ||
                  (!O.has('R') && sys::fs::is_symlink_file(P))))
       return;
+    if (!Above.enter(P)) {
+      if (!O.has('s'))
+        S.err("grep: " + F + ": warning: recursive directory loop\n");
+      return;
+    }
     std::error_code EC;
     Strings Kids;
     for (sys::fs::directory_iterator I(P, EC), E; I != E && !EC;
@@ -147,6 +154,7 @@ void Grep::collect(const std::string &F, bool Top) {
     llvm::sort(Kids);
     for (const std::string &K : Kids)
       collect(F == "." && O.Rest.empty() ? K : joinPath(F, K), false);
+    Above.leave();
     return;
   }
   if (!Top && !O.has('R') && sys::fs::is_symlink_file(P))
@@ -362,12 +370,26 @@ int Grep::run() {
     Names = Deep ? O.Rest.empty() || O.Rest.size() > 1 ||
                        sys::fs::is_directory(S.path(O.Rest[0]))
                  : O.Rest.size() > 1;
+  // What goes into a file that is read as well would be found again, and so on.
+  sys::fs::file_status Target;
+  bool Whole = Max > 1 && !List && !O.has('q') && !O.has('c') && fdOf(S, 1) &&
+               !sys::fs::status(fdOf(S, 1)->fd(), Target) &&
+               Target.type() == sys::fs::file_type::regular_file;
   for (const std::string &F : Files) {
     std::string Err;
     FileRef In = openInput(S, F, &Err);
     if (!In) {
       if (!O.has('s'))
         S.fail("grep", F + ": " + Err);
+      RC = 2;
+      continue;
+    }
+    sys::fs::file_status St;
+    if (Whole && !sys::fs::status(In->fd(), St) &&
+        St.getUniqueID() == Target.getUniqueID()) {
+      if (!O.has('s'))
+        S.fail("grep", (F == "-" ? "(standard input)" : F) +
+                           ": input file is also the output");
       RC = 2;
       continue;
     }
