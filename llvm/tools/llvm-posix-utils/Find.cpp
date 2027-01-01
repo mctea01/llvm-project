@@ -49,10 +49,8 @@ static char typeLetter(const fs::file_status &St, bool Link) {
 }
 
 static std::string linkTarget(const std::string &P) {
-  SmallString<256> L;
-  if (fs::readlink(P, L))
-    return "";
-  return std::string(L);
+  std::string L;
+  return readLink(P, L) ? "" : L;
 }
 
 //===----------------------------------------------------------------------===//

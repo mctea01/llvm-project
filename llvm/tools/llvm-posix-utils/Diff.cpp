@@ -289,7 +289,7 @@ int Diff::files(const std::string &A, const std::string &B, bool Inside) {
   std::string T[2], Err;
   const std::string *F[2] = {&A, &B};
   for (int I = 0; I < 2; ++I) {
-    if (O.has('N') && *F[I] != "-" && !sys::fs::exists(S.path(*F[I])))
+    if (O.has('N') && *F[I] != "-" && !pathExists(S.path(*F[I])))
       continue;
     if (!slurp(S, *F[I], T[I], &Err))
       return fail(*F[I] + ": " + Err);
@@ -408,7 +408,7 @@ int Diff::directories(const std::string &A, const std::string &B) {
   for (int I = 0; I < 2; ++I) {
     const std::string &D = I ? B : A;
     std::error_code EC;
-    if (O.has('N') && !sys::fs::exists(S.path(D)))
+    if (O.has('N') && !pathExists(S.path(D)))
       continue;
     for (sys::fs::directory_iterator It(S.path(D), EC), E; It != E && !EC;
          It.increment(EC)) {

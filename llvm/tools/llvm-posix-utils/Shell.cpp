@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Shell.h"
+#include "Files.h"
 #include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
@@ -2097,7 +2098,7 @@ int Interp::external(const Strings &Args) {
         return A(S, B);
       }
     bool Slash = StringRef(Args[0]).contains('/');
-    if (Slash && sys::fs::exists(S.path(Args[0])))
+    if (Slash && pathExists(S.path(Args[0])))
       return notRun(Args[0] + ": Permission denied", 126);
     return notRun(Args[0] + ": not found", 127);
   }
@@ -2376,9 +2377,8 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
     std::string New = cleanPath(S.path(D));
     if (Real) {
       // Links first and ".." after that, unlike without -P.
-      SmallString<128> R;
-      if (!sys::fs::real_path(joinPath(S.Cwd, D), R))
-        New = cleanPath(R);
+      if (std::string R; !realPath(joinPath(S.Cwd, D), MissingParts::None, R))
+        New = R;
     }
     if (!D.empty() && !sys::fs::is_directory(New))
       return S.fail(S.Arg0, "cd: can't cd to " + D, 2);
@@ -2394,9 +2394,8 @@ int Interp::builtin(const Strings &Args, bool *Handled, bool Mild) {
     if (N > 1 && Args[1] != "-P" && Args[1] != "-L")
       return Unsupported(Args[1]);
     if (N > 1 && Args[1] == "-P") {
-      SmallString<128> R;
-      if (!sys::fs::real_path(D, R))
-        D = cleanPath(R);
+      if (std::string R; !realPath(D, MissingParts::None, R))
+        D = R;
     }
     S.out(D + "\n");
     return 0;

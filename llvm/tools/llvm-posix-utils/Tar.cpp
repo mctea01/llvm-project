@@ -492,9 +492,10 @@ private:
   };
   struct PendingLink {
     std::string Path, To;
-    bool Hard;
+    bool Hard, Safe;
   };
-  void makeLink(const PendingLink &L);
+  /// With Now, only if nothing that comes later can change how it is made.
+  bool makeLink(const PendingLink &L, bool Now);
   /// False if a link leads from the directory of P to one that is not in Dir.
   bool isBelow(StringRef P);
   std::set<std::string> Below; // directories known to be there
@@ -650,16 +651,14 @@ void Tar::add(const std::string &Base, const std::string &Name) {
     (File == "-" ? S.err(Name + "\n") : S.out(Name + "\n"));
   int64_t T = sys::toTimeT(Time ? *Time : St.getLastModificationTime());
   unsigned Perm = St.permissions() & 07777;
-#ifndef _WIN32
   if (Link) {
-    SmallString<256> L;
-    if (std::error_code EC = fs::readlink(P, L))
+    std::string L;
+    if (std::error_code EC = readLink(P, L))
       fail(Name + ": Cannot readlink: " + EC.message());
     else
       header(Member, '2', 0777, 0, T, L, &St);
     return;
   }
-#endif
   if (St.type() == fs::file_type::directory_file) {
     if (NoRecursion || Link) {
       header((Member.rtrim('/') + "/").str(), '5', Perm, 0, T, "", &St);
@@ -777,19 +776,36 @@ bool Tar::isBelow(StringRef P) {
   return true;
 }
 
-void Tar::makeLink(const PendingLink &L) {
+bool Tar::makeLink(const PendingLink &L, bool Now) {
   Below.clear();
   std::error_code EC;
-  if (L.Hard)
+  if (L.Hard) {
     EC = fs::create_hard_link(L.To, L.Path);
-  else
+  } else {
+    std::string Behind = joinPath(sys::path::parent_path(L.Path), L.To);
 #ifdef _WIN32
-    EC = std::make_error_code(std::errc::operation_not_supported);
-#else
-    EC = fs::create_link(L.To, L.Path);
+    // A link to a directory is of another kind.
+    if (Now && !fileExists(Behind, true))
+      return false;
 #endif
+    EC = makeSymbolicLink(L.To, L.Path);
+    if (isLinkRefused(EC)) {
+      // A copy of what is complete, but of nothing outside of the directory.
+      if (Now)
+        return false;
+      if (!L.Safe || !fileExists(Behind, true)) {
+        fail(L.Path + ": Cannot link to " + L.To + ": " +
+             (L.Safe ? NoLinkHere : EC.message()));
+        return true;
+      }
+      if (!copyForLink(S, "tar", Behind, L.Path))
+        RC = std::max(RC, 2);
+      return true;
+    }
+  }
   if (EC)
     fail(L.Path + ": Cannot link to " + L.To + ": " + EC.message());
+  return true;
 }
 
 void Tar::finish(const std::string &P, const Member &M, bool Link) {
@@ -1092,19 +1108,20 @@ int Tar::extract() {
             bool Safe =
                 Absolute || !(isAbsolute(Link) ||
                               is_contained(llvm::split(Link, '/'), ".."));
-            Links.push_back({P, Link, false});
-            if (Safe) {
-              makeLink(Links.pop_back_val());
+            Links.push_back({P, Link, false, Safe});
+            if (Safe && makeLink(Links.back(), true)) {
+              Links.pop_back();
               if (isLink(P))
                 finish(P, M, true);
             }
           } else if (M.Type == '1') {
-            Links.push_back({P, joinPath(Dir, Absolute ? Link : To), true});
+            Links.push_back(
+                {P, joinPath(Dir, Absolute ? Link : To), true, true});
             bool Later = llvm::any_of(Links, [&](const PendingLink &L) {
               return L.Path == Links.back().To;
             });
             if (!Later)
-              makeLink(Links.pop_back_val());
+              makeLink(Links.pop_back_val(), false);
           } else {
             Out = openFile(P, OpenMode::Write, &Err, S.Umask);
             if (!Out)
@@ -1134,8 +1151,19 @@ int Tar::extract() {
       finish(P, M, false);
     }
   }
+#ifdef _WIN32
+  // First those that lead to something, which others may lead to.
+  for (size_t Before = 0; Before != Links.size();) {
+    Before = Links.size();
+    llvm::erase_if(Links, [&](const PendingLink &L) {
+      return !L.Hard &&
+             fileExists(joinPath(sys::path::parent_path(L.Path), L.To), true) &&
+             makeLink(L, false);
+    });
+  }
+#endif
   for (const PendingLink &L : Links)
-    makeLink(L);
+    makeLink(L, false);
   for (const auto &D : llvm::reverse(Dirs))
     // A later member may have put a link in its place.
     if (isRealDirectory(D.first))

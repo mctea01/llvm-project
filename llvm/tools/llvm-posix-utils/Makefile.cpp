@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Archive.h"
+#include "Files.h"
 #include "JobServer.h"
 #include "Make.h"
 #include "llvm/ADT/StringExtras.h"
@@ -844,9 +845,8 @@ std::string Make::function(StringRef F, StringRef Raw) {
   {
     Strings R;
     for (const std::string &W : splitWords(Expand(Raw))) {
-      SmallString<256> P;
-      if (!fs::real_path(joinPath(Cwd, W), P))
-        R.push_back(cleanPath(P));
+      if (std::string P; !realPath(joinPath(Cwd, W), MissingParts::None, P))
+        R.push_back(P);
     }
     return joinWords(R);
   }
@@ -1398,9 +1398,9 @@ void Make::include(StringRef Names, bool Optional) {
       L.push_back(W);
     for (const std::string &F : L) {
       std::string P = F;
-      if (!isAbsolute(F) && !fs::exists(joinPath(Cwd, F)))
+      if (!isAbsolute(F) && !pathExists(joinPath(Cwd, F)))
         for (const std::string &D : Opts.IncludeDirs)
-          if (fs::exists(joinPath(Cwd, joinPath(D, F)))) {
+          if (pathExists(joinPath(Cwd, joinPath(D, F)))) {
             P = joinPath(D, F);
             break;
           }
@@ -2350,7 +2350,7 @@ bool Make::read() {
   Strings Files = Opts.Makefiles;
   if (Files.empty())
     for (const char *N : {"GNUmakefile", "makefile", "Makefile"})
-      if (fs::exists(joinPath(Cwd, N))) {
+      if (pathExists(joinPath(Cwd, N))) {
         Files.push_back(N);
         break;
       }

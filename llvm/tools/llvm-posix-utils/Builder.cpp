@@ -42,7 +42,7 @@ std::string Make::vpath(StringRef Name, size_t *Rank) {
     bool Match = patternMatch(V.first, Name, nullptr);
     for (const std::string &D : V.second) {
       ++N;
-      if (Match && fs::exists(joinPath(Cwd, joinPath(D, Name))))
+      if (Match && pathExists(joinPath(Cwd, joinPath(D, Name))))
         return joinPath(D, Name);
     }
   }
@@ -51,7 +51,7 @@ std::string Make::vpath(StringRef Name, size_t *Rank) {
     for (const std::string &W : splitWords(P)) {
       for (StringRef D : splitPathList(W)) {
         ++N;
-        if (!D.empty() && fs::exists(joinPath(Cwd, joinPath(D, Name))))
+        if (!D.empty() && pathExists(joinPath(Cwd, joinPath(D, Name))))
           return joinPath(D, Name);
       }
     }
@@ -122,7 +122,7 @@ static StringRef plainName(StringRef S) {
 
 bool Make::exists(StringRef Name) {
   StringRef Lib, Member;
-  if (fs::exists(joinPath(Cwd, Name)) || !vpath(Name).empty())
+  if (pathExists(joinPath(Cwd, Name)) || !vpath(Name).empty())
     return true;
   if (!splitMember(Name, Lib, Member))
     return false;
@@ -134,7 +134,7 @@ bool Make::exists(StringRef Name) {
 
 void Make::statMember(Target &T, StringRef Lib, StringRef Member) {
   std::string L = Lib.str();
-  if (!fs::exists(joinPath(Cwd, L)))
+  if (!pathExists(joinPath(Cwd, L)))
     if (std::string P = vpath(L); !P.empty()) {
       L = P;
       T.Path = P + "(" + Member.str() + ")";
@@ -182,10 +182,9 @@ void Make::stat(Target &T) {
   auto Links = [&](StringRef Name) {
     std::string P = joinPath(Cwd, Name);
     fs::file_status L;
-    SmallString<256> To;
+    std::string To;
     for (unsigned N = 0;
-         N < 40 && !fs::status(P, L, false) &&
-         L.type() == fs::file_type::symlink_file && !fs::readlink(P, To);
+         N < 40 && !fs::status(P, L, false) && isLink(P) && !readLink(P, To);
          ++N) {
       T.Time = std::max(T.Time, L.getLastModificationTime());
       P = joinPath(sys::path::parent_path(P), To);
@@ -1914,7 +1913,7 @@ bool Make::remakeMakefiles() {
     // A rule without a recipe matters if it says what a missing file needs.
     if (llvm::none_of(T.Rules, [&](const RuleInst &R) {
           return R.Commands || (!R.Deps.empty() && Needed.count(T.Name) &&
-                                !fs::exists(joinPath(Cwd, T.Name)));
+                                !pathExists(joinPath(Cwd, T.Name)));
         }))
       return;
     stat(T);
@@ -1975,7 +1974,7 @@ bool Make::remakeMakefiles() {
   if (Changed)
     return true;
   for (auto &M : MissingIncludes) {
-    if (fs::exists(joinPath(Cwd, M.first)))
+    if (pathExists(joinPath(Cwd, M.first)))
       continue;
     // A rule that has nothing to run is taken as made.
     std::string Why = "No rule to make target '" + M.first + "'";

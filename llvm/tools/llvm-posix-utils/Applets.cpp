@@ -831,13 +831,7 @@ static int doReadlink(ShellState &S, const Strings &Args) {
     } else if (Real || O.has('f') || O.has('e') || O.has('m')) {
       EC = Resolve(F, R);
     } else {
-#ifdef _WIN32
-      EC = std::make_error_code(std::errc::invalid_argument);
-#else
-      SmallString<256> L;
-      EC = fs::readlink(S.path(F), L);
-      R = std::string(L);
-#endif
+      EC = readLink(S.path(F), R);
     }
     if (EC) {
       RC = Quiet ? 1 : S.fail(O.Name, F + ": " + EC.message());

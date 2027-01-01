@@ -19,6 +19,22 @@ bool fileExists(const std::string &P, bool Follow = false);
 /// A symbolic link; on Windows also a junction.  Nothing that removes files or
 /// changes them may go through one that it meets below its operands.
 bool isLink(const std::string &P);
+/// As fs::exists(), but a link that leads nowhere does not exist on any system.
+bool pathExists(const std::string &P);
+/// What a link holds; on Windows with "/" between the parts.
+std::error_code readLink(const std::string &P, std::string &Target);
+/// Makes P a symbolic link that holds Target.  Windows has to know if that is a
+/// directory: it is one if it exists as such, ends in "/" or Directory says so.
+std::error_code makeSymbolicLink(const std::string &Target,
+                                 const std::string &P, bool Directory = false);
+/// True if makeSymbolicLink() failed as this user or this file system may have
+/// no links, which are copies then.  Only on Windows.
+bool isLinkRefused(std::error_code EC);
+/// Copies what is at From, all of it, to take the place of a link to it.
+bool copyForLink(ShellState &S, StringRef Name, const std::string &From,
+                 const std::string &To);
+/// What to say if there is nothing that could be copied.
+extern const char NoLinkHere[];
 /// A directory, but no link to one.
 bool isRealDirectory(const std::string &P);
 /// The names in a directory, sorted.

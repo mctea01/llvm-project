@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Files.h"
+#include "llvm/Support/ConvertUTF.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -20,6 +21,7 @@
 #ifdef _WIN32
 #include "llvm/Support/Windows/WindowsSupport.h"
 #include "llvm/Support/WindowsError.h"
+#include <winioctl.h>
 #else
 #include <fcntl.h>
 #include <grp.h>
@@ -81,9 +83,112 @@ bool isLink(const std::string &P) {
 #endif
 }
 
+#ifdef _WIN32
+/// What a junction holds.
+static std::error_code readJunction(const std::string &P,
+                                    SmallVectorImpl<char> &Target) {
+  SmallVector<wchar_t, 128> W;
+  if (std::error_code EC = sys::windows::widenPath(bare(P), W))
+    return EC;
+  HANDLE H = ::CreateFileW(
+      W.data(), FILE_READ_ATTRIBUTES,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+      nullptr);
+  if (H == INVALID_HANDLE_VALUE)
+    return mapWindowsError(::GetLastError());
+  alignas(8) char B[MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+  DWORD N = 0;
+  bool Ok = ::DeviceIoControl(H, FSCTL_GET_REPARSE_POINT, nullptr, 0, B,
+                              sizeof(B), &N, nullptr);
+  ::CloseHandle(H);
+  // A tag, a length, the places and the lengths of two names, and the names.
+  // The second one is for users; a volume without a letter has none.
+  size_t At = 16;
+  if (Ok && N >= At &&
+      support::endian::read32le(B) == IO_REPARSE_TAG_MOUNT_POINT) {
+    size_t Len = support::endian::read16le(B + 14);
+    At += support::endian::read16le(B + 12);
+    if (Len && At + Len <= N)
+      return sys::windows::UTF16ToUTF8(reinterpret_cast<wchar_t *>(B + At),
+                                       Len / sizeof(wchar_t), Target);
+  }
+  return std::make_error_code(std::errc::invalid_argument);
+}
+#endif
+
+std::error_code readLink(const std::string &P, std::string &Target) {
+  SmallString<256> L;
+  std::error_code EC = fs::readlink(P, L);
+#ifdef _WIN32
+  if (EC == std::errc::invalid_argument)
+    EC = readJunction(P, L);
+  llvm::replace(L, '\\', '/');
+#endif
+  Target = std::string(L);
+  return EC;
+}
+
+std::error_code makeSymbolicLink(const std::string &Target,
+                                 const std::string &P, bool Directory) {
+#ifdef _WIN32
+  SmallVector<wchar_t, 128> T, W;
+  std::string Back = Target;
+  llvm::replace(Back, '/', '\\');
+  if (std::error_code EC = sys::windows::widenPath(Back, T))
+    return EC;
+  if (std::error_code EC = sys::windows::widenPath(P, W))
+    return EC;
+  DWORD Flags = 0;
+  if (Directory || StringRef(Target).ends_with("/") ||
+      fs::is_directory(joinPath(sys::path::parent_path(P), Target)))
+    Flags = SYMBOLIC_LINK_FLAG_DIRECTORY;
+  // Developer Mode lets everyone make links, but only with a flag that is an
+  // error before Windows 10 1703.
+  const DWORD Unprivileged = 2;
+  DWORD E = 0;
+  if (!::CreateSymbolicLinkW(W.data(), T.data(), Flags | Unprivileged)) {
+    E = ::GetLastError();
+    if (E == ERROR_INVALID_PARAMETER)
+      E = ::CreateSymbolicLinkW(W.data(), T.data(), Flags) ? 0
+                                                           : ::GetLastError();
+  }
+  // Wine reports success and makes nothing.
+  if (!E && !isLink(P))
+    E = ERROR_NOT_SUPPORTED;
+  if (E == ERROR_PRIVILEGE_NOT_HELD || E == ERROR_INVALID_FUNCTION ||
+      E == ERROR_NOT_SUPPORTED)
+    return std::make_error_code(std::errc::operation_not_permitted);
+  return E ? mapWindowsError(E) : std::error_code();
+#else
+  return fs::create_symlink(Target, P);
+#endif
+}
+
+bool isLinkRefused(std::error_code EC) {
+#ifdef _WIN32
+  return EC == std::errc::operation_not_permitted;
+#else
+  return false;
+#endif
+}
+
+const char NoLinkHere[] =
+    "it does not exist, and without Developer Mode or the rights of an "
+    "administrator links are copies here";
+
 bool fileExists(const std::string &P, bool Follow) {
   fs::file_status St;
   return !fs::status(P, St, Follow) || (!Follow && isLink(P));
+}
+
+bool pathExists(const std::string &P) {
+#ifdef _WIN32
+  // Windows looks at the link itself.
+  if (isLink(P))
+    return fileExists(P, true);
+#endif
+  return fs::exists(P);
 }
 
 bool isRealDirectory(const std::string &P) {
@@ -157,6 +262,15 @@ std::error_code moveEntry(const std::string &From, const std::string &To) {
   if (isRealDirectory(From) && isRealDirectory(To) &&
       !fs::equivalent(From, To) && !::RemoveDirectoryW(B.data()))
     return mapWindowsError(::GetLastError());
+  // Nothing replaces a link to a directory, and such a link replaces nothing.
+  fs::file_status X, Y;
+  if ((isLink(From) || isLink(To)) && !isRealDirectory(To) &&
+      !fs::status(bare(From), X, false) && !fs::status(bare(To), Y, false) &&
+      X.getUniqueID() != Y.getUniqueID() &&
+      (X.type() == fs::file_type::directory_file ||
+       Y.type() == fs::file_type::directory_file))
+    if (std::error_code EC = removeEntry(To))
+      return EC;
   // Virus scanners and the like may have the file open for a moment.
   for (int Try = 0;; ++Try) {
     if (::MoveFileExW(A.data(), B.data(), MOVEFILE_REPLACE_EXISTING))
@@ -190,6 +304,22 @@ std::error_code replaceEntry(const std::string &New, const std::string &To) {
 /// Links counts those that led here.
 static std::error_code realPath(const std::string &P, MissingParts Missing,
                                 std::string &Out, unsigned Links) {
+#ifdef _WIN32
+  // Windows drops "x/.." without a look at x, which can be a link.
+  size_t Dots = (P + "/").find("/../");
+  if (Dots != std::string::npos && Dots) {
+    std::string Front;
+    if (std::error_code EC = realPath(
+            P.substr(0, Dots),
+            Missing == MissingParts::Any ? Missing : MissingParts::None, Front,
+            Links))
+      return EC;
+    Front = cleanPath(Front + "/..");
+    StringRef Rest = StringRef(P).substr(Dots + 3).ltrim('/');
+    return realPath(Rest.empty() ? Front : joinPath(Front, Rest), Missing, Out,
+                    Links);
+  }
+#endif
   SmallString<256> R;
   if (!fs::real_path(P, R)) {
     Out = cleanPath(R);
@@ -198,16 +328,13 @@ static std::error_code realPath(const std::string &P, MissingParts Missing,
   std::error_code None =
       std::make_error_code(std::errc::no_such_file_or_directory);
   std::string C = bare(P);
-#ifndef _WIN32
   // A link to what does not exist.
-  if (SmallString<256> L;
-      Missing != MissingParts::None && !fs::readlink(C, L)) {
+  if (std::string L; Missing != MissingParts::None && !readLink(C, L)) {
     if (Links >= 40)
       return std::make_error_code(std::errc::too_many_symbolic_link_levels);
     return realPath(joinPath(sys::path::parent_path(C), L), Missing, Out,
                     Links + 1);
   }
-#endif
   StringRef Up = sys::path::parent_path(C);
   if (Missing == MissingParts::None || Up.empty() || Up == C)
     return None;
@@ -845,31 +972,32 @@ bool Copier::copy(const std::string &From, const std::string &To,
   if (How == HardLinks) {
     EC = fs::create_hard_link(A, B);
   } else if (How == SymLinks) {
-#ifdef _WIN32
-    return fail("symbolic links are not supported on this system");
-#else
-    EC = fs::create_link(From, B);
-#endif
+    EC = makeSymbolicLink(isAbsolute(From) ? A : From, B);
+    if (isLinkRefused(EC)) {
+      if (!copyFile(From, To, St))
+        return false;
+      EC = std::error_code();
+    }
   } else if (Link) {
-#ifndef _WIN32
-    SmallString<256> L;
-    EC = fs::readlink(A, L);
+    std::string L;
+    EC = readLink(A, L);
     if (!EC)
-      EC = fs::create_link(L, B);
+      EC = makeSymbolicLink(L, B, St.type() == fs::file_type::directory_file);
     if (!EC && KeepOwner)
       keepOwner(B, St);
     if (!EC && KeepTimes)
       setFileTimes(B, St.getLastAccessedTime(), St.getLastModificationTime(),
                    false);
-#else
-    // What it leads to; making links needs a privilege.
-    bool Ok = fs::is_directory(A)
-                  ? !fs::status(A, St) && copyDirectory(From, To, St)
-                  : copyFile(From, To, St);
-    if (Ok)
-      report(From, To);
-    return Ok;
-#endif
+    if (isLinkRefused(EC)) {
+      if (fs::status(A, St))
+        return fail("cannot copy what " + quote(From) +
+                    " leads to: " + NoLinkHere);
+      if (!(St.type() == fs::file_type::directory_file
+                ? copyDirectory(From, To, St)
+                : copyFile(From, To, St)))
+        return false;
+      EC = std::error_code();
+    }
   } else {
     if (!Through && St.type() != fs::file_type::regular_file)
       return fail("cannot copy special file " + quote(From));
@@ -1254,7 +1382,6 @@ std::string relativePath(StringRef To, StringRef Dir) {
   return R.empty() ? "." : R;
 }
 
-#ifndef _WIN32
 /// What a link at T must hold to lead to A.
 static std::string relativeTo(ShellState &S, const std::string &A,
                               const std::string &T) {
@@ -1262,10 +1389,21 @@ static std::string relativeTo(ShellState &S, const std::string &A,
   std::string Dir = sys::path::parent_path(S.path(T)).str();
   if (realPath(Dir, MissingParts::Any, From) ||
       realPath(S.path(A), MissingParts::Any, To))
-    return A;
+    return isAbsolute(A) ? S.path(A) : A;
+#ifdef _WIN32
+  // There is no way from one drive to another.
+  if (StringRef(To).split('/').first != StringRef(From).split('/').first)
+    return To;
+#endif
   return relativePath(To, From);
 }
-#endif
+
+bool copyForLink(ShellState &S, StringRef Name, const std::string &From,
+                 const std::string &To) {
+  Copier C{S, Name};
+  C.Recursive = C.KeepMode = C.KeepTimes = true;
+  return C.copy(From, To, true);
+}
 
 int doLn(ShellState &S, const Strings &Args) {
   Options O;
@@ -1359,24 +1497,25 @@ int doLn(ShellState &S, const Strings &Args) {
     }
     std::error_code EC;
     if (O.has('s')) {
-#ifdef _WIN32
-      // Symbolic links need a privilege on Windows: copy, as MSYS2 does.
-      if (!fileExists(Old, true)) {
-        Fail("failed to create symbolic link " + quote(T) + ": " + quote(A) +
-             " does not exist, and links are copies on this system");
-        continue;
+      EC = makeSymbolicLink(O.has('r')      ? relativeTo(S, A, T)
+                            : isAbsolute(A) ? S.path(A)
+                                            : A,
+                            New);
+      // A copy instead, as MSYS2 makes it.
+      if (isLinkRefused(EC)) {
+        if (!fileExists(Old, true)) {
+          Fail("failed to create symbolic link " + quote(T) + " to " +
+               quote(A) + ": " + NoLinkHere);
+          continue;
+        }
+        if (!copyForLink(S, "ln", Old, New)) {
+          if (New != PT)
+            removeTree(New);
+          RC = 1;
+          continue;
+        }
+        EC = std::error_code();
       }
-      Copier C{S, "ln"};
-      C.Recursive = C.KeepMode = C.KeepTimes = true;
-      if (!C.copy(Old, New, true)) {
-        if (New != PT)
-          removeTree(New);
-        RC = 1;
-        continue;
-      }
-#else
-      EC = fs::create_link(O.has('r') ? relativeTo(S, A, T) : A, New);
-#endif
     } else {
       std::string From = Old;
       if (O.has('L'))

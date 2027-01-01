@@ -79,11 +79,12 @@ llvm-posix-utils sed -n 1,5p file.txt
 - **shell**：recipe 與 `$(shell)` 在程式內執行，不必為每一行啟動行程。支援 POSIX sh 的複合指令、函式、here-document、展開、`trap`、背景工作（`&`、`$!`、`wait`、`kill`）、`alias`、`set -e`/`-u`/`-x`/`-C`/`-o pipefail` 等，另支援 `local`。`SHELL` 指向 `sh` 或 `dash` 時用內建 shell；指向 `bash`、`ksh`、`zsh` 時用系統上的，沒有安裝才用內建 shell；指向其他程式（例如 `python3`、`cmd.exe`）時照常執行該程式。用內建 shell 代替 bash 時，`[[ ]]`、陣列等 bash 專用語法會報錯，不會照字面執行。
 - **工具程式**：`awk cat cp diff find grep install ln mkdir mv rm sed sort tar tr uname xargs` 等約 50 個，Windows 另有 `cygpath`。`llvm-posix-utils --help` 列出全部；`llvm-gmake --applet NAME` 也能執行其中一個。把執行檔以 `sh.exe` 或工具名稱另存時，依名稱執行。
 - **Windows 的路徑**：`C:/x`、`C:\x`、`/c/x`（Git Bash、MSYS2）、`/cygdrive/c/x`、`/mnt/c/x` 可混用，視為同一個檔案。`PATH` 與 `VPATH` 可用 `;` 或 `:` 分隔。執行 Windows 程式時，參數中的 `/c/x`、`-I/c/x`、`--prefix=/c/x` 等轉成 `C:/x`；只在磁碟機與第一層資料夾都存在時才轉換，因此 `cl /c`、`/D/x` 不受影響。`uname -s` 與 Git Bash 相同（`MINGW64_NT-…`）。
+- **Windows 的符號連結**：以系統管理員身分執行，或開啟 Windows 10 1703 以後的「開發人員模式」時，`ln -s`、`cp -s`、`cp -P`、`cp -a`、跨磁碟的 `mv` 和 `tar` 建立真正的符號連結。沒有權限或檔案系統不支援時改為複製；連結指向的檔案還不存在時無法複製，會報錯。Windows 的連結分成檔案與目錄兩種，指向還不存在的目錄時，請在結尾加上 `/`，例如 `ln -s later/ link`，否則會建成檔案連結。沒有 `-s` 的 `ln` 一律是硬連結。
 - **Windows 的檔名**：有副檔名或資料夾的名稱不分大小寫，`Foo.o` 與 `foo.o` 是同一個目標；`install` 與 `INSTALL` 這類名稱以及 `.c`、`.C` 字尾規則仍區分。GNU make 預設區分大小寫。全形與半形字元不互換。
 - **編碼**：一律 UTF-8。makefile 與腳本不是有效的 UTF-8 時才以系統字碼頁（例如 Big5）讀取，也接受有 BOM 的 UTF-16。主控台直接輸出 Unicode。
 - **Windows 的執行**：命令列過長時，編譯器、連結器與 archiver（clang、lld、llvm-*、gcc、cl、link 等）改用 response file，其他程式報錯。檔案以 `#!` 開頭時依該行執行，不論副檔名；`.cmd`、`.bat` 交給 `cmd.exe`；同一目錄同時有腳本 `tool` 與 `tool.cmd` 時，`tool` 指前者。程式名稱依序嘗試 `.exe`、`.com`、`.cmd`、`.bat`。`chmod` 只影響唯讀屬性。
 - **用 cmd 語法寫的 makefile**：`SHELL` 預設是 POSIX shell，Windows 上也一樣，所以 `if exist`、`copy`、`del` 這類 recipe 要在 makefile 內加上 `SHELL = cmd.exe`。Windows 版 GNU make 找不到 `sh.exe` 時會自動改用 cmd，這裡不會。
-- **沒有實作**：`load`、Guile、`--warn` 的細項；shell 沒有工作控制（`jobs`、`fg`、`bg`）與 bash 專用語法；`grep` 沒有 `-P`。Windows 沒有系統負載，`-l` 只顯示警告；`ln -s` 改為複製。不支援的選項、函式與指令一律報錯，不會略過。
+- **沒有實作**：`load`、Guile、`--warn` 的細項；shell 沒有工作控制（`jobs`、`fg`、`bg`）與 bash 專用語法；`grep` 沒有 `-P`。Windows 沒有系統負載，`-l` 只顯示警告。不支援的選項、函式與指令一律報錯，不會略過。
 - **`configure` 腳本**會在 `PATH` 中逐一尋找工具程式檔案，因此需要另建一個目錄，把 `llvm-posix-utils.exe` 以 `sh.exe`、`sed.exe` 等名稱建立 hardlink。不要把這個目錄永久加入 `PATH`：CMake 的 MinGW Makefiles 產生器與 GNU make 找到 `sh.exe` 時會改變行為。
 - 從 Git Bash 執行 `llvm-gmake prefix=/usr` 時，Git Bash 會先把 `/usr` 改成它自己的安裝路徑。需要保留原值時，在前面加上 `MSYS_NO_PATHCONV=1`。
 

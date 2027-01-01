@@ -133,8 +133,7 @@ void Grep::collect(const std::string &F, bool Top) {
   if (Base.empty())
     Base = F;
   if (F != "-" && sys::fs::is_directory(P)) {
-    if (!Top && (anyGlob(ExcludeDir, Base) ||
-                 (!O.has('R') && sys::fs::is_symlink_file(P))))
+    if (!Top && (anyGlob(ExcludeDir, Base) || (!O.has('R') && isLink(P))))
       return;
     if (!Above.enter(P)) {
       if (!O.has('s'))
@@ -157,7 +156,7 @@ void Grep::collect(const std::string &F, bool Top) {
     Above.leave();
     return;
   }
-  if (!Top && !O.has('R') && sys::fs::is_symlink_file(P))
+  if (!Top && !O.has('R') && isLink(P))
     return;
   if (F != "-" &&
       (anyGlob(Exclude, Base) || (!Include.empty() && !anyGlob(Include, Base))))
