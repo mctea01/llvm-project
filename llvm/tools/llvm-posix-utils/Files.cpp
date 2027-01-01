@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Files.h"
+#include "llvm/Support/Endian.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
@@ -25,6 +26,9 @@
 #include <pwd.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/xattr.h>
 #endif
 
 using namespace llvm;
@@ -290,6 +294,67 @@ bool keepOwner(const std::string &P, const fs::file_status &St) {
   return true;
 }
 
+#ifdef __linux__
+static const char AccessList[] = "system.posix_acl_access";
+static const char DefaultList[] = "system.posix_acl_default";
+
+/// An extended attribute of the open file FD or else of P, "" if there is none.
+/// Without a name, the names of all.
+static std::string attribute(const std::string &P, int FD, const char *Name) {
+  auto Get = [&](char *Buf, size_t N) {
+    if (!Name)
+      return FD < 0 ? ::listxattr(P.c_str(), Buf, N) : ::flistxattr(FD, Buf, N);
+    return FD < 0 ? ::getxattr(P.c_str(), Name, Buf, N)
+                  : ::fgetxattr(FD, Name, Buf, N);
+  };
+  std::string V(std::max<ssize_t>(Get(nullptr, 0), 0), '\0');
+  if (!V.empty())
+    V.resize(std::max<ssize_t>(Get(V.data(), V.size()), 0));
+  return V;
+}
+#endif
+
+/// Gives To the extended attributes of From that don't say who may use it.
+static std::error_code keepExtended(const std::string &From, int FD,
+                                    const std::string &To) {
+  std::error_code EC;
+#ifdef __linux__
+  std::string All = attribute(From, FD, nullptr);
+  for (StringRef Names = All; !Names.empty();) {
+    StringRef N;
+    std::tie(N, Names) = Names.split('\0');
+    // These depend on where the file is.
+    if (N.starts_with("system.") || N == "security.selinux" ||
+        N == "security.evm" || N == "security.ima")
+      continue;
+    std::string V = attribute(From, FD, N.data());
+    if (::setxattr(To.c_str(), N.data(), V.data(), V.size(), 0))
+      EC = std::error_code(errno, std::generic_category());
+  }
+#endif
+  return EC;
+}
+
+std::error_code keepMode(const std::string &From, int FD, const std::string &To,
+                         unsigned Mode) {
+  std::error_code Lost;
+#ifdef __linux__
+  for (const char *Name : {AccessList, DefaultList}) {
+    std::string V = attribute(From, FD, Name);
+    if (V.empty() || !::setxattr(To.c_str(), Name, V.data(), V.size(), 0))
+      continue;
+    Lost = std::error_code(errno, std::generic_category());
+    // With the list, the permissions of the group are only its limit.  The
+    // group keeps what its own entry says.
+    for (size_t I = 4; Name == AccessList && I + 8 <= V.size(); I += 8)
+      if (support::endian::read16le(&V[I]) == 4)
+        Mode &= ~070 | (support::endian::read16le(&V[I + 2]) & 7) << 3;
+  }
+#endif
+  std::error_code EC = fs::setPermissions(To, static_cast<fs::perms>(Mode));
+  return EC ? EC : Lost;
+}
+
 bool askUser(ShellState &S, StringRef Question) {
   S.err(Question);
   FileRef In = fdOf(S, 0);
@@ -498,7 +563,8 @@ struct Copier {
   bool Recursive = false;
   bool KeepMode = false, KeepTimes = false, KeepOwner = false,
        KeepLinks = false; // hard links
-  bool NoMode = false;    // new files as if they came from nowhere
+  enum { No, Try, Must } KeepExtended = No;
+  bool NoMode = false; // new files as if they came from nowhere
   bool Force = false, NoClobber = false, Update = false, Verbose = false,
        Ask = false;
   bool Replace = false; // a new file takes the place of the old one
@@ -521,10 +587,17 @@ struct Copier {
                      const fs::file_status &St);
   bool copyFile(const std::string &From, const std::string &To,
                 const fs::file_status &St);
-  /// Default: the permissions where they are not to be kept, or -1 to leave
-  /// them.
-  void attributes(const std::string &To, const std::string &P,
-                  const fs::file_status &St, int Default);
+  /// What the permissions of a new file at P lack.
+  unsigned mask(const std::string &P) const {
+    return !KeepOwner && !NoMode && hasListForNew(P) ? 0 : S.Umask;
+  }
+  /// Gives P, which is or becomes To, what is to be kept of From; In is From if
+  /// it is open.  Old is what To was if it stays, and keeps its permissions
+  /// unless they are to be those of From.
+  void attributes(const std::string &From, const FileRef &In,
+                  const fs::file_status &St, const std::string &To,
+                  const std::string &P, const fs::file_status *Old,
+                  unsigned Default = 0);
   void report(StringRef From, StringRef To) {
     if (Verbose)
       S.out(quote(From) + " -> " + quote(To) + "\n");
@@ -545,18 +618,36 @@ static bool isInside(const std::string &P, fs::UniqueID Dir) {
   return false;
 }
 
-void Copier::attributes(const std::string &To, const std::string &P,
-                        const fs::file_status &St, int Default) {
+void Copier::attributes(const std::string &From, const FileRef &In,
+                        const fs::file_status &St, const std::string &To,
+                        const std::string &P, const fs::file_status *Old,
+                        unsigned Default) {
   // The program must not run as the one who copies it instead (POSIX).
-  int Kept = !KeepOwner || keepOwner(P, St) ? 07777 : 0777;
+  unsigned Kept = !KeepOwner || keepOwner(P, St) ? 07777 : 0777;
+  std::string A = S.path(From);
+  int FD = In ? In->fd() : -1;
+  if (KeepExtended != No)
+    if (std::error_code EC = keepExtended(A, FD, P); EC && KeepExtended == Must)
+      Lost = !fail("setting attributes for " + quote(To) + ": " + EC.message());
+#ifdef __linux__
+  // The list was made for the files of another owner, or of this directory.
+  if (Mode >= 0 || (!Old && NoMode) ||
+      (Old && KeepOwner && KeepMode &&
+       (Old->getUser() != St.getUser() || Old->getGroup() != St.getGroup())))
+    ::removexattr(P.c_str(), AccessList);
+#endif
   if (KeepTimes)
     if (std::error_code EC = setFileTimes(P, St.getLastAccessedTime(),
                                           St.getLastModificationTime()))
       Lost = !fail("preserving times for " + quote(To) + ": " + EC.message());
-  int M = Mode >= 0 ? Mode : KeepMode ? int(St.permissions()) & Kept : Default;
-  if (M < 0)
-    return;
-  if (std::error_code EC = fs::setPermissions(P, static_cast<fs::perms>(M)))
+  std::error_code EC;
+  if (Mode >= 0)
+    EC = fs::setPermissions(P, static_cast<fs::perms>(Mode));
+  else if (KeepMode)
+    EC = keepMode(A, FD, P, St.permissions() & Kept);
+  else if (!Old)
+    EC = fs::setPermissions(P, static_cast<fs::perms>(Default));
+  if (EC)
     Lost = !fail("setting permissions for " + quote(To) + ": " + EC.message());
 }
 
@@ -617,7 +708,7 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
   bool Exists = !(Replace && isLink(B)) && !fs::status(B, Old);
   bool Plain = St.type() == fs::file_type::regular_file;
   unsigned New =
-      (NoMode || !Plain ? 0666 : unsigned(St.permissions()) & 0777) & ~S.Umask;
+      (NoMode || !Plain ? 0666 : unsigned(St.permissions()) & 0777) & ~mask(B);
   auto Failed = [&](std::error_code EC) {
     return fail("error writing " + quote(To) + ": " + EC.message());
   };
@@ -631,8 +722,8 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
       if (std::error_code EC = transfer(In, Out))
         return Failed(EC);
       Out.reset();
-      if (!Device && (KeepMode || KeepTimes || KeepOwner))
-        attributes(To, B, St, -1);
+      if (!Device)
+        attributes(From, In, St, To, B, &Old);
       return true;
     }
     if (!Force || Device)
@@ -652,7 +743,7 @@ bool Copier::copyFile(const std::string &From, const std::string &To,
     sys::DontRemoveFileOnSignal(Tmp);
     return Failed(EC);
   }
-  attributes(To, Tmp, St, New);
+  attributes(From, In, St, To, Tmp, nullptr, New);
   In.reset(); // To may be another name of it, which Windows then keeps
   EC = replaceEntry(Tmp, B);
   return EC ? Failed(EC) : true;
@@ -669,14 +760,15 @@ bool Copier::copyDirectory(const std::string &From, const std::string &To,
     return fail("cannot copy a directory, " + quote(From) + ", into itself, " +
                 quote(To));
   bool Exists = fileExists(B, true);
+  fs::file_status Old;
   // A link there is no directory, unless a "/" says that its target is meant.
   if (Exists &&
       ((isLink(B) && !StringRef(To).ends_with("/")) || !fs::is_directory(B)))
     return fail("cannot overwrite non-directory " + quote(To) +
                 " with directory " + quote(From));
   if (!Exists) {
-    // Until all is copied, the owner must be able to write there.
-    if (std::error_code EC = makeDirectory(B, false, 077))
+    // Until all is copied, only the owner can use it.
+    if (std::error_code EC = makeDirectory(B, false, 077, true))
       return fail("cannot create directory " + quote(To) + ": " + EC.message());
     report(From, To);
   }
@@ -688,11 +780,9 @@ bool Copier::copyDirectory(const std::string &From, const std::string &To,
   for (const std::string &K : Kids)
     Ok &= copy(joinPath(From, K), joinPath(To, K), false);
   Above.pop_back();
-  if (!Exists || KeepMode || KeepTimes || KeepOwner)
-    attributes(To, B, St,
-               Exists ? -1
-                      : (NoMode ? 0777 : int(St.permissions()) & 01777) &
-                            ~int(S.Umask));
+  Exists = Exists && !fs::status(B, Old);
+  attributes(From, nullptr, St, To, B, Exists ? &Old : nullptr,
+             (NoMode ? 0777 : unsigned(St.permissions()) & 01777) & ~mask(B));
   return Ok;
 }
 
@@ -766,6 +856,8 @@ bool Copier::copy(const std::string &From, const std::string &To,
     EC = fs::readlink(A, L);
     if (!EC)
       EC = fs::create_link(L, B);
+    if (!EC && KeepOwner)
+      keepOwner(B, St);
     if (!EC && KeepTimes)
       setFileTimes(B, St.getLastAccessedTime(), St.getLastModificationTime(),
                    false);
@@ -852,7 +944,7 @@ static bool keepAttributes(Copier &C, StringRef List, bool On) {
   for (StringRef X : L) {
     bool All = X == "all";
     if (!All && X != "mode" && X != "timestamps" && X != "ownership" &&
-        X != "links") {
+        X != "links" && X != "xattr") {
       C.fail("unsupported attribute '" + X + "'");
       return false;
     }
@@ -866,6 +958,8 @@ static bool keepAttributes(Copier &C, StringRef List, bool On) {
       C.KeepOwner = On;
     if (All || X == "links")
       C.KeepLinks = On;
+    if (All || X == "xattr")
+      C.KeepExtended = !On ? Copier::No : All ? Copier::Try : Copier::Must;
   }
   return true;
 }
@@ -910,8 +1004,10 @@ int doCp(ShellState &S, const Strings &Args) {
       [[fallthrough]];
     case 'p':
       C.KeepMode = C.KeepTimes = C.KeepOwner = true;
-      if (F.first == 'a')
+      if (F.first == 'a') {
         C.Follow = Copier::Never;
+        C.KeepExtended = Copier::Try;
+      }
       break;
     case 'd':
       C.KeepLinks = true;
@@ -1122,6 +1218,7 @@ int doMv(ShellState &S, const Strings &Args) {
         Copier C{S, "mv"};
         C.Recursive = C.KeepMode = C.KeepTimes = C.KeepOwner = C.KeepLinks =
             true;
+        C.KeepExtended = Copier::Try;
         C.Follow = Copier::Never;
         if (!C.copy(A, T, true)) {
           RC = 1; // the source stays
@@ -1375,7 +1472,7 @@ int doInstall(ShellState &S, const Strings &Args) {
       std::string P = S.path(D);
       bool Old = fs::is_directory(P);
       // Everyone can reach what is installed, whatever the umask.
-      std::error_code EC = makeDirectory(P, true, 022);
+      std::error_code EC = makeDirectory(P, true, 022, true);
       if (!EC && !setOwner(S, O, P)) {
         RC = 1;
         continue;
@@ -1394,7 +1491,7 @@ int doInstall(ShellState &S, const Strings &Args) {
     std::string T = O.has('t') ? O.value('t').str()
                                : sys::path::parent_path(O.Rest.back()).str();
     if (!T.empty())
-      if (std::error_code EC = makeDirectory(S.path(T), true, 022))
+      if (std::error_code EC = makeDirectory(S.path(T), true, 022, true))
         return S.fail("install", "cannot create directory " + quote(T) + ": " +
                                      EC.message());
   }

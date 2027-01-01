@@ -66,9 +66,13 @@ unsigned currentUmask();
 /// shell and not that of the process.
 FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
                  unsigned Umask = currentUmask());
-/// Makes a directory; with Parents also those above it, and it may exist.
+/// True if the directory of Path has a list of who may use new files, which
+/// counts instead of the umask (Linux).
+bool hasListForNew(const std::string &Path);
+/// Makes a directory; with Parents also those above it, and it may exist.  With
+/// Exact, Umask counts everywhere.
 std::error_code makeDirectory(const std::string &Path, bool Parents,
-                              unsigned Umask);
+                              unsigned Umask, bool Exact = false);
 bool makePipe(FileRef &Read, FileRef &Write);
 /// Returns the bytes read, 0 at the end and -1 on an error.
 long readFD(int FD, char *Buf, size_t N);

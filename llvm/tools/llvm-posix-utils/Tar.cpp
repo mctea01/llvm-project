@@ -393,7 +393,7 @@ int doGzip(ShellState &S, const Strings &Args) {
     W.reset();
     if (!fs::status(S.path(F), St)) {
       keepOwner(PT, St);
-      fs::setPermissions(PT, static_cast<fs::perms>(St.permissions() & 0777));
+      keepMode(S.path(F), -1, PT, St.permissions() & 0777);
       setFileTimes(PT, St.getLastAccessedTime(), St.getLastModificationTime());
     }
     if (!O.has('k'))
@@ -1064,7 +1064,7 @@ int Tar::extract() {
           if (!KeepOld && C != "." && fileExists(P) && !isRealDirectory(P))
             EC = removeEntry(P);
           if (!EC)
-            EC = makeDirectory(P, true, S.Umask & ~0700);
+            EC = makeDirectory(P, true, S.Umask & ~0700, true);
           if (EC)
             fail(M.Name + ": Cannot mkdir: " + EC.message());
           else
@@ -1082,7 +1082,7 @@ int Tar::extract() {
           if (!SkipOld)
             fail(M.Name + ": Cannot open: File exists");
         } else {
-          makeDirectory(sys::path::parent_path(P).str(), true, S.Umask);
+          makeDirectory(sys::path::parent_path(P).str(), true, S.Umask, true);
           std::error_code EC;
           if (fileExists(P))
             EC = removeEntry(P);

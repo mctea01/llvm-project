@@ -366,6 +366,32 @@ N="$1\\w\\src\\file"; t '-i*.orig'; t -i.orig; t '-io/*' 2> err; grep -c 'cannot
 echo end
 # DRIVE-NEXT:end
 
+# -i keeps the owner, the group and the permissions.
+# RUN: %if !system-windows %{ llvm-gmake --applet sh owner.sh 2>&1 \
+# RUN:   | FileCheck --match-full-lines %s --check-prefix=OWNER %}
+
+#--- owner.sh
+# Only for root, a program may go on to run as its owner.
+id=$(id -u); ids() { ls -ln "$1" | awk '{ print substr($1, 1, 10), $3, $4 }'; }
+t() {
+  rm -f q q.bak; echo a > q; [ $id != 0 ] || chown 1234:1234 q; chmod $1 q; old=$(ids q)
+  sed -i.bak s/a/b/ q; echo $? $(cat q)
+  [ "$(ids q.bak)" = "$old" ] || echo "q.bak: $old, now $(ids q.bak)"
+  [ $id = 0 ] || { chmod $2 q.bak; old=$(ids q.bak); }
+  [ "$(ids q)" = "$old" ] || echo "q: $old, now $(ids q)"
+}
+t 644 644; t 600 600; t 751 751; t 444 444; t 4755 755; t 2755 755; t 6755 755; t 4644 644
+echo end
+#      OWNER:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:0 b
+# OWNER-NEXT:end
+
 # Files that fail when they are read or written.
 # RUN: %if system-linux %{ llvm-gmake --applet sh fail.sh 2>&1 \
 # RUN:   | FileCheck --match-full-lines %s --check-prefix=FAIL %}

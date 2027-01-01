@@ -70,6 +70,10 @@ struct FileTime {
 /// Gives P the owner and the group of another file; false if it has not got
 /// both. Only root may give a file away.
 bool keepOwner(const std::string &P, const llvm::sys::fs::file_status &St);
+/// Gives To the permissions Mode and the lists that say who else may use From
+/// (Linux).  FD is From if it is open, or -1.
+std::error_code keepMode(const std::string &From, int FD, const std::string &To,
+                         unsigned Mode);
 std::error_code setFileTimes(const std::string &P, FileTime Access,
                              FileTime Modified, bool Follow = true);
 

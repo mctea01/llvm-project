@@ -32,6 +32,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 extern char **environ;
 #endif
 
@@ -242,10 +245,14 @@ FileRef openFile(const std::string &Path, OpenMode M, std::string *Err,
     Flags |= O_RDWR | O_CREAT;
     break;
   }
+  // With a list the kernel does not apply a umask.
+  bool List = (Flags & O_CREAT) && M != OpenMode::New && hasListForNew(Path);
+  if (List)
+    Umask = 0;
   int FD = -1;
   // The kernel applies the umask of the process.  Where that takes more than
   // Umask does, the file gets the rest once it is known to be new.
-  if ((Flags & O_CREAT) && (currentUmask() & ~Umask)) {
+  if ((Flags & O_CREAT) && !List && (currentUmask() & ~Umask)) {
     FD = ::open(Path.c_str(), Flags | O_EXCL, 0666 & ~Umask);
     if (FD >= 0)
       ::fchmod(FD, 0666 & ~Umask);
@@ -787,17 +794,30 @@ unsigned currentUmask() {
 #endif
 }
 
+bool hasListForNew(const std::string &Path) {
+#ifdef __linux__
+  std::string Dir = sys::path::parent_path(Path).str();
+  return ::getxattr(Dir.empty() ? "." : Dir.c_str(), "system.posix_acl_default",
+                    nullptr, 0) > 0;
+#else
+  return false;
+#endif
+}
+
 std::error_code makeDirectory(const std::string &Path, bool Parents,
-                              unsigned Umask) {
+                              unsigned Umask, bool Exact) {
   if (Parents) {
     if (sys::fs::is_directory(Path))
       return std::error_code();
     std::string Up = sys::path::parent_path(Path).str();
     // Those above must let the next one be made.
     if (!Up.empty() && Up != Path)
-      if (std::error_code EC = makeDirectory(Up, true, Umask & ~0300))
+      if (std::error_code EC = makeDirectory(Up, true, Umask & ~0300, Exact))
         return EC;
   }
+  bool List = hasListForNew(Path);
+  if (List && !Exact)
+    Umask = 0;
   auto Mode = static_cast<sys::fs::perms>(0777 & ~Umask);
   if (std::error_code EC = sys::fs::create_directory(Path, false, Mode)) {
     // Another job may have made it meanwhile.
@@ -805,7 +825,7 @@ std::error_code makeDirectory(const std::string &Path, bool Parents,
       return std::error_code();
     return EC;
   }
-  if (currentUmask() & ~Umask)
+  if (!List && (currentUmask() & ~Umask))
     return sys::fs::setPermissions(Path, Mode);
   return std::error_code();
 }

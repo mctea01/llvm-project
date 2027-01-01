@@ -14,6 +14,12 @@
 #include "llvm/Support/Process.h"
 #include <map>
 #include <optional>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+#ifdef __linux__
+#include <sys/xattr.h>
+#endif
 
 using namespace llvm;
 
@@ -110,6 +116,7 @@ private:
   Strings Files;
   size_t NextFile = 0;
   std::shared_ptr<LineReader> In, StdIn;
+  FileRef Edited; // the file that -i reads
   std::string FileName;
   int RC = 0;
   int Fatal = 0; // not 0: the exit status of an error that ends all
@@ -854,6 +861,8 @@ bool Sed::open() {
       continue;
     }
     In = std::make_shared<LineReader>(F, &StdOut->W, Delim);
+    if (InPlace)
+      Edited = F;
     return true;
   }
   return false;
@@ -1291,6 +1300,41 @@ int Sed::lines() {
   return Fatal ? Fatal : -1;
 }
 
+#ifndef _WIN32
+/// Gives a new file, which only its owner can use so far, the owner, the group
+/// and the permissions of another one, as far as this user may do that.  Both
+/// are open, as their names could mean other files by now.
+static void keepAccess(int From, int To) {
+  sys::fs::file_status St;
+  if (sys::fs::status(From, St))
+    return;
+  // The owner goes first: a program of someone else must not run as this user.
+  bool Same = ::fchown(To, St.getUser(), St.getGroup()) == 0;
+  if (!Same && ::fchown(To, -1, St.getGroup()))
+    (void)0; // the group of this user, then
+  // Only root passes on the right to run as the owner or the group.  Where the
+  // group can't run the file, the bit for that means something else.
+  unsigned Mode = St.permissions();
+  if (!Same || ::geteuid() != 0)
+    Mode &= Mode & 010 ? ~06000 : ~04000;
+#ifdef __linux__
+  // With a list of who may do what, the group's permissions are only its limit.
+  // The new file may have got one from the directory.
+  const char *List = "system.posix_acl_access";
+  std::string Value(std::max<ssize_t>(::fgetxattr(From, List, nullptr, 0), 0),
+                    '\0');
+  if (Value.empty())
+    ::fremovexattr(To, List);
+  else if (::fgetxattr(From, List, Value.data(), Value.size()) !=
+               static_cast<ssize_t>(Value.size()) ||
+           ::fsetxattr(To, List, Value.data(), Value.size(), 0))
+    Mode &= ~070;
+#endif
+  if (sys::fs::setPermissions(To, static_cast<sys::fs::perms>(Mode)))
+    sys::fs::setPermissions(To, static_cast<sys::fs::perms>(Mode & 0777));
+}
+#endif
+
 /// Sets To to the path that -i renames the file to.
 std::error_code Sed::backupName(std::string &To) {
   if (!StringRef(Suffix).contains('*')) {
@@ -1336,7 +1380,7 @@ int Sed::run(const Strings &L) {
     std::string P = S.path(FileName);
     // The file itself changes only once the new one is complete.
     std::string Err, Tmp;
-    FileRef F = openTemporary(P, Tmp, &Err, S.Umask);
+    FileRef F = openTemporary(P, Tmp, &Err, 077);
     if (!F)
       return S.fail("sed", "couldn't open temporary file " + Tmp + ": " + Err,
                     4);
@@ -1346,15 +1390,22 @@ int Sed::run(const Strings &L) {
     Out = StdOut.get();
     New.W.flush();
     std::error_code EC = New.W.Error;
+#ifndef _WIN32
+    if (!EC && !Fatal)
+      keepAccess(Edited->fd(), F->fd());
+#endif
     F.reset();
     In.reset();
+    Edited.reset();
     if (Fatal) {
       sys::fs::remove(Tmp);
       return Fatal;
     }
+#ifdef _WIN32
     if (!EC)
       if (auto Perm = sys::fs::getPermissions(P))
         sys::fs::setPermissions(Tmp, *Perm);
+#endif
     std::string Backup;
     if (!EC && !Suffix.empty()) {
       EC = backupName(Backup);
